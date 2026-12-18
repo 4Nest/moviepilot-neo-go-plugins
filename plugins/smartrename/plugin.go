@@ -13,10 +13,19 @@ import (
 )
 
 const (
-	maxHistoryRecords = 30
-	kvHistoryKey      = "rename_history"
-	kvStatsKey        = "rename_stats"
+	maxHistoryRecords     = 30
+	kvHistoryKey          = "rename_history"
+	kvStatsKey            = "rename_stats"
+	defaultPersistDebounce = 200 * time.Millisecond
+	kvPersistTimeout      = 3 * time.Second
+	kvStopFlushTimeout    = 3 * time.Second
 )
+
+type smartRenameHost interface {
+	KVGet(ctx context.Context, key string, dst any) (bool, error)
+	KVSet(ctx context.Context, key string, value any) error
+	ConfigSave(ctx context.Context, cfg map[string]any) error
+}
 
 // RenameHistoryRecord 记录单次真实整理中 SmartRename 生效改写的审计摘要。
 type RenameHistoryRecord struct {
@@ -43,11 +52,21 @@ type SmartRenamePlugin struct {
 	mu      sync.RWMutex
 	cfg     Config
 	rules   *CompiledRules
-	host    *pluginsdk.HostClient
+	host    smartRenameHost
 	history []RenameHistoryRecord
 	stats   RenameStats
 	histSeq atomic.Uint64
 	nowFunc func() time.Time
+
+	kvWriteMu       sync.Mutex
+	persistMu       sync.Mutex
+	persistCh       chan struct{}
+	persistStopCh   chan struct{}
+	persistDoneCh   chan struct{}
+	persistRunning  bool
+	persistStopped  bool
+	persistDirty    atomic.Bool
+	persistDebounce time.Duration
 }
 
 // NewPlugin 创建默认未启用的 SmartRename 插件实例。
@@ -128,11 +147,21 @@ func (p *SmartRenamePlugin) Init(ctx context.Context, host *pluginsdk.HostClient
 		pluginsdk.LogWarn("初始化配置编译失败，已暂缓启用请检查规则: " + err.Error())
 	}
 
+	p.stopAndFlushPersistWorker(ctx)
+
 	p.mu.Lock()
-	p.host = host
+	if host != nil {
+		p.host = host
+	} else {
+		p.host = nil
+	}
 	p.cfg = cfg
 	p.rules = compiled
 	p.mu.Unlock()
+
+	p.persistMu.Lock()
+	p.persistStopped = false
+	p.persistMu.Unlock()
 
 	if host != nil {
 		p.loadPersistedState(ctx, host)
@@ -145,10 +174,11 @@ func (p *SmartRenamePlugin) Init(ctx context.Context, host *pluginsdk.HostClient
 	}, nil
 }
 
-func (p *SmartRenamePlugin) Stop(_ context.Context) error {
+func (p *SmartRenamePlugin) Stop(ctx context.Context) error {
 	p.mu.Lock()
 	p.cfg.Enabled = false
 	p.mu.Unlock()
+	p.stopAndFlushPersistWorker(ctx)
 	return nil
 }
 
@@ -387,17 +417,17 @@ func (p *SmartRenamePlugin) handleClearHistory(ctx context.Context) *pluginsdk.A
 	p.mu.Unlock()
 
 	if host != nil {
+		p.kvWriteMu.Lock()
 		_ = host.KVSet(ctx, kvHistoryKey, []RenameHistoryRecord{})
+		p.kvWriteMu.Unlock()
 	}
 	return pluginsdk.OK(map[string]any{"cleared": true}, "已清空重命名命中记录")
 }
 
-func (p *SmartRenamePlugin) recordHit(ctx context.Context, host *pluginsdk.HostClient, req pluginsdk.TransferRenameRequest, trace ApplyTrace) {
+func (p *SmartRenamePlugin) recordHit(_ context.Context, host smartRenameHost, req pluginsdk.TransferRenameRequest, trace ApplyTrace) {
 	nowStr := p.now().Format("2006-01-02 15:04:05")
 	p.mu.Lock()
 	p.stats.TotalCalls++
-	var statsSnap RenameStats
-	var histSnap []RenameHistoryRecord
 	if trace.Updated {
 		p.stats.UpdatedCalls++
 		p.stats.LastHitAt = nowStr
@@ -416,23 +446,141 @@ func (p *SmartRenamePlugin) recordHit(ctx context.Context, host *pluginsdk.HostC
 		if len(p.history) > maxHistoryRecords {
 			p.history = p.history[:maxHistoryRecords]
 		}
-		histSnap = append([]RenameHistoryRecord(nil), p.history...)
 	}
-	statsSnap = p.stats
 	p.mu.Unlock()
 
-	// 异步落盘至插件隔离 KV，绝不拖慢同步 transfer.rename 800ms Hook 预算
+	// P2-4：仅标记 dirty 并唤醒单消费者串行防抖 worker 落盘，消除并发乱序覆盖与 Hook 阻塞
 	if host != nil && trace.Updated {
-		go func() {
-			pCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-			defer cancel()
-			_ = host.KVSet(pCtx, kvStatsKey, statsSnap)
-			_ = host.KVSet(pCtx, kvHistoryKey, histSnap)
-		}()
+		p.markPersistDirty()
 	}
 }
 
-func (p *SmartRenamePlugin) loadPersistedState(ctx context.Context, host *pluginsdk.HostClient) {
+func (p *SmartRenamePlugin) persistDebounceDuration() time.Duration {
+	if p.persistDebounce > 0 {
+		return p.persistDebounce
+	}
+	return defaultPersistDebounce
+}
+
+func (p *SmartRenamePlugin) markPersistDirty() {
+	p.persistDirty.Store(true)
+
+	p.persistMu.Lock()
+	if p.persistStopped {
+		p.persistMu.Unlock()
+		return
+	}
+	if !p.persistRunning {
+		p.persistCh = make(chan struct{}, 1)
+		p.persistStopCh = make(chan struct{})
+		p.persistDoneCh = make(chan struct{})
+		p.persistRunning = true
+		go p.runPersistWorker(p.persistCh, p.persistStopCh, p.persistDoneCh)
+	}
+	ch := p.persistCh
+	p.persistMu.Unlock()
+
+	select {
+	case ch <- struct{}{}:
+	default:
+	}
+}
+
+func (p *SmartRenamePlugin) runPersistWorker(dirtyCh <-chan struct{}, stopCh <-chan struct{}, doneCh chan<- struct{}) {
+	defer close(doneCh)
+	var timer *time.Timer
+	var timerC <-chan time.Time
+	stopTimer := func() {
+		if timer != nil {
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			timer = nil
+			timerC = nil
+		}
+	}
+	for {
+		select {
+		case <-dirtyCh:
+			if timer == nil {
+				timer = time.NewTimer(p.persistDebounceDuration())
+				timerC = timer.C
+			}
+		case <-timerC:
+			timer = nil
+			timerC = nil
+			p.flushPersistSnapshot(kvPersistTimeout)
+		case <-stopCh:
+			stopTimer()
+			if p.persistDirty.Load() {
+				p.flushPersistSnapshot(kvStopFlushTimeout)
+			}
+			return
+		}
+	}
+}
+
+func (p *SmartRenamePlugin) stopAndFlushPersistWorker(ctx context.Context) {
+	p.persistMu.Lock()
+	p.persistStopped = true
+	running := p.persistRunning
+	stopCh := p.persistStopCh
+	doneCh := p.persistDoneCh
+	if running {
+		p.persistRunning = false
+		close(stopCh)
+	}
+	p.persistMu.Unlock()
+
+	if running && doneCh != nil {
+		waitCtx := ctx
+		var cancel context.CancelFunc
+		if waitCtx == nil {
+			waitCtx, cancel = context.WithTimeout(context.Background(), kvStopFlushTimeout)
+		} else {
+			waitCtx, cancel = context.WithTimeout(waitCtx, kvStopFlushTimeout)
+		}
+		select {
+		case <-doneCh:
+		case <-waitCtx.Done():
+		}
+		cancel()
+	}
+
+	if p.persistDirty.Load() {
+		p.flushPersistSnapshot(kvStopFlushTimeout)
+	}
+}
+
+func (p *SmartRenamePlugin) flushPersistSnapshot(timeout time.Duration) {
+	p.persistDirty.Store(false)
+
+	p.mu.RLock()
+	host := p.host
+	statsSnap := p.stats
+	histSnap := append([]RenameHistoryRecord(nil), p.history...)
+	p.mu.RUnlock()
+
+	if host == nil {
+		return
+	}
+	if timeout <= 0 {
+		timeout = kvPersistTimeout
+	}
+
+	p.kvWriteMu.Lock()
+	defer p.kvWriteMu.Unlock()
+
+	pCtx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	_ = host.KVSet(pCtx, kvStatsKey, statsSnap)
+	_ = host.KVSet(pCtx, kvHistoryKey, histSnap)
+}
+
+func (p *SmartRenamePlugin) loadPersistedState(ctx context.Context, host smartRenameHost) {
 	var st RenameStats
 	if found, err := host.KVGet(ctx, kvStatsKey, &st); err == nil && found {
 		p.mu.Lock()

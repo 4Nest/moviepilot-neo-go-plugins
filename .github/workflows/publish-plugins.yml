@@ -9,7 +9,7 @@ on:
         default: "plugins-dist"
         type: string
       plugins:
-        description: "待发布的插件目录名（逗号分隔，留空表示发布全部 7 款官方插件）"
+        description: "待发布的插件目录名（逗号分隔，留空表示发布全部 8 款官方插件）"
         required: false
         default: ""
         type: string
@@ -113,7 +113,7 @@ jobs:
           if [ -n "$INPUT_PLUGINS" ]; then
             IFS=',' read -ra TARGET_PLUGINS <<< "$INPUT_PLUGINS"
           else
-            TARGET_PLUGINS=(doubanrankplus embyusermanager feishuwebhook ranksubscribe seedcleaner smartrename wechatforward)
+            TARGET_PLUGINS=(autosignin doubanrankplus embyusermanager feishuwebhook ranksubscribe seedcleaner smartrename wechatforward)
           fi
 
           for raw in "${TARGET_PLUGINS[@]}"; do

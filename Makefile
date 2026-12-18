@@ -1,5 +1,5 @@
 SHELL := /bin/bash
-PLUGINS := doubanrankplus embyusermanager feishuwebhook ranksubscribe seedcleaner smartrename wechatforward
+PLUGINS := autosignin doubanrankplus embyusermanager feishuwebhook ranksubscribe seedcleaner smartrename wechatforward
 UNRAID_HOST ?= unraid
 UNRAID_CONFIG_DIR ?= /mnt/user/appdata/moviepilot-neo/config
 MP_NEO_BIN ?= ../moviepilot-neo-go/bin/mp-neo
@@ -32,7 +32,10 @@ build-ui:
 	done
 
 build-linux: build-ui
-	@mkdir -p bin/plugins-linux-amd64/DoubanRankPlus bin/plugins-linux-amd64/EmbyUserManager bin/plugins-linux-amd64/FeishuWebhook bin/plugins-linux-amd64/RankSubscribe bin/plugins-linux-amd64/SeedCleaner bin/plugins-linux-amd64/SmartRename bin/plugins-linux-amd64/WeChatForward
+	@mkdir -p bin/plugins-linux-amd64/AutoSignIn bin/plugins-linux-amd64/DoubanRankPlus bin/plugins-linux-amd64/EmbyUserManager bin/plugins-linux-amd64/FeishuWebhook bin/plugins-linux-amd64/RankSubscribe bin/plugins-linux-amd64/SeedCleaner bin/plugins-linux-amd64/SmartRename bin/plugins-linux-amd64/WeChatForward
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o bin/plugins-linux-amd64/AutoSignIn/autosignin ./plugins/autosignin
+	cp plugins/autosignin/manifest.yaml plugins/autosignin/icon.png bin/plugins-linux-amd64/AutoSignIn/
+	rm -rf bin/plugins-linux-amd64/AutoSignIn/ui/dist && mkdir -p bin/plugins-linux-amd64/AutoSignIn/ui && cp -R plugins/autosignin/ui/dist bin/plugins-linux-amd64/AutoSignIn/ui/
 	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o bin/plugins-linux-amd64/DoubanRankPlus/doubanrankplus ./plugins/doubanrankplus
 	cp plugins/doubanrankplus/manifest.yaml plugins/doubanrankplus/icon.png bin/plugins-linux-amd64/DoubanRankPlus/
 	rm -rf bin/plugins-linux-amd64/DoubanRankPlus/ui/dist && mkdir -p bin/plugins-linux-amd64/DoubanRankPlus/ui && cp -R plugins/doubanrankplus/ui/dist bin/plugins-linux-amd64/DoubanRankPlus/ui/
@@ -56,8 +59,8 @@ build-linux: build-ui
 	rm -rf bin/plugins-linux-amd64/WeChatForward/ui/dist && mkdir -p bin/plugins-linux-amd64/WeChatForward/ui && cp -R plugins/wechatforward/ui/dist bin/plugins-linux-amd64/WeChatForward/ui/
 
 unraid-hot-plugins: build-linux
-	@echo "[unraid-hot-plugins] 正在同步 7 款官方插件至 $(UNRAID_HOST):$(UNRAID_CONFIG_DIR)/plugins/..."
-	@tar -C bin/plugins-linux-amd64 -cf - . | ssh $(UNRAID_HOST) 'set -e; tar -C $(UNRAID_CONFIG_DIR)/plugins -xf - && chown -R 99:100 $(UNRAID_CONFIG_DIR)/plugins/DoubanRankPlus $(UNRAID_CONFIG_DIR)/plugins/EmbyUserManager $(UNRAID_CONFIG_DIR)/plugins/FeishuWebhook $(UNRAID_CONFIG_DIR)/plugins/RankSubscribe $(UNRAID_CONFIG_DIR)/plugins/SeedCleaner $(UNRAID_CONFIG_DIR)/plugins/SmartRename $(UNRAID_CONFIG_DIR)/plugins/WeChatForward 2>/dev/null || true'
+	@echo "[unraid-hot-plugins] 正在同步 8 款官方插件至 $(UNRAID_HOST):$(UNRAID_CONFIG_DIR)/plugins/..."
+	@tar -C bin/plugins-linux-amd64 -cf - . | ssh $(UNRAID_HOST) 'set -e; tar -C $(UNRAID_CONFIG_DIR)/plugins -xf - && chown -R 99:100 $(UNRAID_CONFIG_DIR)/plugins/AutoSignIn $(UNRAID_CONFIG_DIR)/plugins/DoubanRankPlus $(UNRAID_CONFIG_DIR)/plugins/EmbyUserManager $(UNRAID_CONFIG_DIR)/plugins/FeishuWebhook $(UNRAID_CONFIG_DIR)/plugins/RankSubscribe $(UNRAID_CONFIG_DIR)/plugins/SeedCleaner $(UNRAID_CONFIG_DIR)/plugins/SmartRename $(UNRAID_CONFIG_DIR)/plugins/WeChatForward 2>/dev/null || true'
 	@echo "[unraid-hot-plugins] 同步完成（在插件页重载或重启容器即生效）"
 
 pack: build-ui

@@ -1,0 +1,13 @@
+{
+  "name": "moviepilot-neo-go-plugins",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "build:ui": "for p in doubanrankplus embyusermanager feishuwebhook ranksubscribe seedcleaner smartrename wechatforward; do (cd plugins/$p/ui && npm run build) || exit 1; done"
+  },
+  "devDependencies": {
+    "typescript": "^5.9.3",
+    "vite": "^6.4.6"
+  }
+}

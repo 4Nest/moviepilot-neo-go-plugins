@@ -1,0 +1,8 @@
+node_modules/
+dist/
+bin/
+plugins/*/ui/dist/
+plugins/*/ui/node_modules/
+_core/
+*.log
+.DS_Store

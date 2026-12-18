@@ -1,0 +1,45 @@
+name: Plugin CI Quality Gates
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: plugin-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  go-and-ui:
+    runs-on: ubuntu-latest
+    name: Go Tests & Plugin UI Build
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: '1.27.5'
+          cache-dependency-path: go.sum
+
+      - name: Set up Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Go Vet & Race Tests
+        run: |
+          CGO_ENABLED=0 go vet ./...
+          CGO_ENABLED=1 go test -race -count=1 ./...
+
+      - name: Build All Plugin ESM UIs
+        run: |
+          npm ci
+          npm run build:ui

@@ -227,24 +227,29 @@ function parseSeasonNum(seasonEpisode: string): number {
   return m ? Number(m[1]) || 1 : 1
 }
 
+/**
+ * SmartRename 智能重命名插件面板（严格遵循统一 5 层插件 UI 规范）。
+ */
 export default function SmartRenamePanel({ pluginId, sdk }: PluginPanelProps) {
   const { ui, api, toast, lucide, openLogModal } = sdk
   const {
     Surface,
+    Well: HostWell,
+    SectionHeader: HostSectionHeader,
+    MetricTile: HostMetricTile,
+    SettingRow: HostSettingRow,
+    ChoiceChip: HostChoiceChip,
+    SegmentedControl,
     Button,
     Badge,
-    StatusDot,
     Input,
     Textarea,
     Label,
     Switch,
     InlineNote,
     ConfirmDialog,
+    DangerConfirmDialog,
     UnsavedChangesBar,
-    Tabs,
-    TabsList,
-    TabsTrigger,
-    TabsContent,
     EmptyState,
   } = ui
   const {
@@ -256,14 +261,112 @@ export default function SmartRenamePanel({ pluginId, sdk }: PluginPanelProps) {
     Play,
     RefreshCw,
     RotateCcw,
-    Save,
     ScrollText,
     Sparkles,
     Trash2,
   } = lucide
 
+  // 旧宿主兼容同构原语回退
+  const Well =
+    HostWell ||
+    function FallbackWell({ padding = 'sm', interactive = false, selected = false, className = '', children, ...props }: any) {
+      const padCls = padding === 'none' ? 'p-0' : padding === 'md' ? 'p-4' : padding === 'lg' ? 'p-5' : 'p-3'
+      return (
+        <div
+          className={`${interactive ? 'mp-tile' : 'mp-well'} ${selected ? 'is-selected' : ''} ${padCls} ${className}`}
+          {...props}
+        >
+          {children}
+        </div>
+      )
+    }
+
+  const SectionHeader =
+    HostSectionHeader ||
+    function FallbackSectionHeader({ title, description, actions, className = '' }: any) {
+      return (
+        <div className={`flex items-center justify-between gap-3 ${className}`}>
+          <div className="min-w-0">
+            <h2 className="text-[13.5px] font-semibold tracking-[-0.01em] text-[var(--fg-primary)] leading-5">{title}</h2>
+            {description && <p className="mt-0.5 text-xs text-[var(--fg-muted)] truncate">{description}</p>}
+          </div>
+          {actions && <div className="flex items-center gap-2 shrink-0">{actions}</div>}
+        </div>
+      )
+    }
+
+  const MetricTile =
+    HostMetricTile ||
+    function FallbackMetricTile({ label, value, hint, tone = 'neutral', icon, className = '' }: any) {
+      const toneMap: Record<string, string> = {
+        neutral: 'text-[var(--fg-primary)]',
+        accent: 'text-[var(--accent-text)]',
+        info: 'text-[var(--status-info)]',
+        ok: 'text-[var(--status-ok)]',
+        warn: 'text-[var(--status-warn)]',
+        err: 'text-[var(--status-err)]',
+      }
+      return (
+        <Surface padding="sm" className={`min-w-0 ${className}`}>
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-medium text-[var(--fg-muted)] truncate">{label}</span>
+            {icon && <span className="text-[var(--fg-muted)] shrink-0">{icon}</span>}
+          </div>
+          <div
+            className={`mt-1.5 text-[20px] font-semibold tracking-[-0.02em] leading-7 tabular-nums truncate ${
+              toneMap[tone] || toneMap.neutral
+            }`}
+          >
+            {value}
+          </div>
+          {hint && <div className="mt-1 text-xs text-[var(--fg-muted)] leading-4 truncate">{hint}</div>}
+        </Surface>
+      )
+    }
+
+  const SettingRow =
+    HostSettingRow ||
+    function FallbackSettingRow({ title, description, control, disabled = false, className = '', ...props }: any) {
+      return (
+        <div
+          className={`mp-well flex items-center justify-between gap-3 px-4 py-3 min-h-[44px] ${
+            disabled ? 'opacity-60' : ''
+          } ${className}`}
+          {...props}
+        >
+          <div className="min-w-0 flex-1">
+            <div className="text-[13px] font-medium text-[var(--fg-primary)] leading-5">{title}</div>
+            {description && <div className="mt-0.5 text-xs text-[var(--fg-muted)] leading-4">{description}</div>}
+          </div>
+          <div className="shrink-0 flex items-center gap-2">{control}</div>
+        </div>
+      )
+    }
+
+  const ChoiceChip =
+    HostChoiceChip ||
+    function FallbackChoiceChip({ selected = false, size = 'md', className = '', type = 'button', children, ...props }: any) {
+      return (
+        <button
+          type={type}
+          aria-pressed={selected}
+          className={`inline-flex items-center justify-center gap-1.5 rounded-lg border text-xs font-medium whitespace-nowrap transition-colors cursor-pointer disabled:pointer-events-none disabled:opacity-50 ${
+            size === 'sm' ? 'h-7 px-2.5' : 'h-8 px-3'
+          } ${
+            selected
+              ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] border-[color-mix(in_srgb,var(--accent-primary)_42%,transparent)]'
+              : 'bg-[var(--tile-bg)] text-[var(--fg-secondary)] border-transparent hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)]'
+          } ${className}`}
+          {...props}
+        >
+          {children}
+        </button>
+      )
+    }
+
   const base = `plugin/${encodeURIComponent(pluginId)}/action`
 
+  const [activeTab, setActiveTab] = useState<'config' | 'simulate' | 'history'>('config')
   const [config, setConfig] = useState<SmartRenameConfig>(() => normalizeConfig(DEFAULT_CONFIG))
   const [savedConfig, setSavedConfig] = useState<SmartRenameConfig | null>(null)
   const [fieldOptions, setFieldOptions] = useState<FieldOption[]>(DEFAULT_FIELD_OPTIONS)
@@ -455,112 +558,131 @@ export default function SmartRenamePanel({ pluginId, sdk }: PluginPanelProps) {
 
   const changedFieldEntries = simResult?.changed_fields ? Object.entries(simResult.changed_fields) : []
 
+  const tabOptions = useMemo(
+    () => [
+      {
+        value: 'config' as const,
+        label: isDirty ? '规则配置 *' : '规则配置',
+      },
+      {
+        value: 'simulate' as const,
+        label: '沙盒试跑',
+      },
+      {
+        value: 'history' as const,
+        label: '命中记录',
+        badge: history.length,
+      },
+    ],
+    [isDirty, history.length],
+  )
+
+  const ConfirmModal = DangerConfirmDialog || ConfirmDialog
+
   return (
     <div className="space-y-4">
-      {/* 顶部运行状态概览条 */}
-      <Surface padding="md" className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-3 min-w-0">
-          <div className="h-9 w-9 rounded-lg bg-[var(--accent-subtle)] text-[var(--accent-text)] flex items-center justify-center shrink-0">
-            <Sparkles className="h-4 w-4" />
-          </div>
-          <div className="min-w-0">
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="text-sm font-semibold text-[var(--fg-primary)]">智能重命名</span>
-              <Badge tone={activeEnabled ? 'ok' : 'neutral'}>
-                <StatusDot tone={activeEnabled ? 'ok' : 'muted'} />
-                {activeEnabled ? '已启用' : '未启用'}
-              </Badge>
-              {enabledPendingSave ? (
-                <Badge tone="warn">{config.enabled ? '待保存启用' : '待保存停用'}</Badge>
-              ) : isDirty ? (
-                <Badge tone="warn">有未保存修改</Badge>
-              ) : null}
-            </div>
-            <p className="mt-0.5 text-xs text-[var(--fg-secondary)]">
-              替换词 {draftReplCount} 条 · 模板分组 {draftTplCount} 组 · 实际整理生效 {stats.updated_calls ?? 0} /{' '}
-              {stats.total_calls ?? 0} 次
-            </p>
-          </div>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="flex items-center gap-2 px-2.5 py-1 rounded-lg bg-[var(--tile-bg)] border border-[var(--border-hairline)]">
-            <span className="text-xs text-[var(--fg-secondary)]">启用 Hook</span>
-            <Switch
-              checked={config.enabled}
-              onCheckedChange={(checked: boolean) => setConfig(prev => ({ ...prev, enabled: checked }))}
-              aria-label="启用智能重命名"
-            />
-          </div>
+      {/* 1. 单行顶部工作条：左侧 SegmentedControl 主导航 + 右侧 ≤2 个核心动作 */}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <SegmentedControl
+          value={activeTab}
+          onValueChange={(v: 'config' | 'simulate' | 'history') => setActiveTab(v)}
+          options={tabOptions}
+          size="sm"
+          roleMode="tab"
+          ariaLabel="智能重命名视图切换"
+        />
+        <div className="flex items-center gap-2 shrink-0">
           <Button
             size="sm"
-            variant="primary"
-            loading={busy === 'save'}
-            disabled={busy !== null}
-            onClick={() => void saveConfig()}
-          >
-            <Save className="h-3.5 w-3.5" />
-            保存配置
-          </Button>
-          <Button
-            size="xs"
-            variant="ghost"
-            onClick={() => openLogModal?.({ scope: `plugin:${pluginId}` })}
-            title="查看插件日志"
-          >
-            <ScrollText className="h-3.5 w-3.5" />
-            日志
-          </Button>
-          <Button
-            size="icon"
-            variant="ghost"
-            className="h-7 w-7"
+            variant="secondary"
             disabled={busy !== null}
             loading={busy === 'load'}
             onClick={() => void loadOverview(false)}
-            title="刷新配置与记录"
-            aria-label="刷新配置与记录"
           >
             <RefreshCw className="h-3.5 w-3.5" />
+            刷新
           </Button>
+          {openLogModal && (
+            <Button
+              size="sm"
+              variant="ghost"
+              onClick={() => openLogModal({ scope: `plugin:${pluginId}` })}
+              title="查看插件日志"
+            >
+              <ScrollText className="h-3.5 w-3.5" />
+              日志
+            </Button>
+          )}
         </div>
-      </Surface>
+      </div>
 
-      {/* 3 个主工作区 Tab */}
-      <Tabs defaultValue="config" className="space-y-3.5">
-        <TabsList variant="segmented">
-          <TabsTrigger value="config" variant="segmented">
-            规则配置{isDirty ? ' *' : ''}
-          </TabsTrigger>
-          <TabsTrigger value="simulate" variant="segmented">
-            沙盒试跑
-          </TabsTrigger>
-          <TabsTrigger value="history" variant="segmented">
-            命中记录 ({history.length})
-          </TabsTrigger>
-        </TabsList>
+      {/* 2. 可选状态提示条（开关待保存时提示，常态隐藏） */}
+      {enabledPendingSave && (
+        <InlineNote tone="warn">
+          {config.enabled
+            ? '已开启智能重命名 Hook，请点击底部「保存配置」使其立即生效。'
+            : '已关闭智能重命名 Hook，请点击底部「保存配置」使其立即生效。'}
+        </InlineNote>
+      )}
 
-        {/* Tab 1: 规则配置 */}
-        <TabsContent value="config" className="space-y-4">
+      {/* 3. KPI 概览条（仅主视图展示） */}
+      {activeTab === 'config' && (
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+          <MetricTile
+            label="Hook 运行状态"
+            value={activeEnabled ? '已启用' : '未启用'}
+            hint={enabledPendingSave ? (config.enabled ? '待保存启用' : '待保存停用') : '整理入库重命名拦截'}
+            tone={activeEnabled ? 'ok' : 'neutral'}
+            icon={<Sparkles className="h-4 w-4" />}
+          />
+          <MetricTile
+            label="自定义替换词"
+            value={draftReplCount}
+            hint={`分隔符覆盖 ${config.separator_types.length} / ${fieldOptions.length} 字段`}
+            tone="accent"
+          />
+          <MetricTile
+            label="自定义模板分组"
+            value={draftTplCount}
+            hint="TMDB ID 优先于二级分类"
+            tone="info"
+          />
+          <MetricTile
+            label="整理生效次数"
+            value={`${stats.updated_calls ?? 0} / ${stats.total_calls ?? 0}`}
+            hint={stats.last_hit_at ? `最近生效 ${stats.last_hit_at}` : '试跑不计入统计'}
+            tone="neutral"
+          />
+        </div>
+      )}
+
+      {/* 4. 主内容分区 */}
+      {activeTab === 'config' && (
+        <div className="space-y-4">
           {/* 分隔符与适用字段 */}
           <Surface padding="md" className="space-y-4">
-            <div className="flex flex-wrap items-start justify-between gap-2">
-              <div>
-                <h3 className="text-sm font-semibold text-[var(--fg-primary)]">分隔符与字段范围</h3>
-                <p className="mt-0.5 text-xs text-[var(--fg-secondary)]">
-                  统一选中字段内部的空白字符，并定制 customization 自定义占位符多词连接符
-                </p>
-              </div>
-              <Button
-                size="xs"
-                variant="outline"
-                disabled={busy !== null}
-                onClick={() => setConfirmReset(true)}
-              >
-                <RotateCcw className="h-3.5 w-3.5" />
-                恢复默认示例
-              </Button>
-            </div>
+            <SectionHeader
+              title="基础开关与分隔符策略"
+              description="统一选中字段内部的空白字符，并定制 customization 自定义占位符多词连接符"
+              actions={
+                <Button size="xs" variant="outline" disabled={busy !== null} onClick={() => setConfirmReset(true)}>
+                  <RotateCcw className="h-3.5 w-3.5" />
+                  恢复默认示例
+                </Button>
+              }
+            />
+
+            <SettingRow
+              title="启用智能重命名 Hook"
+              description="开启并保存后，在媒体整理入库阶段自动应用分隔符、替换词与分组模板"
+              control={
+                <Switch
+                  checked={config.enabled}
+                  onCheckedChange={(checked: boolean) => setConfig(prev => ({ ...prev, enabled: checked }))}
+                  aria-label="启用智能重命名"
+                />
+              }
+            />
 
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
               <div className="space-y-2">
@@ -573,23 +695,16 @@ export default function SmartRenamePanel({ pluginId, sdk }: PluginPanelProps) {
                   className="font-mono"
                 />
                 <div className="flex flex-wrap items-center gap-1.5">
-                  {SEPARATOR_PRESETS.map(p => {
-                    const active = config.separator === p.value
-                    return (
-                      <button
-                        key={p.label}
-                        type="button"
-                        onClick={() => setConfig(prev => ({ ...prev, separator: p.value }))}
-                        className={`px-2 py-1 rounded-md text-xs border transition-colors ${
-                          active
-                            ? 'border-[var(--accent)] bg-[var(--accent-subtle)] text-[var(--accent-text)] font-medium'
-                            : 'border-[var(--border-hairline)] bg-[var(--tile-bg)] text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]'
-                        }`}
-                      >
-                        {p.label}
-                      </button>
-                    )
-                  })}
+                  {SEPARATOR_PRESETS.map(p => (
+                    <ChoiceChip
+                      key={p.label}
+                      size="sm"
+                      selected={config.separator === p.value}
+                      onClick={() => setConfig(prev => ({ ...prev, separator: p.value }))}
+                    >
+                      {p.label}
+                    </ChoiceChip>
+                  ))}
                 </div>
               </div>
 
@@ -611,7 +726,9 @@ export default function SmartRenamePanel({ pluginId, sdk }: PluginPanelProps) {
 
             <div className="space-y-2">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <Label>分隔符适用范围（已选 {config.separator_types.length} / {fieldOptions.length}）</Label>
+                <Label>
+                  分隔符适用范围（已选 {config.separator_types.length} / {fieldOptions.length}）
+                </Label>
                 <div className="flex items-center gap-1.5">
                   <Button
                     size="xs"
@@ -638,36 +755,26 @@ export default function SmartRenamePanel({ pluginId, sdk }: PluginPanelProps) {
                   </Button>
                 </div>
               </div>
+
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
                 {fieldOptions.map(opt => {
                   const selected = config.separator_types.includes(opt.value)
                   return (
-                    <button
+                    <ChoiceChip
                       key={opt.value}
-                      type="button"
+                      selected={selected}
                       onClick={() => toggleSeparatorType(opt.value)}
-                      className={`flex items-start justify-between gap-2 p-2.5 rounded-lg border text-left transition-colors ${
-                        selected
-                          ? 'border-[var(--accent)] bg-[var(--accent-subtle)]'
-                          : 'border-[var(--border-hairline)] bg-[var(--tile-bg)] hover:border-[var(--border-strong)]'
-                      }`}
+                      title={opt.desc}
+                      className="w-full h-12 px-3 justify-between text-left"
                     >
-                      <div className="min-w-0">
-                        <div className="text-xs font-mono font-medium text-[var(--fg-primary)] truncate">
-                          {opt.label}
-                        </div>
-                        <div className="mt-0.5 text-[11px] text-[var(--fg-secondary)] truncate">{opt.desc}</div>
-                      </div>
-                      <span
-                        className={`mt-0.5 h-4 w-4 rounded flex items-center justify-center shrink-0 border ${
-                          selected
-                            ? 'bg-[var(--accent)] border-[var(--accent)] text-white'
-                            : 'border-[var(--border-strong)] bg-transparent'
-                        }`}
-                      >
-                        {selected && <Check className="h-3 w-3" />}
+                      <span className="min-w-0 flex-1">
+                        <span className="block text-xs font-mono font-medium truncate">{opt.label}</span>
+                        <span className="block mt-0.5 text-[11px] font-normal text-[var(--fg-muted)] truncate">
+                          {opt.desc}
+                        </span>
                       </span>
-                    </button>
+                      {selected && <Check className="h-3.5 w-3.5 shrink-0 text-[var(--accent-text)]" />}
+                    </ChoiceChip>
                   )
                 })}
               </div>
@@ -676,16 +783,11 @@ export default function SmartRenamePanel({ pluginId, sdk }: PluginPanelProps) {
 
           {/* 自定义替换词 */}
           <Surface padding="md" className="space-y-3">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <h3 className="text-sm font-semibold text-[var(--fg-primary)]">自定义替换词（正则前后瞻）</h3>
-                <p className="mt-0.5 text-xs text-[var(--fg-secondary)]">
-                  按行顺序在重命名结果上执行替换，兼容原版 Python/PCRE 正则语法（如 <code className="font-mono">(?i)</code>、
-                  <code className="font-mono">(?&lt;=...)</code>、<code className="font-mono">(?=...)</code>）
-                </p>
-              </div>
-              <Badge tone="neutral">{draftReplCount} 条规则</Badge>
-            </div>
+            <SectionHeader
+              title="自定义替换词（正则前后瞻）"
+              description="按行顺序在重命名结果上执行替换，兼容原版 Python/PCRE 正则语法（(?i)、(?<=...)、(?=...)）"
+              actions={<Badge tone="neutral">{draftReplCount} 条规则</Badge>}
+            />
 
             <Textarea
               rows={9}
@@ -696,45 +798,45 @@ export default function SmartRenamePanel({ pluginId, sdk }: PluginPanelProps) {
             />
 
             <InlineNote tone="info" icon={<Info className="h-4 w-4 shrink-0 mt-0.5" />}>
-              每行一条规则：<code className="font-mono">被替换词 =&gt; 替换词</code>（右侧留空或省略 <code className="font-mono">=&gt;</code> 表示删除匹配词），以 <code className="font-mono">#</code> 开头为注释。保存时会即时校验全部正则并内置 50ms 防 ReDoS 超时保护。
+              每行一条规则：<code className="font-mono">被替换词 =&gt; 替换词</code>（右侧留空或省略{' '}
+              <code className="font-mono">=&gt;</code> 表示删除匹配词），以 <code className="font-mono">#</code>{' '}
+              开头为注释。保存时会即时校验全部正则并内置 50ms 防 ReDoS 超时保护。
             </InlineNote>
           </Surface>
 
           {/* 自定义重命名模板分组 */}
           <Surface padding="md" className="space-y-3">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <h3 className="text-sm font-semibold text-[var(--fg-primary)]">自定义重命名模板分组</h3>
-                <p className="mt-0.5 text-xs text-[var(--fg-secondary)]">
-                  按二级分类名称或 TMDB ID 为特定影视指定独立重命名模板；同时命中时 TMDB ID 优先于二级分类
-                </p>
-              </div>
-              <div className="flex flex-wrap items-center gap-1.5">
-                <Button
-                  size="xs"
-                  variant="ghost"
-                  onClick={() =>
-                    appendTemplateExample(
-                      '日番:{{title}} ({{year}})/Season {{season}}/{{title}} - {{season_episode}}{% if videoFormat %} [{{videoFormat}}]{% endif %}{% if videoCodec %} [{{videoCodec}}]{% endif %}{{fileExt}}',
-                    )
-                  }
-                >
-                  + 日番示例
-                </Button>
-                <Button
-                  size="xs"
-                  variant="ghost"
-                  onClick={() =>
-                    appendTemplateExample(
-                      '220542:{{title}} ({{year}})/Season {{season}}/{{title}} {{season_episode}} [{{videoFormat}} {{videoCodec}}]{{fileExt}}',
-                    )
-                  }
-                >
-                  + TMDB 示例
-                </Button>
-                <Badge tone="neutral">{draftTplCount} 组模板</Badge>
-              </div>
-            </div>
+            <SectionHeader
+              title="自定义重命名模板分组"
+              description="按二级分类名称或 TMDB ID 为特定影视指定独立重命名模板；同时命中时 TMDB ID 优先于二级分类"
+              actions={
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <Button
+                    size="xs"
+                    variant="ghost"
+                    onClick={() =>
+                      appendTemplateExample(
+                        '日番:{{title}} ({{year}})/Season {{season}}/{{title}} - {{season_episode}}{% if videoFormat %} [{{videoFormat}}]{% endif %}{% if videoCodec %} [{{videoCodec}}]{% endif %}{{fileExt}}',
+                      )
+                    }
+                  >
+                    + 日番示例
+                  </Button>
+                  <Button
+                    size="xs"
+                    variant="ghost"
+                    onClick={() =>
+                      appendTemplateExample(
+                        '220542:{{title}} ({{year}})/Season {{season}}/{{title}} {{season_episode}} [{{videoFormat}} {{videoCodec}}]{{fileExt}}',
+                      )
+                    }
+                  >
+                    + TMDB 示例
+                  </Button>
+                  <Badge tone="neutral">{draftTplCount} 组模板</Badge>
+                </div>
+              }
+            />
 
             <Textarea
               rows={6}
@@ -746,163 +848,15 @@ export default function SmartRenamePanel({ pluginId, sdk }: PluginPanelProps) {
               className="font-mono text-xs leading-relaxed"
             />
           </Surface>
-        </TabsContent>
+        </div>
+      )}
 
-        {/* Tab 2: 沙盒试跑 */}
-        <TabsContent value="simulate" className="space-y-4">
-          <Surface padding="md" className="space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <h3 className="text-sm font-semibold text-[var(--fg-primary)]">实时重命名沙盒</h3>
-                <p className="mt-0.5 text-xs text-[var(--fg-secondary)]">
-                  直接基于当前编辑区草稿规则即时推演（无需先保存，也不影响真实文件）
-                </p>
-              </div>
-              <div className="flex flex-wrap items-center gap-1.5">
-                {SIM_PRESETS.map(preset => (
-                  <Button
-                    key={preset.id}
-                    size="xs"
-                    variant={simForm.id === preset.id ? 'secondary' : 'ghost'}
-                    onClick={() => {
-                      setSimForm(preset)
-                      setSimResult(null)
-                    }}
-                  >
-                    {preset.label}
-                  </Button>
-                ))}
-              </div>
-            </div>
-
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-              <div className="space-y-1.5">
-                <Label htmlFor="sim-title">标题 (title)</Label>
-                <Input
-                  id="sim-title"
-                  value={simForm.title}
-                  onChange={(e: any) => setSimForm(prev => ({ ...prev, title: e.target.value }))}
-                />
-              </div>
-              <div className="space-y-1.5">
-                <Label htmlFor="sim-cat">二级分类 (category)</Label>
-                <Input
-                  id="sim-cat"
-                  value={simForm.category}
-                  onChange={(e: any) => setSimForm(prev => ({ ...prev, category: e.target.value }))}
-                  placeholder="如 日番 / 欧美电影"
-                />
-              </div>
-              <div className="space-y-1.5">
-                <Label htmlFor="sim-tmdb">TMDB ID</Label>
-                <Input
-                  id="sim-tmdb"
-                  value={simForm.tmdb_id}
-                  onChange={(e: any) => setSimForm(prev => ({ ...prev, tmdb_id: e.target.value }))}
-                  className="font-mono"
-                />
-              </div>
-            </div>
-
-            <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
-              <div className="space-y-1.5">
-                <Label htmlFor="sim-year">年份 (year)</Label>
-                <Input
-                  id="sim-year"
-                  value={simForm.year}
-                  onChange={(e: any) => setSimForm(prev => ({ ...prev, year: e.target.value }))}
-                  className="font-mono"
-                />
-              </div>
-              <div className="space-y-1.5">
-                <Label htmlFor="sim-se">季集 (season_episode)</Label>
-                <Input
-                  id="sim-se"
-                  value={simForm.season_episode}
-                  onChange={(e: any) => setSimForm(prev => ({ ...prev, season_episode: e.target.value }))}
-                  placeholder="留空为电影"
-                  className="font-mono"
-                />
-              </div>
-              <div className="space-y-1.5">
-                <Label htmlFor="sim-vf">分辨率 (videoFormat)</Label>
-                <Input
-                  id="sim-vf"
-                  value={simForm.videoFormat}
-                  onChange={(e: any) => setSimForm(prev => ({ ...prev, videoFormat: e.target.value }))}
-                  className="font-mono"
-                />
-              </div>
-              <div className="space-y-1.5">
-                <Label htmlFor="sim-ext">扩展名 (fileExt)</Label>
-                <Input
-                  id="sim-ext"
-                  value={simForm.fileExt}
-                  onChange={(e: any) => setSimForm(prev => ({ ...prev, fileExt: e.target.value }))}
-                  className="font-mono"
-                />
-              </div>
-              <div className="space-y-1.5">
-                <Label htmlFor="sim-edition">版本 (edition)</Label>
-                <Input
-                  id="sim-edition"
-                  value={simForm.edition}
-                  onChange={(e: any) => setSimForm(prev => ({ ...prev, edition: e.target.value }))}
-                  className="font-mono"
-                />
-              </div>
-              <div className="space-y-1.5">
-                <Label htmlFor="sim-effect">特效 (effect)</Label>
-                <Input
-                  id="sim-effect"
-                  value={simForm.effect}
-                  onChange={(e: any) => setSimForm(prev => ({ ...prev, effect: e.target.value }))}
-                  className="font-mono"
-                />
-              </div>
-              <div className="space-y-1.5">
-                <Label htmlFor="sim-vc">视频编码 (videoCodec)</Label>
-                <Input
-                  id="sim-vc"
-                  value={simForm.videoCodec}
-                  onChange={(e: any) => setSimForm(prev => ({ ...prev, videoCodec: e.target.value }))}
-                  className="font-mono"
-                />
-              </div>
-              <div className="space-y-1.5">
-                <Label htmlFor="sim-ac">音频编码 (audioCodec)</Label>
-                <Input
-                  id="sim-ac"
-                  value={simForm.audioCodec}
-                  onChange={(e: any) => setSimForm(prev => ({ ...prev, audioCodec: e.target.value }))}
-                  className="font-mono"
-                />
-              </div>
-            </div>
-
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-              <div className="space-y-1.5">
-                <Label htmlFor="sim-cust">自定义占位符 (customization)</Label>
-                <Input
-                  id="sim-cust"
-                  value={simForm.customization}
-                  onChange={(e: any) => setSimForm(prev => ({ ...prev, customization: e.target.value }))}
-                  placeholder="如 HQ.中字"
-                  className="font-mono"
-                />
-              </div>
-              <div className="md:col-span-2 space-y-1.5">
-                <Label htmlFor="sim-tpl">基础重命名模板（未命中分组模板时使用）</Label>
-                <Input
-                  id="sim-tpl"
-                  value={simForm.template_string}
-                  onChange={(e: any) => setSimForm(prev => ({ ...prev, template_string: e.target.value }))}
-                  className="font-mono text-xs"
-                />
-              </div>
-            </div>
-
-            <div className="flex items-center justify-end gap-2">
+      {activeTab === 'simulate' && (
+        <Surface padding="md" className="space-y-4">
+          <SectionHeader
+            title="实时重命名沙盒"
+            description="直接基于当前编辑区草稿规则即时推演（无需先保存，也不影响真实文件）"
+            actions={
               <Button
                 size="sm"
                 variant="primary"
@@ -913,155 +867,297 @@ export default function SmartRenamePanel({ pluginId, sdk }: PluginPanelProps) {
                 <Play className="h-3.5 w-3.5" />
                 运行沙盒推演
               </Button>
-            </div>
+            }
+          />
 
-            {simResult && (
-              <div className="p-3.5 rounded-xl bg-[var(--tile-bg)] border border-[var(--border-hairline)] space-y-3">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <FlaskConical className="h-4 w-4 text-[var(--accent-text)]" />
-                    <span className="text-xs font-semibold text-[var(--fg-primary)]">推演结果</span>
-                    <Badge tone={simResult.updated ? 'ok' : 'neutral'}>
-                      {simResult.updated ? '已改写' : '无变化'}
-                    </Badge>
-                    <Badge tone="neutral">{formatTemplateSource(simResult.template_matched_by)}</Badge>
-                  </div>
-                  <Button
-                    size="xs"
-                    variant="ghost"
-                    onClick={() => void copyText(simResult.final_str)}
-                  >
-                    <Copy className="h-3.5 w-3.5" />
-                    复制最终路径
-                  </Button>
-                </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-xs text-[var(--fg-muted)]">快捷场景预设：</span>
+            {SIM_PRESETS.map(preset => (
+              <ChoiceChip
+                key={preset.id}
+                size="sm"
+                selected={simForm.id === preset.id}
+                onClick={() => {
+                  setSimForm(preset)
+                  setSimResult(null)
+                }}
+              >
+                {preset.label}
+              </ChoiceChip>
+            ))}
+          </div>
 
-                <div className="space-y-2 text-xs font-mono">
-                  <div className="p-2.5 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-hairline)]">
-                    <div className="text-[11px] font-sans text-[var(--fg-muted)] mb-1">原始渲染结果</div>
-                    <div className="text-[var(--fg-secondary)] break-all">{simResult.base_str || '(空)'}</div>
-                  </div>
-                  <div className="p-2.5 rounded-lg bg-[var(--bg-surface)] border border-[var(--accent)]/40">
-                    <div className="text-[11px] font-sans text-[var(--accent-text)] mb-1">智能重命名结果</div>
-                    <div className="text-[var(--fg-primary)] font-medium break-all">{simResult.final_str || '(空)'}</div>
-                  </div>
-                </div>
-
-                {changedFieldEntries.length > 0 && (
-                  <div className="space-y-1.5">
-                    <div className="text-[11px] font-medium text-[var(--fg-secondary)]">字段级分隔符改写</div>
-                    <div className="flex flex-wrap gap-1.5">
-                      {changedFieldEntries.map(([field, diff]) => (
-                        <span
-                          key={field}
-                          className="px-2 py-1 rounded bg-[var(--bg-surface)] border border-[var(--border-hairline)] text-[11px] font-mono text-[var(--fg-primary)]"
-                        >
-                          <span className="text-[var(--accent-text)]">{field}</span>: {diff}
-                        </span>
-                      ))}
-                    </div>
-                  </div>
-                )}
-
-                {Array.isArray(simResult.applied_words) && simResult.applied_words.length > 0 && (
-                  <div className="space-y-1.5">
-                    <div className="text-[11px] font-medium text-[var(--fg-secondary)]">
-                      命中的替换词 ({simResult.applied_words.length})
-                    </div>
-                    <div className="space-y-1">
-                      {simResult.applied_words.map((rule, idx) => (
-                        <div
-                          key={idx}
-                          className="px-2.5 py-1 rounded bg-[var(--bg-surface)] border border-[var(--border-hairline)] text-[11px] font-mono text-[var(--fg-secondary)] break-all"
-                        >
-                          {rule}
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                )}
-
-                {simResult.warning && (
-                  <InlineNote tone="warn">{simResult.warning}</InlineNote>
-                )}
-              </div>
-            )}
-          </Surface>
-        </TabsContent>
-
-        {/* Tab 3: 命中记录 */}
-        <TabsContent value="history" className="space-y-4">
-          <Surface padding="md" className="space-y-3.5">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <h3 className="text-sm font-semibold text-[var(--fg-primary)]">近期命中改写记录</h3>
-                <p className="mt-0.5 text-xs text-[var(--fg-secondary)]">
-                  保留最近 30 条实际整理入库触发的改写明细（名称识别预览与试跑不计入统计）
-                  {stats.last_hit_at ? ` · 最近生效于 ${stats.last_hit_at}` : ''}
-                </p>
-              </div>
-              <div className="flex items-center gap-2">
-                <Button
-                  size="xs"
-                  variant="ghost"
-                  disabled={busy !== null}
-                  onClick={() => void loadOverview(true)}
-                >
-                  <RefreshCw className="h-3.5 w-3.5" />
-                  刷新
-                </Button>
-                <Button
-                  size="xs"
-                  variant="outline"
-                  disabled={history.length === 0 || busy !== null}
-                  onClick={() => setConfirmClearHistory(true)}
-                >
-                  <Trash2 className="h-3.5 w-3.5" />
-                  清空记录
-                </Button>
-              </div>
-            </div>
-
-            {history.length === 0 ? (
-              <EmptyState
-                icon={<CheckCircle2 className="h-6 w-6" />}
-                title="暂无智能重命名命中记录"
-                description="启用并保存后，在实际媒体整理入库命中改写时，此处将实时展示改写前后路径对比；如需即时验证规则请使用「沙盒试跑」。"
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+            <div>
+              <Label htmlFor="sim-title">标题 (title)</Label>
+              <Input
+                id="sim-title"
+                value={simForm.title}
+                onChange={(e: any) => setSimForm(prev => ({ ...prev, title: e.target.value }))}
               />
-            ) : (
-              <div className="space-y-2.5">
-                {history.map(item => (
-                  <div
-                    key={item.id}
-                    className="p-3 rounded-lg bg-[var(--tile-bg)] border border-[var(--border-hairline)] space-y-2"
-                  >
-                    <div className="flex flex-wrap items-center gap-2 text-xs">
-                      <span className="font-mono text-[var(--fg-muted)]">{item.time}</span>
-                      {item.category && <Badge tone="neutral">{item.category}</Badge>}
-                      {item.tmdb_id ? <Badge tone="neutral">TMDB #{item.tmdb_id}</Badge> : null}
-                      {item.template_matched_by && (
-                        <Badge tone="ok">{formatTemplateSource(item.template_matched_by)}</Badge>
-                      )}
-                      {Array.isArray(item.applied_words) && item.applied_words.length > 0 && (
-                        <Badge tone="neutral">命中 {item.applied_words.length} 条替换词</Badge>
-                      )}
-                    </div>
-                    <div className="space-y-1 text-xs font-mono">
-                      <div className="text-[var(--fg-muted)] break-all">前：{item.before}</div>
-                      <div className="text-[var(--fg-primary)] break-all">后：{item.after}</div>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
-          </Surface>
-        </TabsContent>
-      </Tabs>
+            </div>
+            <div>
+              <Label htmlFor="sim-cat">二级分类 (category)</Label>
+              <Input
+                id="sim-cat"
+                value={simForm.category}
+                onChange={(e: any) => setSimForm(prev => ({ ...prev, category: e.target.value }))}
+                placeholder="如 日番 / 欧美电影"
+              />
+            </div>
+            <div>
+              <Label htmlFor="sim-tmdb">TMDB ID</Label>
+              <Input
+                id="sim-tmdb"
+                value={simForm.tmdb_id}
+                onChange={(e: any) => setSimForm(prev => ({ ...prev, tmdb_id: e.target.value }))}
+                className="font-mono"
+              />
+            </div>
+          </div>
 
+          <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+            <div>
+              <Label htmlFor="sim-year">年份 (year)</Label>
+              <Input
+                id="sim-year"
+                value={simForm.year}
+                onChange={(e: any) => setSimForm(prev => ({ ...prev, year: e.target.value }))}
+                className="font-mono"
+              />
+            </div>
+            <div>
+              <Label htmlFor="sim-se">季集 (season_episode)</Label>
+              <Input
+                id="sim-se"
+                value={simForm.season_episode}
+                onChange={(e: any) => setSimForm(prev => ({ ...prev, season_episode: e.target.value }))}
+                placeholder="留空为电影"
+                className="font-mono"
+              />
+            </div>
+            <div>
+              <Label htmlFor="sim-vf">分辨率 (videoFormat)</Label>
+              <Input
+                id="sim-vf"
+                value={simForm.videoFormat}
+                onChange={(e: any) => setSimForm(prev => ({ ...prev, videoFormat: e.target.value }))}
+                className="font-mono"
+              />
+            </div>
+            <div>
+              <Label htmlFor="sim-ext">扩展名 (fileExt)</Label>
+              <Input
+                id="sim-ext"
+                value={simForm.fileExt}
+                onChange={(e: any) => setSimForm(prev => ({ ...prev, fileExt: e.target.value }))}
+                className="font-mono"
+              />
+            </div>
+            <div>
+              <Label htmlFor="sim-edition">版本 (edition)</Label>
+              <Input
+                id="sim-edition"
+                value={simForm.edition}
+                onChange={(e: any) => setSimForm(prev => ({ ...prev, edition: e.target.value }))}
+                className="font-mono"
+              />
+            </div>
+            <div>
+              <Label htmlFor="sim-effect">特效 (effect)</Label>
+              <Input
+                id="sim-effect"
+                value={simForm.effect}
+                onChange={(e: any) => setSimForm(prev => ({ ...prev, effect: e.target.value }))}
+                className="font-mono"
+              />
+            </div>
+            <div>
+              <Label htmlFor="sim-vc">视频编码 (videoCodec)</Label>
+              <Input
+                id="sim-vc"
+                value={simForm.videoCodec}
+                onChange={(e: any) => setSimForm(prev => ({ ...prev, videoCodec: e.target.value }))}
+                className="font-mono"
+              />
+            </div>
+            <div>
+              <Label htmlFor="sim-ac">音频编码 (audioCodec)</Label>
+              <Input
+                id="sim-ac"
+                value={simForm.audioCodec}
+                onChange={(e: any) => setSimForm(prev => ({ ...prev, audioCodec: e.target.value }))}
+                className="font-mono"
+              />
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+            <div>
+              <Label htmlFor="sim-cust">自定义占位符 (customization)</Label>
+              <Input
+                id="sim-cust"
+                value={simForm.customization}
+                onChange={(e: any) => setSimForm(prev => ({ ...prev, customization: e.target.value }))}
+                placeholder="如 HQ.中字"
+                className="font-mono"
+              />
+            </div>
+            <div className="md:col-span-2">
+              <Label htmlFor="sim-tpl">基础重命名模板（未命中分组模板时使用）</Label>
+              <Input
+                id="sim-tpl"
+                value={simForm.template_string}
+                onChange={(e: any) => setSimForm(prev => ({ ...prev, template_string: e.target.value }))}
+                className="font-mono text-xs"
+              />
+            </div>
+          </div>
+
+          {simResult && (
+            <Well padding="md" className="space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <FlaskConical className="h-4 w-4 text-[var(--accent-text)]" />
+                  <span className="text-[13px] font-semibold text-[var(--fg-primary)]">推演结果</span>
+                  <Badge tone={simResult.updated ? 'ok' : 'neutral'}>{simResult.updated ? '已改写' : '无变化'}</Badge>
+                  <Badge tone="neutral">{formatTemplateSource(simResult.template_matched_by)}</Badge>
+                </div>
+                <Button size="xs" variant="ghost" onClick={() => void copyText(simResult.final_str)}>
+                  <Copy className="h-3.5 w-3.5" />
+                  复制最终路径
+                </Button>
+              </div>
+
+              <div className="space-y-2 text-xs font-mono">
+                <div className="p-3 rounded-[10px] bg-[var(--bg-surface)]">
+                  <div className="text-[11px] font-sans text-[var(--fg-muted)] mb-1">原始渲染结果</div>
+                  <div className="text-[var(--fg-secondary)] break-all">{simResult.base_str || '(空)'}</div>
+                </div>
+                <div className="p-3 rounded-[10px] bg-[var(--accent-soft)]">
+                  <div className="text-[11px] font-sans font-medium text-[var(--accent-text)] mb-1">智能重命名结果</div>
+                  <div className="text-[var(--fg-primary)] font-medium break-all">{simResult.final_str || '(空)'}</div>
+                </div>
+              </div>
+
+              {changedFieldEntries.length > 0 && (
+                <div className="space-y-2">
+                  <div className="text-[11px] font-medium text-[var(--fg-secondary)]">字段级分隔符改写</div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {changedFieldEntries.map(([field, diff]) => (
+                      <span
+                        key={field}
+                        className="px-2 py-1 rounded-md bg-[var(--bg-surface)] text-[11px] font-mono text-[var(--fg-primary)]"
+                      >
+                        <span className="text-[var(--accent-text)]">{field}</span>: {diff}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {Array.isArray(simResult.applied_words) && simResult.applied_words.length > 0 && (
+                <div className="space-y-2">
+                  <div className="text-[11px] font-medium text-[var(--fg-secondary)]">
+                    命中的替换词 ({simResult.applied_words.length})
+                  </div>
+                  <div className="space-y-1">
+                    {simResult.applied_words.map((rule, idx) => (
+                      <div
+                        key={idx}
+                        className="px-3 py-1.5 rounded-md bg-[var(--bg-surface)] text-[11px] font-mono text-[var(--fg-secondary)] break-all"
+                      >
+                        {rule}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {simResult.warning && <InlineNote tone="warn">{simResult.warning}</InlineNote>}
+            </Well>
+          )}
+        </Surface>
+      )}
+
+      {activeTab === 'history' && (
+        <Surface padding="none" className="overflow-hidden">
+          <div className="px-4 py-3 border-b border-[var(--border-subtle)] flex flex-wrap items-center justify-between gap-2">
+            <SectionHeader
+              title="近期命中改写记录"
+              description={`保留最近 30 条实际整理入库触发的改写明细（试跑不计入统计）${
+                stats.last_hit_at ? ` · 最近生效于 ${stats.last_hit_at}` : ''
+              }`}
+            />
+            <div className="flex items-center gap-2 shrink-0">
+              <Button size="xs" variant="ghost" disabled={busy !== null} onClick={() => void loadOverview(true)}>
+                <RefreshCw className="h-3.5 w-3.5" />
+                刷新
+              </Button>
+              <Button
+                size="xs"
+                variant="outline"
+                disabled={history.length === 0 || busy !== null}
+                onClick={() => setConfirmClearHistory(true)}
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                清空记录
+              </Button>
+            </div>
+          </div>
+
+          {history.length === 0 ? (
+            <EmptyState
+              icon={<CheckCircle2 className="h-6 w-6" />}
+              title="暂无智能重命名命中记录"
+              description="启用并保存后，在实际媒体整理入库命中改写时，此处将实时展示改写前后路径对比；如需即时验证规则请使用「沙盒试跑」。"
+            />
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full min-w-[540px] text-left border-collapse text-xs">
+                <thead>
+                  <tr className="bg-[var(--surface-recessed)] border-b border-[var(--border-subtle)] text-[11px] font-medium text-[var(--fg-muted)]">
+                    <th className="px-4 py-2 font-medium whitespace-nowrap">时间与来源</th>
+                    <th className="px-4 py-2 font-medium whitespace-nowrap">改写前后路径对比</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {history.map(item => (
+                    <tr
+                      key={item.id}
+                      className="border-b border-[var(--border-subtle)] last:border-b-0 hover:bg-[var(--tile-bg)] transition-colors align-top"
+                    >
+                      <td className="px-4 py-3 whitespace-nowrap">
+                        <div className="font-mono tabular-nums text-[var(--fg-muted)]">{item.time}</div>
+                        <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                          {item.category && <Badge tone="neutral">{item.category}</Badge>}
+                          {item.tmdb_id ? <Badge tone="neutral">TMDB #{item.tmdb_id}</Badge> : null}
+                          {item.template_matched_by && (
+                            <Badge tone="ok">{formatTemplateSource(item.template_matched_by)}</Badge>
+                          )}
+                          {Array.isArray(item.applied_words) && item.applied_words.length > 0 && (
+                            <Badge tone="accent">命中 {item.applied_words.length} 条替换词</Badge>
+                          )}
+                        </div>
+                      </td>
+                      <td className="px-4 py-3 font-mono space-y-1">
+                        <div className="text-[var(--fg-muted)] break-all">前：{item.before}</div>
+                        <div className="text-[var(--fg-primary)] break-all">后：{item.after}</div>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </Surface>
+      )}
+
+      {/* 5. 统一吸底未保存变更守卫 */}
       <UnsavedChangesBar
         visible={isDirty}
         saving={busy === 'save'}
-        saveText="保存并即时生效"
+        saveText="保存配置"
         discardText="放弃修改"
         onSave={() => void saveConfig()}
         onDiscard={() => {
@@ -1069,7 +1165,7 @@ export default function SmartRenamePanel({ pluginId, sdk }: PluginPanelProps) {
         }}
       />
 
-      <ConfirmDialog
+      <ConfirmModal
         open={confirmReset}
         onOpenChange={setConfirmReset}
         title="恢复原版默认示例配置？"
@@ -1080,7 +1176,7 @@ export default function SmartRenamePanel({ pluginId, sdk }: PluginPanelProps) {
         onConfirm={() => void resetDefaults()}
       />
 
-      <ConfirmDialog
+      <ConfirmModal
         open={confirmClearHistory}
         onOpenChange={setConfirmClearHistory}
         title="清空全部命中记录？"

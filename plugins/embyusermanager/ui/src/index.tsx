@@ -38,6 +38,27 @@ const DEFAULT_POLICY: EmbyPolicyForm = {
   simultaneous_stream_limit: 0,
 }
 
+interface AccessConfig {
+  enabled: boolean
+  allow_mode: string
+  allowed_servers: string[]
+  allow_emby_admin: boolean
+  subscribe_approval_enabled: boolean
+  approval_notify_telegram: boolean
+  approval_tg_chat_id: string
+  [key: string]: any
+}
+
+const DEFAULT_ACCESS_CONFIG: AccessConfig = {
+  enabled: true,
+  allow_mode: 'all',
+  allowed_servers: [],
+  allow_emby_admin: true,
+  subscribe_approval_enabled: false,
+  approval_notify_telegram: true,
+  approval_tg_chat_id: '',
+}
+
 function formatShortTime(raw?: string | null): string {
   if (!raw) return ''
   const d = new Date(raw)
@@ -78,12 +99,16 @@ async function copyTextSafe(text: string): Promise<boolean> {
 }
 
 /**
- * EmbyUserManager 完整精简面板（零独立 React 打包，原生复用主站 Quiet Workbench 原语）。
+ * EmbyUserManager 统一工作台面板（零独立 React 打包，对齐主站 Quiet Workbench 原语）。
  */
 export default function EmbyUserManagerPanel({ pluginId = 'EmbyUserManager', sdk }: PluginPanelProps) {
   const { ui, api, toast, lucide } = sdk
   const {
     Surface,
+    SectionHeader,
+    SegmentedControl,
+    InlineNote,
+    EmptyState,
     Button,
     Badge,
     StatusDot,
@@ -96,10 +121,6 @@ export default function EmbyUserManagerPanel({ pluginId = 'EmbyUserManager', sdk
     Checkbox,
     ConfirmDialog,
     Skeleton,
-    Tabs,
-    TabsList,
-    TabsTrigger,
-    TabsContent,
     Dialog,
     DialogContent,
     DialogHeader,
@@ -108,6 +129,108 @@ export default function EmbyUserManagerPanel({ pluginId = 'EmbyUserManager', sdk
     DialogBody,
     DialogFooter,
   } = ui
+
+  // 兼容旧宿主未导出新原语时的同构安全回退
+  const MetricTile =
+    ui.MetricTile ||
+    (({ label, value, hint, tone = 'neutral', icon, className = '' }: any) => {
+      const toneCls: Record<string, string> = {
+        neutral: 'text-[var(--fg-primary)]',
+        accent: 'text-[var(--accent-text)]',
+        info: 'text-[var(--status-info)]',
+        ok: 'text-[var(--status-ok)]',
+        warn: 'text-[var(--status-warn)]',
+        err: 'text-[var(--status-err)]',
+      }
+      return (
+        <Surface padding="sm" className={`min-w-0 ${className}`}>
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-medium text-[var(--fg-muted)] truncate">{label}</span>
+            {icon && <span className="text-[var(--fg-muted)] shrink-0">{icon}</span>}
+          </div>
+          <div
+            className={`mt-1.5 text-[20px] font-semibold tracking-[-0.02em] leading-7 tabular-nums truncate ${toneCls[tone] || toneCls.neutral}`}
+          >
+            {value}
+          </div>
+          {hint && <div className="mt-1 text-xs text-[var(--fg-muted)] leading-4 truncate">{hint}</div>}
+        </Surface>
+      )
+    })
+
+  const Well =
+    ui.Well ||
+    (({ padding = 'sm', interactive = false, className = '', children, ...rest }: any) => {
+      const padCls: Record<string, string> = {
+        none: 'p-0',
+        xs: 'p-2.5',
+        sm: 'p-3',
+        md: 'p-4',
+        lg: 'p-5',
+      }
+      return (
+        <div className={`${interactive ? 'mp-tile' : 'mp-well'} ${padCls[padding] || 'p-3'} ${className}`} {...rest}>
+          {children}
+        </div>
+      )
+    })
+
+  const SettingRow =
+    ui.SettingRow ||
+    (({ title, description, control, disabled = false, className = '', ...rest }: any) => (
+      <div
+        className={`mp-well flex items-center justify-between gap-3 px-3.5 py-2.5 min-h-[44px] ${disabled ? 'opacity-60' : ''} ${className}`}
+        {...rest}
+      >
+        <div className="min-w-0 flex-1">
+          <div className="text-[13px] font-medium text-[var(--fg-primary)] leading-5">{title}</div>
+          {description && <div className="mt-0.5 text-xs text-[var(--fg-muted)] leading-4">{description}</div>}
+        </div>
+        <div className="shrink-0 flex items-center gap-2">{control}</div>
+      </div>
+    ))
+
+  const ChoiceChip =
+    ui.ChoiceChip ||
+    (({ selected = false, size = 'md', className = '', children, ...rest }: any) => (
+      <button
+        type="button"
+        aria-pressed={selected}
+        className={`mp-touch-target inline-flex items-center justify-center gap-1.5 rounded-lg border text-xs font-medium whitespace-nowrap transition-colors duration-150 cursor-pointer disabled:pointer-events-none disabled:opacity-50 ${
+          size === 'sm' ? 'h-7 px-2.5' : 'h-8 px-3'
+        } ${
+          selected
+            ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] border-[color-mix(in_srgb,var(--accent-primary)_42%,transparent)]'
+            : 'bg-[var(--tile-bg)] text-[var(--fg-secondary)] border-transparent hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)]'
+        } ${className}`}
+        {...rest}
+      >
+        {children}
+      </button>
+    ))
+
+  const UnsavedChangesBar =
+    ui.UnsavedChangesBar ||
+    (({ visible, saving = false, onSave, onDiscard, saveText = '保存配置', discardText = '放弃修改' }: any) => {
+      if (!visible) return null
+      return (
+        <div className="sticky bottom-4 z-[var(--z-dropdown)] mt-4 flex items-center justify-between gap-3 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3.5 py-2.5">
+          <p className="flex items-center gap-2 min-w-0 text-[13px] font-medium text-[var(--fg-primary)]">
+            <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--status-warn)]" />
+            <span className="truncate">有未保存的更改</span>
+          </p>
+          <div className="flex items-center gap-2 shrink-0">
+            <Button variant="ghost" size="sm" disabled={saving} onClick={onDiscard}>
+              {discardText}
+            </Button>
+            <Button variant="primary" size="sm" loading={saving} onClick={() => void onSave()}>
+              {saveText}
+            </Button>
+          </div>
+        </div>
+      )
+    })
+
   const {
     UserPlus,
     RefreshCw,
@@ -122,7 +245,6 @@ export default function EmbyUserManagerPanel({ pluginId = 'EmbyUserManager', sdk
     Folder,
     Film,
     KeyRound,
-    CheckCircle2,
   } = lucide
 
   const base = `plugin/${encodeURIComponent(pluginId)}/action`
@@ -135,15 +257,8 @@ export default function EmbyUserManagerPanel({ pluginId = 'EmbyUserManager', sdk
   const [approvalFilter, setApprovalFilter] = useState<'all' | 'pending' | 'done'>('all')
   const [activeTab, setActiveTab] = useState<'users' | 'approvals' | 'policy'>('users')
   const [confirmClearApprovalsOpen, setConfirmClearApprovalsOpen] = useState(false)
-  const [config, setConfig] = useState<any>({
-    enabled: true,
-    allow_mode: 'all',
-    allowed_servers: [] as string[],
-    allow_emby_admin: true,
-    subscribe_approval_enabled: false,
-    approval_notify_telegram: true,
-    approval_tg_chat_id: '',
-  })
+  const [config, setConfig] = useState<AccessConfig>(DEFAULT_ACCESS_CONFIG)
+  const [savedConfig, setSavedConfig] = useState<AccessConfig>(DEFAULT_ACCESS_CONFIG)
   const [busy, setBusy] = useState<string | null>(null)
 
   // 新建用户弹窗与生成密码结果横幅
@@ -192,11 +307,13 @@ export default function EmbyUserManagerPanel({ pluginId = 'EmbyUserManager', sdk
       setServers(srvList)
       setUsers(Array.isArray(d.users) ? d.users : [])
       if (d.config) {
-        setConfig((p: any) => ({
-          ...p,
+        const nextCfg: AccessConfig = {
+          ...DEFAULT_ACCESS_CONFIG,
           ...d.config,
           allowed_servers: Array.isArray(d.config.allowed_servers) ? d.config.allowed_servers : [],
-        }))
+        }
+        setConfig(nextCfg)
+        setSavedConfig(nextCfg)
       }
       if (srvList.length > 0) {
         setNewUser(p => (p.server ? p : { ...p, server: srvList[0].name }))
@@ -481,6 +598,7 @@ export default function EmbyUserManagerPanel({ pluginId = 'EmbyUserManager', sdk
         return
       }
       toast.success(res?.message || '准入设置已保存')
+      setSavedConfig(config)
       void loadAll()
     } catch (err: any) {
       toast.error(err?.message || '保存失败')
@@ -489,8 +607,12 @@ export default function EmbyUserManagerPanel({ pluginId = 'EmbyUserManager', sdk
     }
   }
 
+  const discardConfig = () => {
+    setConfig(savedConfig)
+  }
+
   const toggleAllowedServer = (name: string) => {
-    setConfig((p: any) => {
+    setConfig((p: AccessConfig) => {
       const cur: string[] = Array.isArray(p.allowed_servers) ? p.allowed_servers : []
       const next = cur.includes(name) ? cur.filter(s => s !== name) : [...cur, name]
       return { ...p, allowed_servers: next }
@@ -512,6 +634,18 @@ export default function EmbyUserManagerPanel({ pluginId = 'EmbyUserManager', sdk
     [users],
   )
 
+  const configDirty = useMemo(() => {
+    return (
+      config.allow_mode !== savedConfig.allow_mode ||
+      (config.approval_tg_chat_id || '') !== (savedConfig.approval_tg_chat_id || '') ||
+      Boolean(config.allow_emby_admin !== false) !== Boolean(savedConfig.allow_emby_admin !== false) ||
+      Boolean(config.subscribe_approval_enabled) !== Boolean(savedConfig.subscribe_approval_enabled) ||
+      Boolean(config.approval_notify_telegram) !== Boolean(savedConfig.approval_notify_telegram) ||
+      JSON.stringify([...(config.allowed_servers || [])].sort()) !==
+        JSON.stringify([...(savedConfig.allowed_servers || [])].sort())
+    )
+  }, [config, savedConfig])
+
   const filteredUsers = useMemo(() => {
     const q = userSearch.trim().toLowerCase()
     return users.filter((u: any) => {
@@ -528,158 +662,130 @@ export default function EmbyUserManagerPanel({ pluginId = 'EmbyUserManager', sdk
     return approvals
   }, [approvals, approvalFilter])
 
+  const mainNavOptions = useMemo(
+    () => [
+      { value: 'users', label: '成员', badge: users.length },
+      {
+        value: 'approvals',
+        label: '求片审批',
+        badge: pendingApprovals.length > 0 ? pendingApprovals.length : undefined,
+      },
+      { value: 'policy', label: '准入设置' },
+    ],
+    [users.length, pendingApprovals.length],
+  )
+
   return (
     <div className="space-y-4">
-      {/* 紧凑单行概览与主操作栏 */}
-      <Surface padding="sm" className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-2 text-xs">
-          <span className="inline-flex items-center gap-1.5 h-7 px-2.5 rounded-md bg-[var(--tile-bg)] text-[var(--fg-secondary)]">
-            <Users className="h-3.5 w-3.5 text-[var(--accent-text)]" />
-            <span>服务器</span>
-            <b className="font-mono tabular-nums text-[var(--fg-primary)]">{servers.length}</b>
-          </span>
-          <span className="inline-flex items-center gap-1.5 h-7 px-2.5 rounded-md bg-[var(--tile-bg)] text-[var(--fg-secondary)]">
-            <span>成员</span>
-            <b className="font-mono tabular-nums text-[var(--fg-primary)]">{users.length}</b>
-          </span>
-          <span className="inline-flex items-center gap-1.5 h-7 px-2.5 rounded-md bg-[var(--tile-bg)] text-[var(--fg-secondary)]">
-            <span>订阅</span>
-            <b className="font-mono tabular-nums text-[var(--fg-primary)]">{totalSubs}</b>
-          </span>
-          <span
-            className={`inline-flex items-center gap-1.5 h-7 px-2.5 rounded-md ${
-              pendingApprovals.length > 0
-                ? 'bg-[var(--status-warn-soft)] text-[var(--status-warn)]'
-                : 'bg-[var(--tile-bg)] text-[var(--fg-secondary)]'
-            }`}
-          >
-            <span>待审批</span>
-            <b className="font-mono tabular-nums">{pendingApprovals.length}</b>
-          </span>
-        </div>
-
-        <div className="flex items-center gap-1.5 shrink-0">
-          <Button size="xs" variant="primary" onClick={() => setCreateOpen(true)}>
+      {/* 1. 单行顶部工作条：左侧唯一 SegmentedControl 主视图切换 + 右侧 ≤2 个高频动作 */}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <SegmentedControl
+          value={activeTab}
+          onValueChange={(v: string) => setActiveTab(v as 'users' | 'approvals' | 'policy')}
+          options={mainNavOptions}
+          roleMode="tab"
+        />
+        <div className="flex items-center gap-2 shrink-0">
+          <Button size="sm" variant="secondary" loading={busy === 'load'} onClick={() => void loadAll()}>
+            <RefreshCw className="h-3.5 w-3.5" /> 刷新
+          </Button>
+          <Button size="sm" variant="primary" onClick={() => setCreateOpen(true)}>
             <UserPlus className="h-3.5 w-3.5" /> 新建用户
           </Button>
-          <Button
-            size="icon"
-            variant="ghost"
-            className="h-7 w-7"
-            loading={busy === 'load'}
-            onClick={() => void loadAll()}
-            title="刷新"
-          >
-            <RefreshCw className="h-3.5 w-3.5" />
-          </Button>
         </div>
-      </Surface>
+      </div>
 
-      {/* 新建用户密码凭据提示横幅（可一键复制） */}
+      {/* 2. 可选状态提示条：新建用户密码凭据横幅（可一键复制） */}
       {createdBanner && (
-        <div className="rounded-lg border border-[color-mix(in_srgb,var(--status-ok)_35%,transparent)] bg-[var(--status-ok-soft)] px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
-          <div className="flex items-center gap-2 min-w-0 flex-wrap">
-            <CheckCircle2 className="h-4 w-4 text-[var(--status-ok)] shrink-0" />
-            <span className="font-medium text-[var(--fg-primary)]">
-              已创建账号（{createdBanner.server}）：
-            </span>
-            <span className="font-mono text-[var(--fg-primary)] mp-privacy">
-              {createdBanner.username} / {createdBanner.password}
-            </span>
+        <InlineNote tone="ok">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0 flex-wrap">
+              <span className="font-medium text-[var(--fg-primary)]">
+                已创建账号（{createdBanner.server}）：
+              </span>
+              <span className="font-mono text-[var(--fg-primary)] mp-privacy">
+                {createdBanner.username} / {createdBanner.password}
+              </span>
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <Button
+                size="xs"
+                variant="secondary"
+                onClick={async () => {
+                  const ok = await copyTextSafe(
+                    `服务器：${createdBanner.server}\n账号：${createdBanner.username}\n密码：${createdBanner.password}`,
+                  )
+                  if (ok) toast.info('已复制账号与密码')
+                  else toast.error('复制失败，请手动选中账号与密码复制')
+                }}
+              >
+                <Copy className="h-3 w-3" /> 复制凭据
+              </Button>
+              <Button
+                size="icon-xs"
+                variant="ghost"
+                aria-label="关闭提示"
+                onClick={() => setCreatedBanner(null)}
+              >
+                <X className="h-3.5 w-3.5" />
+              </Button>
+            </div>
           </div>
-          <div className="flex items-center gap-1.5 shrink-0">
-            <Button
-              size="xs"
-              variant="secondary"
-              onClick={async () => {
-                const ok = await copyTextSafe(
-                  `服务器：${createdBanner.server}\n账号：${createdBanner.username}\n密码：${createdBanner.password}`,
-                )
-                if (ok) toast.info('已复制账号与密码')
-                else toast.error('复制失败，请手动选中账号与密码复制')
-              }}
-            >
-              <Copy className="h-3 w-3" /> 复制凭据
-            </Button>
-            <button
-              type="button"
-              onClick={() => setCreatedBanner(null)}
-              aria-label="关闭提示"
-              className="h-6 w-6 rounded inline-flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] cursor-pointer"
-            >
-              <X className="h-3.5 w-3.5" />
-            </button>
-          </div>
+        </InlineNote>
+      )}
+
+      {/* 3. KPI 概览条（仅主视图展示） */}
+      {activeTab === 'users' && (
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+          <MetricTile label="Emby 服务器" value={servers.length} tone="accent" icon={<Users className="h-4 w-4" />} />
+          <MetricTile label="成员总数" value={users.length} tone="neutral" />
+          <MetricTile label="名下订阅" value={totalSubs} tone="info" />
+          <MetricTile
+            label="待审批求片"
+            value={pendingApprovals.length}
+            tone={pendingApprovals.length > 0 ? 'warn' : 'neutral'}
+          />
         </div>
       )}
 
-      {/* 3 个核心分段 Tab */}
-      <Tabs
-        value={activeTab}
-        onValueChange={(v: string) => setActiveTab(v as 'users' | 'approvals' | 'policy')}
-        className="space-y-3.5"
-      >
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <TabsList variant="segmented">
-            <TabsTrigger value="users" variant="segmented">
-              成员 ({users.length})
-            </TabsTrigger>
-            <TabsTrigger value="approvals" variant="segmented">
-              求片审批
-              {pendingApprovals.length > 0 && (
-                <span className="text-[11px] font-mono text-[var(--status-warn)]">{pendingApprovals.length}</span>
-              )}
-            </TabsTrigger>
-            <TabsTrigger value="policy" variant="segmented">
-              准入设置
-            </TabsTrigger>
-          </TabsList>
-
-          {activeTab === 'users' && (
-            <div className="flex items-center gap-2 flex-wrap">
-              {users.length > 0 && (
-                <div className="mp-tab-groove inline-flex items-center gap-0.5">
-                  {(
-                    [
-                      { id: 'all', label: '全部' },
-                      { id: 'allowed', label: '可登录' },
-                      { id: 'blocked', label: '已拦截' },
-                    ] as const
-                  ).map(item => (
-                    <button
-                      key={item.id}
-                      type="button"
-                      onClick={() => setUserAccessFilter(item.id)}
-                      className={`h-[26px] px-2.5 rounded-[6px] text-xs font-medium transition-all cursor-pointer border ${
-                        userAccessFilter === item.id
-                          ? 'bg-[var(--mp-tab-active-bg)] text-[var(--fg-primary)] border-[var(--mp-tab-active-border)]'
-                          : 'border-transparent text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]'
-                      }`}
-                    >
-                      {item.label}
-                    </button>
-                  ))}
+      {/* 4. 主内容分区 */}
+      {activeTab === 'users' && (
+        <Surface padding="none" className="overflow-hidden">
+          <div className="px-4 py-3 border-b border-[var(--border-subtle)]">
+            <SectionHeader
+              title="Emby 成员列表"
+              description="管理多服务器 Emby 账号策略、登录准入与求片免审权限"
+              actions={
+                <div className="flex items-center gap-2 flex-wrap">
+                  {users.length > 0 && (
+                    <SegmentedControl
+                      value={userAccessFilter}
+                      onValueChange={(v: string) => setUserAccessFilter(v as 'all' | 'allowed' | 'blocked')}
+                      options={[
+                        { value: 'all', label: '全部' },
+                        { value: 'allowed', label: '可登录' },
+                        { value: 'blocked', label: '已拦截' },
+                      ]}
+                    />
+                  )}
+                  {users.length > 3 && (
+                    <SearchInput
+                      size="sm"
+                      value={userSearch}
+                      onValueChange={setUserSearch}
+                      placeholder="搜索成员..."
+                      className="w-40 sm:w-48"
+                    />
+                  )}
                 </div>
-              )}
-              {users.length > 3 && (
-                <SearchInput
-                  size="sm"
-                  value={userSearch}
-                  onValueChange={setUserSearch}
-                  placeholder="搜索成员..."
-                  className="w-40 sm:w-48"
-                />
-              )}
-            </div>
-          )}
-        </div>
+              }
+            />
+          </div>
 
-        {/* 1. 成员管理 */}
-        <TabsContent value="users">
-          <Surface padding="none" className="overflow-x-auto">
+          <div className="overflow-x-auto">
             <table className="w-full text-left border-collapse text-xs">
               <thead>
-                <tr className="bg-[var(--surface-recessed)] border-b border-[var(--border-hairline)] text-[var(--fg-muted)]">
+                <tr className="bg-[var(--surface-recessed)] border-b border-[var(--border-subtle)] text-[var(--fg-muted)] mp-text-ui">
                   <th className="px-4 py-2 font-medium">成员</th>
                   <th className="px-3 py-2 font-medium">服务器</th>
                   <th className="px-3 py-2 font-medium">权限与准入</th>
@@ -687,7 +793,7 @@ export default function EmbyUserManagerPanel({ pluginId = 'EmbyUserManager', sdk
                   <th className="px-4 py-2 font-medium text-right">管理操作</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-[var(--border-hairline)]">
+              <tbody>
                 {filteredUsers.length === 0 ? (
                   <tr>
                     <td colSpan={5} className="px-4 py-10 text-center text-[var(--fg-muted)]">
@@ -700,11 +806,15 @@ export default function EmbyUserManagerPanel({ pluginId = 'EmbyUserManager', sdk
                     const inBlacklist = Boolean(u.in_blacklist ?? u.is_blacklisted)
                     const inWhitelist = Boolean(u.in_whitelist ?? u.is_whitelisted)
                     const subCount = Number(u.total_sub_count ?? u.subscribe_count ?? 0)
-                    const isBlocked = u.access_status === 'blocked' || u.emby_is_disabled || inBlacklist || u.is_active === false
+                    const isBlocked =
+                      u.access_status === 'blocked' || u.emby_is_disabled || inBlacklist || u.is_active === false
                     const lastActive = formatShortTime(u.last_activity_date || u.last_login_date)
 
                     return (
-                      <tr key={u.username} className="hover:bg-[var(--tile-bg)]">
+                      <tr
+                        key={u.username}
+                        className="border-b border-[var(--border-subtle)] last:border-b-0 hover:bg-[var(--tile-bg)] transition-colors"
+                      >
                         <td className="px-4 py-2.5">
                           <div className="flex items-center gap-2">
                             <StatusDot status={isBlocked ? 'err' : 'ok'} />
@@ -714,13 +824,13 @@ export default function EmbyUserManagerPanel({ pluginId = 'EmbyUserManager', sdk
                             {u.registered_in_mp && u.is_active === false && <Badge tone="warn">MP 停用</Badge>}
                           </div>
                           {lastActive && (
-                            <div className="text-[11px] text-[var(--fg-muted)] pl-4 mt-0.5 font-mono">
+                            <div className="mp-text-ui text-[var(--fg-muted)] pl-4 mt-0.5 font-mono tabular-nums">
                               活跃 {lastActive}
                             </div>
                           )}
                         </td>
                         <td className="px-3 py-2.5">
-                          <div className="flex flex-wrap gap-1">
+                          <div className="flex flex-wrap gap-1.5">
                             {(u.emby_servers || []).length > 0 ? (
                               (u.emby_servers || []).map((s: string) => (
                                 <Badge key={s} tone="neutral">
@@ -733,7 +843,7 @@ export default function EmbyUserManagerPanel({ pluginId = 'EmbyUserManager', sdk
                           </div>
                         </td>
                         <td className="px-3 py-2.5">
-                          <div className="flex flex-wrap gap-1" title={u.access_reason || ''}>
+                          <div className="flex flex-wrap gap-1.5" title={u.access_reason || ''}>
                             {inWhitelist && <Badge tone="info">白名单</Badge>}
                             {exempt && <Badge tone="ok">求片免审</Badge>}
                             {inBlacklist && <Badge tone="err">黑名单</Badge>}
@@ -746,23 +856,20 @@ export default function EmbyUserManagerPanel({ pluginId = 'EmbyUserManager', sdk
                           </div>
                         </td>
                         <td className="px-3 py-2.5">
-                          <button
-                            type="button"
+                          <Button
+                            size="xs"
+                            variant="secondary"
+                            className="font-mono tabular-nums"
                             onClick={() => openManageDialog(u, 'subscribes')}
-                            className="inline-flex items-center gap-1 h-6 px-2 rounded-md bg-[var(--tile-bg)] hover:bg-[var(--tile-hover-bg)] font-mono tabular-nums text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] cursor-pointer transition-colors"
                             title="查看该用户的订阅"
                           >
                             <Film className="h-3 w-3 opacity-70" />
                             {subCount}
-                          </button>
+                          </Button>
                         </td>
                         <td className="px-4 py-2.5">
-                          <div className="flex items-center justify-end gap-1 flex-wrap">
-                            <Button
-                              size="xs"
-                              variant="tonal"
-                              onClick={() => openManageDialog(u, 'account')}
-                            >
+                          <div className="flex items-center justify-end gap-1.5 flex-wrap">
+                            <Button size="xs" variant="tonal" onClick={() => openManageDialog(u, 'account')}>
                               <Edit3 className="h-3 w-3" /> 管理
                             </Button>
                             {config.allow_mode === 'whitelist' && (
@@ -792,9 +899,8 @@ export default function EmbyUserManagerPanel({ pluginId = 'EmbyUserManager', sdk
                               <Shield className="h-3 w-3" /> {inBlacklist ? '解封' : '拉黑'}
                             </Button>
                             <Button
-                              size="icon"
+                              size="icon-sm"
                               variant="ghost"
-                              className="h-7 w-7"
                               onClick={() => openDeleteDialog(u)}
                               title="删除成员"
                             >
@@ -808,198 +914,210 @@ export default function EmbyUserManagerPanel({ pluginId = 'EmbyUserManager', sdk
                 )}
               </tbody>
             </table>
-          </Surface>
-        </TabsContent>
+          </div>
+        </Surface>
+      )}
 
-        {/* 2. 求片审批 */}
-        <TabsContent value="approvals">
-          <Surface padding="none" className="overflow-hidden">
-            <div className="px-4 py-2.5 border-b border-[var(--border-hairline)] flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <div className="mp-tab-groove inline-flex items-center gap-0.5">
-                  {(
-                    [
-                      { id: 'all', label: `全部 (${approvals.length})` },
-                      { id: 'pending', label: `待审批 (${pendingApprovals.length})` },
-                      { id: 'done', label: `已处理 (${approvals.length - pendingApprovals.length})` },
-                    ] as const
-                  ).map(it => (
-                    <button
-                      key={it.id}
-                      type="button"
-                      onClick={() => setApprovalFilter(it.id)}
-                      className={`h-[24px] px-2 rounded-[5px] text-[11.5px] font-medium cursor-pointer border transition-all ${
-                        approvalFilter === it.id
-                          ? 'bg-[var(--mp-tab-active-bg)] text-[var(--fg-primary)] border-[var(--mp-tab-active-border)]'
-                          : 'border-transparent text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]'
-                      }`}
+      {activeTab === 'approvals' && (
+        <Surface padding="none" className="overflow-hidden">
+          <div className="px-4 py-3 border-b border-[var(--border-subtle)]">
+            <SectionHeader
+              title="求片审批队列"
+              description="审核普通成员发起的媒体订阅申请，支持自动通过、标记手动入库或拒绝"
+              actions={
+                <div className="flex items-center gap-2 flex-wrap">
+                  <SegmentedControl
+                    value={approvalFilter}
+                    onValueChange={(v: string) => setApprovalFilter(v as 'all' | 'pending' | 'done')}
+                    options={[
+                      { value: 'all', label: '全部', badge: approvals.length },
+                      { value: 'pending', label: '待审批', badge: pendingApprovals.length },
+                      { value: 'done', label: '已处理', badge: approvals.length - pendingApprovals.length },
+                    ]}
+                  />
+                  {approvals.some((a: any) => a.status !== 'pending') && (
+                    <Button
+                      size="xs"
+                      variant="ghost"
+                      loading={busy === 'clear-approvals'}
+                      disabled={busy === 'clear-approvals'}
+                      onClick={() => setConfirmClearApprovalsOpen(true)}
                     >
-                      {it.label}
-                    </button>
-                  ))}
+                      清理已处理
+                    </Button>
+                  )}
                 </div>
-              </div>
-              {approvals.some((a: any) => a.status !== 'pending') && (
-                <Button
-                  size="xs"
-                  variant="ghost"
-                  loading={busy === 'clear-approvals'}
-                  disabled={busy === 'clear-approvals'}
-                  onClick={() => setConfirmClearApprovalsOpen(true)}
-                >
-                  清理已处理
-                </Button>
-              )}
-            </div>
-            <div className="divide-y divide-[var(--border-hairline)]">
-              {filteredApprovals.length === 0 ? (
-                <div className="py-10 text-center text-xs text-[var(--fg-muted)]">暂无求片审批</div>
-              ) : (
-                filteredApprovals.map((a: any) => {
-                  const st = APPROVAL_STATUS_META[a.status] || { label: a.status, tone: 'neutral' as const }
-                  const reqId = a.request_id || a.id
-                  const title = a.title || a.name || '未命名求片'
-                  const seasonText = a.season != null ? `第 ${a.season} 季` : ''
-                  return (
-                    <div
-                      key={a.id || reqId}
-                      className="px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
-                    >
-                      <div className="min-w-0 space-y-1">
-                        <div className="flex items-center gap-2 flex-wrap">
-                          <Badge tone={st.tone}>{st.label}</Badge>
-                          <span className="text-[13px] font-semibold text-[var(--fg-primary)] mp-privacy">{title}</span>
-                          {seasonText && <Badge tone="neutral">{seasonText}</Badge>}
-                          {a.year && <span className="text-xs font-mono text-[var(--fg-muted)]">({a.year})</span>}
-                          <span className="text-xs text-[var(--fg-muted)] mp-privacy">· {a.username}</span>
-                          {a.created_at && (
-                            <span className="text-[11px] font-mono text-[var(--fg-muted)]">{a.created_at}</span>
-                          )}
-                        </div>
-                        {(a.note || a.overview) && (
-                          <div className="text-xs text-[var(--fg-secondary)] line-clamp-1">{a.note || a.overview}</div>
+              }
+            />
+          </div>
+
+          <div className="divide-y divide-[var(--border-subtle)]">
+            {filteredApprovals.length === 0 ? (
+              <EmptyState title="暂无求片审批" description="开启普通成员求片审批后，待处理申请会展示在这里。" />
+            ) : (
+              filteredApprovals.map((a: any) => {
+                const st = APPROVAL_STATUS_META[a.status] || { label: a.status, tone: 'neutral' as const }
+                const reqId = a.request_id || a.id
+                const title = a.title || a.name || '未命名求片'
+                const seasonText = a.season != null ? `第 ${a.season} 季` : ''
+                return (
+                  <div
+                    key={a.id || reqId}
+                    className="px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 hover:bg-[var(--tile-bg)] transition-colors"
+                  >
+                    <div className="min-w-0 space-y-1">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <Badge tone={st.tone}>{st.label}</Badge>
+                        <span className="text-[13px] font-semibold text-[var(--fg-primary)] mp-privacy">{title}</span>
+                        {seasonText && <Badge tone="neutral">{seasonText}</Badge>}
+                        {a.year && <span className="text-xs font-mono tabular-nums text-[var(--fg-muted)]">({a.year})</span>}
+                        <span className="text-xs text-[var(--fg-muted)] mp-privacy">· {a.username}</span>
+                        {a.created_at && (
+                          <span className="mp-text-ui font-mono tabular-nums text-[var(--fg-muted)]">{a.created_at}</span>
                         )}
                       </div>
-                      {a.status === 'pending' && (
-                        <div className="flex items-center gap-1.5 shrink-0">
-                          <Button
-                            size="xs"
-                            variant="primary"
-                            loading={busy === `appr-${reqId}`}
-                            onClick={() => void handleApproval(reqId, 'approve')}
-                          >
-                            <Check className="h-3 w-3" /> 通过
-                          </Button>
-                          <Button
-                            size="xs"
-                            variant="secondary"
-                            loading={busy === `appr-${reqId}`}
-                            onClick={() => void handleApproval(reqId, 'manual')}
-                          >
-                            手动入库
-                          </Button>
-                          <Button
-                            size="xs"
-                            variant="danger"
-                            loading={busy === `appr-${reqId}`}
-                            onClick={() => void handleApproval(reqId, 'reject')}
-                          >
-                            <X className="h-3 w-3" /> 拒绝
-                          </Button>
-                        </div>
+                      {(a.note || a.overview) && (
+                        <div className="text-xs text-[var(--fg-secondary)] line-clamp-1">{a.note || a.overview}</div>
                       )}
                     </div>
-                  )
-                })
-              )}
-            </div>
-          </Surface>
-        </TabsContent>
-
-        {/* 3. 准入设置 */}
-        <TabsContent value="policy">
-          <Surface padding="md" className="space-y-4">
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-              <div>
-                <Label>登录准入模式</Label>
-                <Select
-                  value={config.allow_mode || 'all'}
-                  onValueChange={(v: string) => setConfig((p: any) => ({ ...p, allow_mode: v }))}
-                  options={[
-                    { value: 'all', label: '全部允许' },
-                    { value: 'blacklist', label: '黑名单拦截' },
-                    { value: 'whitelist', label: '仅白名单允许' },
-                  ]}
-                />
-              </div>
-              <div>
-                <Label>审批通知 Telegram Chat ID（可选）</Label>
-                <Input
-                  value={config.approval_tg_chat_id || ''}
-                  onChange={(e: any) => setConfig((p: any) => ({ ...p, approval_tg_chat_id: e.target.value }))}
-                  placeholder="留空走系统默认通知渠道"
-                  className="font-mono text-xs mp-privacy"
-                />
-              </div>
-            </div>
-
-            {servers.length > 0 && (
-              <div>
-                <Label>允许登录的 Emby 服务器（不选表示全部允许）</Label>
-                <div className="flex flex-wrap gap-1.5 mt-1">
-                  {servers.map(s => {
-                    const active = (config.allowed_servers || []).includes(s.name)
-                    return (
-                      <button
-                        key={s.name}
-                        type="button"
-                        onClick={() => toggleAllowedServer(s.name)}
-                        className={`h-7 px-2.5 rounded-md text-xs font-medium border transition-colors cursor-pointer ${
-                          active
-                            ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] border-[color-mix(in_srgb,var(--accent-primary)_40%,transparent)]'
-                            : 'bg-[var(--tile-bg)] text-[var(--fg-secondary)] border-transparent hover:text-[var(--fg-primary)]'
-                        }`}
-                      >
-                        {s.name}
-                      </button>
-                    )
-                  })}
-                </div>
-              </div>
+                    {a.status === 'pending' && (
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <Button
+                          size="xs"
+                          variant="primary"
+                          loading={busy === `appr-${reqId}`}
+                          onClick={() => void handleApproval(reqId, 'approve')}
+                        >
+                          <Check className="h-3 w-3" /> 通过
+                        </Button>
+                        <Button
+                          size="xs"
+                          variant="secondary"
+                          loading={busy === `appr-${reqId}`}
+                          onClick={() => void handleApproval(reqId, 'manual')}
+                        >
+                          手动入库
+                        </Button>
+                        <Button
+                          size="xs"
+                          variant="danger"
+                          loading={busy === `appr-${reqId}`}
+                          onClick={() => void handleApproval(reqId, 'reject')}
+                        >
+                          <X className="h-3 w-3" /> 拒绝
+                        </Button>
+                      </div>
+                    )}
+                  </div>
+                )
+              })
             )}
+          </div>
+        </Surface>
+      )}
 
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-              <div className="mp-switch-card flex items-center justify-between gap-2 min-h-[40px]">
-                <span className="text-xs text-[var(--fg-primary)]">允许 Emby 管理员登录</span>
+      {activeTab === 'policy' && (
+        <Surface padding="md" className="space-y-4">
+          <SectionHeader
+            title="准入与审批设置"
+            description="配置登录准入模式、允许登录的 Emby 服务器范围及求片审批推送策略"
+          />
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div>
+              <Label>登录准入模式</Label>
+              <Select
+                value={config.allow_mode || 'all'}
+                onValueChange={(v: string) => setConfig((p: AccessConfig) => ({ ...p, allow_mode: v }))}
+                options={[
+                  { value: 'all', label: '全部允许' },
+                  { value: 'blacklist', label: '黑名单拦截' },
+                  { value: 'whitelist', label: '仅白名单允许' },
+                ]}
+              />
+            </div>
+            <div>
+              <Label>审批通知 Telegram Chat ID（可选）</Label>
+              <Input
+                value={config.approval_tg_chat_id || ''}
+                onChange={(e: any) => setConfig((p: AccessConfig) => ({ ...p, approval_tg_chat_id: e.target.value }))}
+                placeholder="留空走系统默认通知渠道"
+                className="font-mono text-xs mp-privacy"
+              />
+            </div>
+          </div>
+
+          {servers.length > 0 && (
+            <Well padding="sm" className="space-y-2">
+              <div className="text-xs font-medium text-[var(--fg-secondary)]">
+                允许登录的 Emby 服务器（不选表示全部允许）
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {servers.map(s => {
+                  const active = (config.allowed_servers || []).includes(s.name)
+                  return (
+                    <ChoiceChip
+                      key={s.name}
+                      size="sm"
+                      selected={active}
+                      onClick={() => toggleAllowedServer(s.name)}
+                    >
+                      {s.name}
+                    </ChoiceChip>
+                  )
+                })}
+              </div>
+            </Well>
+          )}
+
+          <div className="space-y-2">
+            <SettingRow
+              title="允许 Emby 管理员登录"
+              description="Emby 管理员账号默认放行登录 MoviePilot"
+              control={
                 <Switch
                   checked={config.allow_emby_admin !== false}
-                  onCheckedChange={(v: boolean) => setConfig((p: any) => ({ ...p, allow_emby_admin: v }))}
+                  onCheckedChange={(v: boolean) => setConfig((p: AccessConfig) => ({ ...p, allow_emby_admin: v }))}
                 />
-              </div>
-              <div className="mp-switch-card flex items-center justify-between gap-2 min-h-[40px]">
-                <span className="text-xs text-[var(--fg-primary)]">普通成员求片需审批</span>
+              }
+            />
+            <SettingRow
+              title="普通成员求片需审批"
+              description="开启后非免审普通成员发起订阅将进入审批队列"
+              control={
                 <Switch
                   checked={Boolean(config.subscribe_approval_enabled)}
-                  onCheckedChange={(v: boolean) => setConfig((p: any) => ({ ...p, subscribe_approval_enabled: v }))}
+                  onCheckedChange={(v: boolean) =>
+                    setConfig((p: AccessConfig) => ({ ...p, subscribe_approval_enabled: v }))
+                  }
                 />
-              </div>
-              <div className="mp-switch-card flex items-center justify-between gap-2 min-h-[40px]">
-                <span className="text-xs text-[var(--fg-primary)]">审批推送至 Telegram</span>
+              }
+            />
+            <SettingRow
+              title="审批推送至 Telegram"
+              description="有新的求片审批申请时推送提醒消息至 Telegram"
+              control={
                 <Switch
                   checked={Boolean(config.approval_notify_telegram)}
-                  onCheckedChange={(v: boolean) => setConfig((p: any) => ({ ...p, approval_notify_telegram: v }))}
+                  onCheckedChange={(v: boolean) =>
+                    setConfig((p: AccessConfig) => ({ ...p, approval_notify_telegram: v }))
+                  }
                 />
-              </div>
-            </div>
+              }
+            />
+          </div>
+        </Surface>
+      )}
 
-            <div className="flex justify-end">
-              <Button size="sm" variant="primary" loading={busy === 'cfg'} onClick={() => void saveConfig()}>
-                <Save className="h-3.5 w-3.5" /> 保存设置
-              </Button>
-            </div>
-          </Surface>
-        </TabsContent>
-      </Tabs>
+      {/* 5. 统一未保存吸底栏 */}
+      <UnsavedChangesBar
+        visible={configDirty}
+        saving={busy === 'cfg'}
+        saveText="保存配置"
+        discardText="放弃修改"
+        onSave={() => void saveConfig()}
+        onDiscard={discardConfig}
+      />
 
       {/* ==================== 管理用户弹窗（核心 Emby 账号与权限 CRUD） ==================== */}
       <Dialog
@@ -1020,33 +1138,18 @@ export default function EmbyUserManagerPanel({ pluginId = 'EmbyUserManager', sdk
 
           <DialogBody className="space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="mp-tab-groove inline-flex items-center gap-0.5">
-                <button
-                  type="button"
-                  onClick={() => setManageTab('account')}
-                  className={`h-7 px-3 rounded-[6px] text-xs font-medium cursor-pointer border transition-all ${
-                    manageTab === 'account'
-                      ? 'bg-[var(--mp-tab-active-bg)] text-[var(--fg-primary)] border-[var(--mp-tab-active-border)]'
-                      : 'border-transparent text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]'
-                  }`}
-                >
-                  账号与权限
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setManageTab('subscribes')}
-                  className={`h-7 px-3 rounded-[6px] text-xs font-medium cursor-pointer border transition-all ${
-                    manageTab === 'subscribes'
-                      ? 'bg-[var(--mp-tab-active-bg)] text-[var(--fg-primary)] border-[var(--mp-tab-active-border)]'
-                      : 'border-transparent text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]'
-                  }`}
-                >
-                  名下订阅 ({manageSubs.length})
-                </button>
-              </div>
+              <SegmentedControl
+                value={manageTab}
+                onValueChange={(v: string) => setManageTab(v as 'account' | 'subscribes')}
+                options={[
+                  { value: 'account', label: '账号与权限' },
+                  { value: 'subscribes', label: '名下订阅', badge: manageSubs.length },
+                ]}
+                roleMode="tab"
+              />
 
               {manageTab === 'account' && (manageUser?.emby_servers || []).length > 1 && (
-                <div className="flex items-center gap-1.5 text-xs">
+                <div className="flex items-center gap-2 text-xs">
                   <span className="text-[var(--fg-muted)]">服务器</span>
                   <Select
                     value={manageServer}
@@ -1068,7 +1171,7 @@ export default function EmbyUserManagerPanel({ pluginId = 'EmbyUserManager', sdk
               ) : manageUserId ? (
                 <div className="space-y-4">
                   {/* 基本账号信息与改密 */}
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                     <div>
                       <Label>用户名（改名将自动迁移订阅与名单）</Label>
                       <Input
@@ -1093,71 +1196,85 @@ export default function EmbyUserManagerPanel({ pluginId = 'EmbyUserManager', sdk
                   </div>
 
                   {/* 账号状态与播放策略 */}
-                  <div className="space-y-2">
+                  <div className="space-y-3">
                     <div className="text-xs font-medium text-[var(--fg-secondary)]">账号状态与播放策略</div>
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                       {manageUser?.registered_in_mp && (
-                        <div className="mp-switch-card flex items-center justify-between gap-2 min-h-[38px]">
-                          <span className="text-xs text-[var(--fg-primary)]">允许登录 MoviePilot</span>
-                          <Switch checked={manageMpActive} onCheckedChange={setManageMpActive} />
-                        </div>
+                        <SettingRow
+                          title="允许登录 MoviePilot"
+                          control={<Switch checked={manageMpActive} onCheckedChange={setManageMpActive} />}
+                        />
                       )}
-                      <div className="mp-switch-card flex items-center justify-between gap-2 min-h-[38px]">
-                        <span className="text-xs text-[var(--fg-primary)]">禁用 Emby 账号</span>
-                        <Switch
-                          checked={managePolicy.is_disabled}
-                          onCheckedChange={(v: boolean) => setManagePolicy(p => ({ ...p, is_disabled: v }))}
-                        />
-                      </div>
-                      <div className="mp-switch-card flex items-center justify-between gap-2 min-h-[38px]">
-                        <span className="text-xs text-[var(--fg-primary)]">Emby 管理员权限</span>
-                        <Switch
-                          checked={managePolicy.is_admin}
-                          onCheckedChange={(v: boolean) => setManagePolicy(p => ({ ...p, is_admin: v }))}
-                        />
-                      </div>
-                      <div className="mp-switch-card flex items-center justify-between gap-2 min-h-[38px]">
-                        <span className="text-xs text-[var(--fg-primary)]">在 Emby 登录页隐藏</span>
-                        <Switch
-                          checked={managePolicy.is_hidden}
-                          onCheckedChange={(v: boolean) => setManagePolicy(p => ({ ...p, is_hidden: v }))}
-                        />
-                      </div>
-                      <div className="mp-switch-card flex items-center justify-between gap-2 min-h-[38px]">
-                        <span className="text-xs text-[var(--fg-primary)]">允许远程访问</span>
-                        <Switch
-                          checked={managePolicy.enable_remote_access}
-                          onCheckedChange={(v: boolean) => setManagePolicy(p => ({ ...p, enable_remote_access: v }))}
-                        />
-                      </div>
-                      <div className="mp-switch-card flex items-center justify-between gap-2 min-h-[38px]">
-                        <span className="text-xs text-[var(--fg-primary)]">允许下载媒体</span>
-                        <Switch
-                          checked={managePolicy.enable_downloading}
-                          onCheckedChange={(v: boolean) => setManagePolicy(p => ({ ...p, enable_downloading: v }))}
-                        />
-                      </div>
-                      <div className="mp-switch-card flex items-center justify-between gap-2 min-h-[38px]">
-                        <span className="text-xs text-[var(--fg-primary)]">允许视频转码</span>
-                        <Switch
-                          checked={managePolicy.enable_video_transcoding}
-                          onCheckedChange={(v: boolean) =>
-                            setManagePolicy(p => ({ ...p, enable_video_transcoding: v }))
-                          }
-                        />
-                      </div>
-                      <div className="mp-switch-card flex items-center justify-between gap-2 min-h-[38px]">
-                        <span className="text-xs text-[var(--fg-primary)]">允许音频转码</span>
-                        <Switch
-                          checked={managePolicy.enable_audio_transcoding}
-                          onCheckedChange={(v: boolean) =>
-                            setManagePolicy(p => ({ ...p, enable_audio_transcoding: v }))
-                          }
-                        />
-                      </div>
+                      <SettingRow
+                        title="禁用 Emby 账号"
+                        control={
+                          <Switch
+                            checked={managePolicy.is_disabled}
+                            onCheckedChange={(v: boolean) => setManagePolicy(p => ({ ...p, is_disabled: v }))}
+                          />
+                        }
+                      />
+                      <SettingRow
+                        title="Emby 管理员权限"
+                        control={
+                          <Switch
+                            checked={managePolicy.is_admin}
+                            onCheckedChange={(v: boolean) => setManagePolicy(p => ({ ...p, is_admin: v }))}
+                          />
+                        }
+                      />
+                      <SettingRow
+                        title="在 Emby 登录页隐藏"
+                        control={
+                          <Switch
+                            checked={managePolicy.is_hidden}
+                            onCheckedChange={(v: boolean) => setManagePolicy(p => ({ ...p, is_hidden: v }))}
+                          />
+                        }
+                      />
+                      <SettingRow
+                        title="允许远程访问"
+                        control={
+                          <Switch
+                            checked={managePolicy.enable_remote_access}
+                            onCheckedChange={(v: boolean) => setManagePolicy(p => ({ ...p, enable_remote_access: v }))}
+                          />
+                        }
+                      />
+                      <SettingRow
+                        title="允许下载媒体"
+                        control={
+                          <Switch
+                            checked={managePolicy.enable_downloading}
+                            onCheckedChange={(v: boolean) => setManagePolicy(p => ({ ...p, enable_downloading: v }))}
+                          />
+                        }
+                      />
+                      <SettingRow
+                        title="允许视频转码"
+                        control={
+                          <Switch
+                            checked={managePolicy.enable_video_transcoding}
+                            onCheckedChange={(v: boolean) =>
+                              setManagePolicy(p => ({ ...p, enable_video_transcoding: v }))
+                            }
+                          />
+                        }
+                      />
+                      <SettingRow
+                        title="允许音频转码"
+                        control={
+                          <Switch
+                            checked={managePolicy.enable_audio_transcoding}
+                            onCheckedChange={(v: boolean) =>
+                              setManagePolicy(p => ({ ...p, enable_audio_transcoding: v }))
+                            }
+                          />
+                        }
+                      />
                     </div>
 
-                    <div className="max-w-xs pt-1">
+                    <div className="max-w-xs">
                       <Label>同时播放流上限（0 表示不限）</Label>
                       <NumberInput
                         min={0}
@@ -1171,44 +1288,46 @@ export default function EmbyUserManagerPanel({ pluginId = 'EmbyUserManager', sdk
                   </div>
 
                   {/* 媒体库访问权限 */}
-                  <div className="pt-3 border-t border-[var(--border-hairline)] space-y-2.5">
-                    <div className="flex items-center justify-between gap-2">
-                      <div className="flex items-center gap-1.5 text-xs font-medium text-[var(--fg-primary)]">
-                        <Folder className="h-3.5 w-3.5 text-[var(--accent-text)]" />
-                        <span>可访问媒体库</span>
-                      </div>
-                      <label className="inline-flex items-center gap-2 text-xs text-[var(--fg-secondary)] cursor-pointer select-none">
-                        <span>允许访问全部媒体库</span>
+                  <div className="pt-3 border-t border-[var(--border-subtle)] space-y-3">
+                    <SettingRow
+                      title={
+                        <span className="inline-flex items-center gap-1.5">
+                          <Folder className="h-3.5 w-3.5 text-[var(--accent-text)]" />
+                          <span>允许访问全部媒体库</span>
+                        </span>
+                      }
+                      description="关闭后可按需勾选该成员可见的独立媒体库"
+                      control={
                         <Switch
                           checked={managePolicy.enable_all_folders}
                           onCheckedChange={(v: boolean) => setManagePolicy(p => ({ ...p, enable_all_folders: v }))}
                         />
-                      </label>
-                    </div>
+                      }
+                    />
 
                     {!managePolicy.enable_all_folders && (
-                      <div className="mp-well p-3 space-y-2">
-                        <div className="flex items-center justify-between text-[11px] text-[var(--fg-muted)]">
-                          <span>
+                      <Well padding="sm" className="space-y-2">
+                        <div className="flex items-center justify-between gap-2 mp-text-ui text-[var(--fg-muted)]">
+                          <span className="tabular-nums">
                             已选 {managePolicy.enabled_folders.length} / {manageFolders.length} 个媒体库
                           </span>
-                          <div className="flex items-center gap-2">
-                            <button
-                              type="button"
+                          <div className="flex items-center gap-1.5">
+                            <Button
+                              size="xs"
+                              variant="ghost"
                               onClick={() =>
                                 setManagePolicy(p => ({ ...p, enabled_folders: manageFolders.map(f => f.id) }))
                               }
-                              className="hover:text-[var(--fg-primary)] cursor-pointer"
                             >
                               全选
-                            </button>
-                            <button
-                              type="button"
+                            </Button>
+                            <Button
+                              size="xs"
+                              variant="ghost"
                               onClick={() => setManagePolicy(p => ({ ...p, enabled_folders: [] }))}
-                              className="hover:text-[var(--fg-primary)] cursor-pointer"
                             >
                               清空
-                            </button>
+                            </Button>
                           </div>
                         </div>
                         {manageFolders.length === 0 ? (
@@ -1218,56 +1337,56 @@ export default function EmbyUserManagerPanel({ pluginId = 'EmbyUserManager', sdk
                             {manageFolders.map(f => {
                               const checked = managePolicy.enabled_folders.includes(f.id)
                               return (
-                                <button
+                                <ChoiceChip
                                   key={f.id}
-                                  type="button"
+                                  size="sm"
+                                  selected={checked}
                                   onClick={() => toggleManageFolder(f.id)}
-                                  className={`h-7 px-2.5 rounded-md text-xs font-medium border transition-colors cursor-pointer ${
-                                    checked
-                                      ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] border-[color-mix(in_srgb,var(--accent-primary)_40%,transparent)]'
-                                      : 'bg-[var(--tile-bg)] text-[var(--fg-secondary)] border-transparent hover:text-[var(--fg-primary)]'
-                                  }`}
                                 >
                                   {f.name}
-                                </button>
+                                </ChoiceChip>
                               )
                             })}
                           </div>
                         )}
-                      </div>
+                      </Well>
                     )}
                   </div>
                 </div>
               ) : (
                 <div className="space-y-3">
-                  <div className="text-xs text-[var(--fg-muted)]">
+                  <InlineNote tone="info">
                     该成员未关联 Emby 账号，仅可管理其 MoviePilot 本地登录状态。
-                  </div>
-                  <div className="mp-switch-card flex items-center justify-between gap-2 min-h-[40px]">
-                    <span className="text-xs text-[var(--fg-primary)]">允许登录 MoviePilot</span>
-                    <Switch checked={manageMpActive} onCheckedChange={setManageMpActive} />
-                  </div>
+                  </InlineNote>
+                  <SettingRow
+                    title="允许登录 MoviePilot"
+                    control={<Switch checked={manageMpActive} onCheckedChange={setManageMpActive} />}
+                  />
                 </div>
               )
             ) : (
               /* 用户订阅列表 */
-              <div className="mp-well overflow-hidden divide-y divide-[var(--mp-hairline)] max-h-80 overflow-y-auto">
+              <Well padding="none" className="overflow-hidden divide-y divide-[var(--border-subtle)] max-h-80 overflow-y-auto">
                 {manageSubsLoading ? (
                   <div className="p-4">
                     <Skeleton className="h-16 w-full rounded-lg" />
                   </div>
                 ) : manageSubs.length === 0 ? (
-                  <div className="py-10 text-center text-xs text-[var(--fg-muted)]">该成员暂无订阅</div>
+                  <EmptyState title="该成员暂无订阅" />
                 ) : (
                   manageSubs.map((sub: any, idx: number) => (
-                    <div key={sub.id || idx} className="px-3.5 py-2.5 flex items-center justify-between gap-3 text-xs">
+                    <div key={sub.id || idx} className="px-4 py-2.5 flex items-center justify-between gap-3 text-xs">
                       <div className="min-w-0 flex items-center gap-2 flex-wrap">
                         <Badge tone="neutral">{sub.type || '影视'}</Badge>
                         <span className="font-medium text-[var(--fg-primary)] truncate mp-privacy">{sub.name}</span>
                         {sub.season != null && sub.season > 0 && (
-                          <span className="font-mono text-[11px] text-[var(--fg-muted)]">S{String(sub.season).padStart(2, '0')}</span>
+                          <span className="font-mono tabular-nums mp-text-ui text-[var(--fg-muted)]">
+                            S{String(sub.season).padStart(2, '0')}
+                          </span>
                         )}
-                        {sub.year && <span className="font-mono text-[11px] text-[var(--fg-muted)]">({sub.year})</span>}
+                        {sub.year && (
+                          <span className="font-mono tabular-nums mp-text-ui text-[var(--fg-muted)]">({sub.year})</span>
+                        )}
                       </div>
                       <Badge tone={sub.state === 'R' ? 'ok' : 'neutral'}>
                         {sub.state === 'R' ? '订阅中' : sub.state === 'S' ? '已暂停' : sub.state || '活跃'}
@@ -1275,7 +1394,7 @@ export default function EmbyUserManagerPanel({ pluginId = 'EmbyUserManager', sdk
                     </div>
                   ))
                 )}
-              </div>
+              </Well>
             )}
           </DialogBody>
 
@@ -1368,21 +1487,25 @@ export default function EmbyUserManagerPanel({ pluginId = 'EmbyUserManager', sdk
                 )
               })()}
             </div>
-            <div className="space-y-2 pt-1">
-              <div className="mp-switch-card flex items-center justify-between min-h-[36px]">
-                <span className="text-xs text-[var(--fg-primary)]">同时加入登录白名单</span>
-                <Switch
-                  checked={newUser.add_to_whitelist}
-                  onCheckedChange={(v: boolean) => setNewUser(p => ({ ...p, add_to_whitelist: v }))}
-                />
-              </div>
-              <div className="mp-switch-card flex items-center justify-between min-h-[36px]">
-                <span className="text-xs text-[var(--fg-primary)]">同时设为求片免审</span>
-                <Switch
-                  checked={newUser.add_to_approval_bypass}
-                  onCheckedChange={(v: boolean) => setNewUser(p => ({ ...p, add_to_approval_bypass: v }))}
-                />
-              </div>
+            <div className="space-y-2">
+              <SettingRow
+                title="同时加入登录白名单"
+                control={
+                  <Switch
+                    checked={newUser.add_to_whitelist}
+                    onCheckedChange={(v: boolean) => setNewUser(p => ({ ...p, add_to_whitelist: v }))}
+                  />
+                }
+              />
+              <SettingRow
+                title="同时设为求片免审"
+                control={
+                  <Switch
+                    checked={newUser.add_to_approval_bypass}
+                    onCheckedChange={(v: boolean) => setNewUser(p => ({ ...p, add_to_approval_bypass: v }))}
+                  />
+                }
+              />
             </div>
           </DialogBody>
           <DialogFooter>
@@ -1411,34 +1534,40 @@ export default function EmbyUserManagerPanel({ pluginId = 'EmbyUserManager', sdk
             </DialogTitle>
             <DialogDescription>勾选需要同步清理的账号与数据范围</DialogDescription>
           </DialogHeader>
-          <DialogBody className="space-y-2.5">
+          <DialogBody className="space-y-2">
             {(deleteTarget?.emby_servers || []).length > 0 && (
-              <label className="mp-switch-card flex items-center gap-2.5 min-h-[38px] cursor-pointer">
+              <Well padding="sm">
+                <label className="flex items-center gap-2 cursor-pointer select-none">
+                  <Checkbox
+                    checked={deleteOpts.delete_from_emby}
+                    onCheckedChange={(v: boolean) => setDeleteOpts(p => ({ ...p, delete_from_emby: Boolean(v) }))}
+                  />
+                  <span className="text-xs text-[var(--fg-primary)]">
+                    同步删除 Emby 账号（{(deleteTarget?.emby_servers || []).join('、')}）
+                  </span>
+                </label>
+              </Well>
+            )}
+            <Well padding="sm">
+              <label className="flex items-center gap-2 cursor-pointer select-none">
                 <Checkbox
-                  checked={deleteOpts.delete_from_emby}
-                  onCheckedChange={(v: boolean) => setDeleteOpts(p => ({ ...p, delete_from_emby: Boolean(v) }))}
+                  checked={deleteOpts.delete_mp_user}
+                  onCheckedChange={(v: boolean) => setDeleteOpts(p => ({ ...p, delete_mp_user: Boolean(v) }))}
                 />
-                <span className="text-xs text-[var(--fg-primary)]">
-                  同步删除 Emby 账号（{(deleteTarget?.emby_servers || []).join('、')}）
+                <span className="text-xs text-[var(--fg-primary)]">移除本地 MoviePilot 账号与名单记录</span>
+              </label>
+            </Well>
+            <Well padding="sm">
+              <label className="flex items-center gap-2 cursor-pointer select-none">
+                <Checkbox
+                  checked={deleteOpts.delete_subscribes}
+                  onCheckedChange={(v: boolean) => setDeleteOpts(p => ({ ...p, delete_subscribes: Boolean(v) }))}
+                />
+                <span className="text-xs text-[var(--fg-primary)] tabular-nums">
+                  同时删除该用户的全部订阅（{Number(deleteTarget?.total_sub_count ?? 0)} 条）
                 </span>
               </label>
-            )}
-            <label className="mp-switch-card flex items-center gap-2.5 min-h-[38px] cursor-pointer">
-              <Checkbox
-                checked={deleteOpts.delete_mp_user}
-                onCheckedChange={(v: boolean) => setDeleteOpts(p => ({ ...p, delete_mp_user: Boolean(v) }))}
-              />
-              <span className="text-xs text-[var(--fg-primary)]">移除本地 MoviePilot 账号与名单记录</span>
-            </label>
-            <label className="mp-switch-card flex items-center gap-2.5 min-h-[38px] cursor-pointer">
-              <Checkbox
-                checked={deleteOpts.delete_subscribes}
-                onCheckedChange={(v: boolean) => setDeleteOpts(p => ({ ...p, delete_subscribes: Boolean(v) }))}
-              />
-              <span className="text-xs text-[var(--fg-primary)]">
-                同时删除该用户的全部订阅（{Number(deleteTarget?.total_sub_count ?? 0)} 条）
-              </span>
-            </label>
+            </Well>
           </DialogBody>
           <DialogFooter>
             <Button variant="ghost" size="sm" disabled={busy === 'delete'} onClick={() => setDeleteTarget(null)}>
@@ -1460,7 +1589,7 @@ export default function EmbyUserManagerPanel({ pluginId = 'EmbyUserManager', sdk
         title="确认清理已处理审批记录"
         description="将清空所有已通过、已手动入库与已拒绝的历史求片记录（待审批项不受影响）。"
         confirmText="确认清理"
-        danger
+        tone="danger"
         loading={busy === 'clear-approvals'}
         onConfirm={() => void clearProcessedApprovals()}
       />

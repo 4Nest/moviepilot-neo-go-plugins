@@ -123,6 +123,22 @@ const CRON_PRESETS = [
   { label: '早晚 8/20 点', value: '0 8,20 * * *' },
 ]
 
+function normalizeConfig(raw?: Partial<AutoSignInConfig>): AutoSignInConfig {
+  return {
+    ...DEFAULT_CONFIG,
+    ...(raw || {}),
+    selected_sites: Array.isArray(raw?.selected_sites) ? [...raw.selected_sites] : [],
+    custom_rules: Array.isArray(raw?.custom_rules)
+      ? raw.custom_rules.map(r => ({
+          ...r,
+          success_keywords: Array.isArray(r.success_keywords) ? [...r.success_keywords] : [],
+          already_keywords: Array.isArray(r.already_keywords) ? [...r.already_keywords] : [],
+          fail_keywords: Array.isArray(r.fail_keywords) ? [...r.fail_keywords] : undefined,
+        }))
+      : [],
+  }
+}
+
 function formatTimeShort(iso?: string): string {
   if (!iso) return '—'
   const d = new Date(iso)
@@ -130,29 +146,253 @@ function formatTimeShort(iso?: string): string {
   return d.toLocaleString('zh-CN', { hour12: false })
 }
 
+/* ==================== 向下兼容旧宿主的同构 UI 原语回退 ==================== */
+
+function FallbackSectionHeader({
+  title,
+  description,
+  actions,
+  className = '',
+}: {
+  title: string
+  description?: string
+  actions?: any
+  className?: string
+}) {
+  return (
+    <div className={`flex items-center justify-between gap-3 ${className}`}>
+      <div className="min-w-0">
+        <h2 className="text-[13.5px] font-semibold tracking-[-0.01em] text-[var(--fg-primary)] leading-5">{title}</h2>
+        {description && <p className="mt-0.5 text-xs text-[var(--fg-muted)] truncate">{description}</p>}
+      </div>
+      {actions && <div className="flex items-center gap-2 shrink-0">{actions}</div>}
+    </div>
+  )
+}
+
+function FallbackWell({
+  padding = 'sm',
+  className = '',
+  children,
+}: {
+  padding?: 'none' | 'sm' | 'md'
+  className?: string
+  children?: any
+}) {
+  const padClass = padding === 'none' ? 'p-0' : padding === 'md' ? 'p-4' : 'p-3'
+  return <div className={`mp-well rounded-[10px] bg-[var(--surface-recessed)] ${padClass} ${className}`}>{children}</div>
+}
+
+function FallbackMetricTile({
+  label,
+  value,
+  hint,
+  tone = 'neutral',
+  className = '',
+}: {
+  label: string
+  value: any
+  hint?: any
+  tone?: 'neutral' | 'accent' | 'info' | 'ok' | 'warn' | 'err'
+  className?: string
+}) {
+  const toneClass =
+    tone === 'accent'
+      ? 'text-[var(--accent-text)]'
+      : tone === 'info'
+        ? 'text-[var(--status-info)]'
+        : tone === 'ok'
+          ? 'text-[var(--status-ok)]'
+          : tone === 'warn'
+            ? 'text-[var(--status-warn)]'
+            : tone === 'err'
+              ? 'text-[var(--status-err)]'
+              : 'text-[var(--fg-primary)]'
+  return (
+    <div className={`rounded-xl bg-[var(--bg-surface)] border border-[var(--border-hairline)] p-3 min-w-0 ${className}`}>
+      <div className="text-xs font-medium text-[var(--fg-muted)] truncate">{label}</div>
+      <div className={`mt-1.5 text-[20px] font-semibold tracking-[-0.02em] leading-7 tabular-nums truncate ${toneClass}`}>
+        {value}
+      </div>
+      {hint && <div className="mt-1 text-xs text-[var(--fg-muted)] leading-4 truncate">{hint}</div>}
+    </div>
+  )
+}
+
+function FallbackSettingRow({
+  title,
+  description,
+  control,
+  disabled = false,
+  className = '',
+}: {
+  title: any
+  description?: any
+  control: any
+  disabled?: boolean
+  className?: string
+}) {
+  return (
+    <div
+      className={`mp-well flex items-center justify-between gap-3 rounded-[10px] bg-[var(--surface-recessed)] px-4 py-3 min-h-[44px] ${disabled ? 'opacity-60' : ''} ${className}`}
+    >
+      <div className="min-w-0 flex-1">
+        <div className="text-[13px] font-medium text-[var(--fg-primary)] leading-5">{title}</div>
+        {description && <div className="mt-0.5 text-xs text-[var(--fg-muted)] leading-4">{description}</div>}
+      </div>
+      <div className="shrink-0 flex items-center gap-2">{control}</div>
+    </div>
+  )
+}
+
+function FallbackChoiceChip({
+  selected = false,
+  size = 'md',
+  className = '',
+  children,
+  onClick,
+  disabled,
+}: {
+  selected?: boolean
+  size?: 'sm' | 'md'
+  className?: string
+  children?: any
+  onClick?: () => void
+  disabled?: boolean
+}) {
+  const sizeClass = size === 'sm' ? 'h-7 px-2.5' : 'h-8 px-3'
+  const stateClass = selected
+    ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] border-[var(--accent-primary)]'
+    : 'bg-[var(--tile-bg)] text-[var(--fg-secondary)] border-transparent hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)]'
+  return (
+    <button
+      type="button"
+      aria-pressed={selected}
+      disabled={disabled}
+      onClick={onClick}
+      className={`inline-flex items-center justify-center gap-1.5 rounded-lg border text-xs font-medium whitespace-nowrap transition-colors cursor-pointer disabled:pointer-events-none disabled:opacity-50 ${sizeClass} ${stateClass} ${className}`}
+    >
+      {children}
+    </button>
+  )
+}
+
+function FallbackSegmentedControl({
+  options,
+  value,
+  onValueChange,
+}: {
+  options: Array<{ value: string; label: string; badge?: number | string }>
+  value: string
+  onValueChange: (val: any) => void
+}) {
+  return (
+    <div className="mp-tab-groove inline-flex items-center gap-0.5 p-0.5 rounded-[9px] bg-[var(--surface-recessed)]">
+      {options.map(opt => {
+        const active = opt.value === value
+        return (
+          <button
+            key={opt.value}
+            type="button"
+            onClick={() => onValueChange(opt.value)}
+            className={`inline-flex items-center gap-1.5 h-7 px-2.5 rounded-md text-xs transition-colors cursor-pointer ${
+              active
+                ? 'bg-[var(--bg-surface)] text-[var(--fg-primary)] font-semibold'
+                : 'text-[var(--fg-secondary)] font-medium hover:text-[var(--fg-primary)]'
+            }`}
+          >
+            <span>{opt.label}</span>
+            {opt.badge !== undefined && (
+              <span className="mp-text-ui text-[var(--fg-muted)] tabular-nums">{opt.badge}</span>
+            )}
+          </button>
+        )
+      })}
+    </div>
+  )
+}
+
+function FallbackUnsavedChangesBar({
+  visible,
+  saving = false,
+  onSave,
+  onDiscard,
+  saveText = '保存配置',
+  discardText = '放弃修改',
+}: {
+  visible: boolean
+  saving?: boolean
+  onSave: () => void | Promise<void>
+  onDiscard: () => void
+  saveText?: string
+  discardText?: string
+}) {
+  if (!visible) return null
+  return (
+    <div className="sticky bottom-4 z-20 mt-4 flex items-center justify-between gap-3 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-4 py-3">
+      <div className="flex items-center gap-2 text-[13px] font-medium text-[var(--fg-primary)]">
+        <span className="h-1.5 w-1.5 rounded-full bg-[var(--status-warn)]" />
+        <span>有未保存的更改</span>
+      </div>
+      <div className="flex items-center gap-2 shrink-0">
+        <button
+          type="button"
+          disabled={saving}
+          onClick={onDiscard}
+          className="h-8 px-2.5 rounded-lg text-xs font-medium text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-bg)] cursor-pointer"
+        >
+          {discardText}
+        </button>
+        <button
+          type="button"
+          disabled={saving}
+          onClick={() => void onSave()}
+          className="h-8 px-2.5 rounded-lg text-xs font-medium bg-[var(--accent-primary)] text-[var(--accent-fg)] cursor-pointer"
+        >
+          {saving ? '保存中...' : saveText}
+        </button>
+      </div>
+    </div>
+  )
+}
+
 export default function AutoSignInPanel({ pluginId = 'AutoSignIn', sdk }: PluginPanelProps) {
-  const { ui, api, toast, openLogModal } = sdk
+  const { ui, api, toast } = sdk
   const {
     Surface,
     Button,
     Badge,
     Input,
+    SearchInput,
     NumberInput,
     Select,
     Label,
     Switch,
     InlineNote,
     EmptyState,
-    Well,
+    Skeleton,
+    ConfirmDialog,
+    DangerConfirmDialog,
   } = ui
+
+  const SegmentedControl = ui.SegmentedControl || FallbackSegmentedControl
+  const SectionHeader = ui.SectionHeader || FallbackSectionHeader
+  const MetricTile = ui.MetricTile || FallbackMetricTile
+  const Well = ui.Well || FallbackWell
+  const SettingRow = ui.SettingRow || FallbackSettingRow
+  const ChoiceChip = ui.ChoiceChip || FallbackChoiceChip
+  const UnsavedChangesBar = ui.UnsavedChangesBar || FallbackUnsavedChangesBar
 
   const [tab, setTab] = useState<'board' | 'config' | 'history'>('board')
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
+  const [clearingHistory, setClearingHistory] = useState(false)
+  const [confirmClearOpen, setConfirmClearOpen] = useState(false)
   const [runningBatch, setRunningBatch] = useState(false)
   const [signingSiteId, setSigningSiteId] = useState<number | null>(null)
   const [overview, setOverview] = useState<OverviewPayload | null>(null)
   const [cfg, setCfg] = useState<AutoSignInConfig>(DEFAULT_CONFIG)
+  const [savedCfg, setSavedCfg] = useState<AutoSignInConfig>(DEFAULT_CONFIG)
   const [siteQuery, setSiteQuery] = useState('')
 
   const actionBase = `plugin/${pluginId}/action`
@@ -163,12 +403,9 @@ export default function AutoSignInPanel({ pluginId = 'AutoSignIn', sdk }: Plugin
       const data: OverviewPayload | undefined = resp?.data
       if (data) {
         setOverview(data)
-        setCfg({
-          ...DEFAULT_CONFIG,
-          ...(data.config || {}),
-          selected_sites: Array.isArray(data.config?.selected_sites) ? data.config.selected_sites : [],
-          custom_rules: Array.isArray(data.config?.custom_rules) ? data.config.custom_rules : [],
-        })
+        const nextCfg = normalizeConfig(data.config)
+        setCfg(nextCfg)
+        setSavedCfg(nextCfg)
       }
     } catch (err: any) {
       toast?.error?.(err?.message || '加载站点签到状态失败')
@@ -178,8 +415,10 @@ export default function AutoSignInPanel({ pluginId = 'AutoSignIn', sdk }: Plugin
   }, [actionBase, api, toast])
 
   useEffect(() => {
-    loadOverview()
+    void loadOverview()
   }, [loadOverview])
+
+  const isDirty = useMemo(() => JSON.stringify(cfg) !== JSON.stringify(savedCfg), [cfg, savedCfg])
 
   const handleSaveConfig = async () => {
     setSaving(true)
@@ -196,6 +435,10 @@ export default function AutoSignInPanel({ pluginId = 'AutoSignIn', sdk }: Plugin
     } finally {
       setSaving(false)
     }
+  }
+
+  const handleResetConfig = () => {
+    setCfg(normalizeConfig(savedCfg))
   }
 
   const handleRunBatch = async (force: boolean) => {
@@ -245,12 +488,16 @@ export default function AutoSignInPanel({ pluginId = 'AutoSignIn', sdk }: Plugin
   }
 
   const handleClearHistory = async () => {
+    setClearingHistory(true)
     try {
       await api.post(`${actionBase}/history/clear`, {})
       toast?.success?.('已清空签到历史记录')
+      setConfirmClearOpen(false)
       await loadOverview()
     } catch (err: any) {
       toast?.error?.(err?.message || '清空历史失败')
+    } finally {
+      setClearingHistory(false)
     }
   }
 
@@ -279,6 +526,15 @@ export default function AutoSignInPanel({ pluginId = 'AutoSignIn', sdk }: Plugin
     today_ok: 0,
     today_fail: 0,
   }
+
+  const tabOptions = useMemo(
+    () => [
+      { value: 'board', label: '签到看板' },
+      { value: 'config', label: '策略与规则' },
+      { value: 'history', label: '签到历史', badge: overview?.history?.length || 0 },
+    ],
+    [overview?.history?.length],
+  )
 
   const addCustomRule = () => {
     setCfg(prev => ({
@@ -312,121 +568,119 @@ export default function AutoSignInPanel({ pluginId = 'AutoSignIn', sdk }: Plugin
     }))
   }
 
+  const siteModeLabel =
+    cfg.site_mode === 'all' ? '全部已启用私站' : cfg.site_mode === 'include' ? '仅签到选中站点' : '排除选中站点'
+
   return (
     <div className="space-y-4">
-      {/* 顶部控制条与 KPI 概览 */}
-      <Surface className="p-4 space-y-4">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="min-w-0">
-            <div className="flex items-center gap-2">
-              <h2 className="text-base font-semibold text-[var(--fg-primary)]">站点自动签到</h2>
-              <Badge tone={cfg.enabled ? 'ok' : 'neutral'}>
-                {cfg.enabled ? `定时开启 · ${cfg.cron}` : '定时未启用'}
-              </Badge>
-            </div>
-            <p className="text-xs text-[var(--fg-muted)] mt-1">
-              通过宿主受控 SiteFetch 能力桥复用主程序站点 Cookie、UA 与代理（凭据永不出宿主）。
-            </p>
-          </div>
-          <div className="flex flex-wrap items-center gap-2">
-            <Button
-              variant="primary"
-              size="sm"
-              disabled={runningBatch || loading}
-              onClick={() => handleRunBatch(false)}
-            >
-              {runningBatch ? '签到中...' : '立即全部签到'}
-            </Button>
-            <Button
-              variant="secondary"
-              size="sm"
-              disabled={runningBatch || loading}
-              onClick={() => handleRunBatch(true)}
-            >
-              强制重签
-            </Button>
-            <Button variant="ghost" size="sm" onClick={loadOverview} disabled={loading}>
-              刷新
-            </Button>
-            {typeof openLogModal === 'function' && (
-              <Button variant="ghost" size="sm" onClick={() => openLogModal(`plugin:${pluginId}`)}>
-                日志
-              </Button>
-            )}
-          </div>
-        </div>
-
-        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-          <Well className="p-3">
-            <div className="text-xs text-[var(--fg-muted)]">今日正常 / 保活</div>
-            <div className="text-xl font-semibold text-[var(--fg-primary)] tabular-nums mt-1">{kpi.today_ok}</div>
-          </Well>
-          <Well className="p-3">
-            <div className="text-xs text-[var(--fg-muted)]">今日异常 / 失效</div>
-            <div className="text-xl font-semibold text-[var(--fg-primary)] tabular-nums mt-1">{kpi.today_fail}</div>
-          </Well>
-          <Well className="p-3">
-            <div className="text-xs text-[var(--fg-muted)]">纳入签到站点</div>
-            <div className="text-xl font-semibold text-[var(--fg-primary)] tabular-nums mt-1">
-              {kpi.targeted_sites}
-              <span className="text-xs font-normal text-[var(--fg-muted)] ml-1">/ {kpi.total_private_sites}</span>
-            </div>
-          </Well>
-          <Well className="p-3">
-            <div className="text-xs text-[var(--fg-muted)]">自定义规则数</div>
-            <div className="text-xl font-semibold text-[var(--fg-primary)] tabular-nums mt-1">{cfg.custom_rules.length}</div>
-          </Well>
-        </div>
-
-        {overview?.sites_error && (
-          <InlineNote tone="warn">
-            读取宿主站点列表失败（请确认已授予「读取站点脱敏列表」与「代表站点发起受控请求」权限）：{overview.sites_error}
-          </InlineNote>
-        )}
-
-        <div className="flex items-center gap-2 border-t border-[var(--border-hairline)] pt-3">
-          <Button
-            variant={tab === 'board' ? 'primary' : 'ghost'}
-            size="sm"
-            onClick={() => setTab('board')}
-          >
-            签到看板
+      {/* 1. 单行顶部工作条：左侧唯一 SegmentedControl 主导航 + 右侧 ≤2 个高频动作 */}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <SegmentedControl value={tab} onValueChange={setTab} options={tabOptions} size="sm" />
+        <div className="flex items-center gap-2 shrink-0">
+          <Button variant="secondary" size="sm" onClick={() => void loadOverview()} disabled={loading}>
+            刷新
           </Button>
           <Button
-            variant={tab === 'config' ? 'primary' : 'ghost'}
+            variant="primary"
             size="sm"
-            onClick={() => setTab('config')}
+            loading={runningBatch}
+            disabled={loading}
+            onClick={() => void handleRunBatch(false)}
           >
-            策略与规则
-          </Button>
-          <Button
-            variant={tab === 'history' ? 'primary' : 'ghost'}
-            size="sm"
-            onClick={() => setTab('history')}
-          >
-            签到历史 ({overview?.history?.length || 0})
+            {runningBatch ? '签到中...' : '立即全部签到'}
           </Button>
         </div>
-      </Surface>
+      </div>
 
-      {/* Tab 1: 签到看板 */}
+      {/* 2. 可选异常提示条（常态隐藏） */}
+      {overview?.sites_error && (
+        <InlineNote tone="warn">
+          读取宿主站点列表失败（请确认已授予「读取站点脱敏列表」与「代表站点发起受控请求」权限）：{overview.sites_error}
+        </InlineNote>
+      )}
+
+      {/* 3. KPI 概览条（仅主视图展示，固定 2/4 列 MetricTile） */}
       {tab === 'board' && (
-        <Surface className="p-4 space-y-3">
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+          <MetricTile
+            label="今日正常 / 保活"
+            value={kpi.today_ok}
+            tone="ok"
+            hint={`统计日期 ${overview?.today || '—'}`}
+          />
+          <MetricTile
+            label="今日异常 / 失效"
+            value={kpi.today_fail}
+            tone={kpi.today_fail > 0 ? 'err' : 'neutral'}
+            hint={kpi.today_fail > 0 ? '建议检查 Cookie 或单站重签' : '当前无签到异常'}
+          />
+          <MetricTile
+            label="纳入签到站点"
+            value={`${kpi.targeted_sites} / ${kpi.total_private_sites}`}
+            tone="accent"
+            hint={cfg.enabled ? `定时开启 · ${cfg.cron}` : '定时未启用'}
+          />
+          <MetricTile
+            label="自定义规则数"
+            value={cfg.custom_rules.length}
+            tone="info"
+            hint={`模式：${siteModeLabel}`}
+          />
+        </div>
+      )}
+
+      {/* 4. 主内容分区 */}
+      {tab === 'board' && (
+        <Surface padding="md" className="space-y-4">
+          <SectionHeader
+            title={`站点签到状态（今日：${overview?.today || '—'}）`}
+            description="通过宿主受控 SiteFetch 能力桥复用主程序站点 Cookie、UA 与代理（凭据永不出宿主）"
+            actions={
+              <Button
+                variant="secondary"
+                size="sm"
+                disabled={runningBatch || loading}
+                onClick={() => void handleRunBatch(true)}
+              >
+                强制重签
+              </Button>
+            }
+          />
+
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="text-sm font-medium text-[var(--fg-primary)]">
-              站点状态（今日：{overview?.today || '—'}）
-            </div>
             <div className="w-full max-w-xs">
-              <Input
-                value={siteQuery}
-                onChange={(e: any) => setSiteQuery(e.target.value)}
-                placeholder="筛选站点名称或域名..."
-              />
+              {SearchInput ? (
+                <SearchInput
+                  size="sm"
+                  value={siteQuery}
+                  onValueChange={setSiteQuery}
+                  placeholder="筛选站点名称或域名..."
+                />
+              ) : (
+                <Input
+                  value={siteQuery}
+                  onChange={(e: any) => setSiteQuery(e.target.value)}
+                  placeholder="筛选站点名称或域名..."
+                />
+              )}
             </div>
+            <Badge tone={cfg.enabled ? 'ok' : 'neutral'}>
+              {cfg.enabled ? `定时开启 · ${cfg.cron}` : '定时未启用'}
+            </Badge>
           </div>
 
           {loading ? (
-            <div className="py-7 text-center text-sm text-[var(--fg-muted)]">加载中...</div>
+            <div className="space-y-2">
+              {Skeleton ? (
+                <>
+                  <Skeleton className="h-14 w-full" />
+                  <Skeleton className="h-14 w-full" />
+                  <Skeleton className="h-14 w-full" />
+                </>
+              ) : (
+                <div className="py-8 text-center text-xs text-[var(--fg-muted)]">加载中...</div>
+              )}
+            </div>
           ) : filteredSites.length === 0 ? (
             <EmptyState
               title="暂无私站可签到"
@@ -437,16 +691,19 @@ export default function AutoSignInPanel({ pluginId = 'AutoSignIn', sdk }: Plugin
               {filteredSites.map(s => {
                 const latest = s.latest
                 const isToday = latest && latest.signed_date === overview?.today
-                const meta = latest ? STATUS_META[latest.status] || { label: latest.status, tone: 'neutral' as const } : null
+                const meta = latest
+                  ? STATUS_META[latest.status] || { label: latest.status, tone: 'neutral' as const }
+                  : null
                 const busy = signingSiteId === s.id
                 return (
-                  <div
+                  <Well
                     key={s.id}
-                    className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-3 py-2.5"
+                    padding="sm"
+                    className="flex flex-wrap items-center justify-between gap-3"
                   >
-                    <div className="min-w-0 flex-1">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="text-sm font-medium text-[var(--fg-primary)] truncate">{s.name}</span>
+                    <div className="min-w-0 flex-1 space-y-2">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="text-[13px] font-medium text-[var(--fg-primary)] truncate">{s.name}</span>
                         <span className="text-xs font-mono text-[var(--fg-muted)] truncate">{s.domain}</span>
                         {!s.enabled && <Badge tone="neutral">已禁用</Badge>}
                         {s.enabled && !s.targeted && <Badge tone="neutral">未纳入策略</Badge>}
@@ -459,7 +716,7 @@ export default function AutoSignInPanel({ pluginId = 'AutoSignIn', sdk }: Plugin
                           <Badge tone="info">连续 {latest.streak_days} 天</Badge>
                         ) : null}
                       </div>
-                      <div className="text-xs text-[var(--fg-muted)] mt-1 truncate">
+                      <div className="text-xs text-[var(--fg-muted)] tabular-nums truncate">
                         {latest
                           ? `${latest.message}${latest.strategy ? ` · ${latest.strategy}` : ''} · ${latest.duration_ms}ms · ${formatTimeShort(latest.updated_at)}`
                           : '尚未执行过签到'}
@@ -469,13 +726,14 @@ export default function AutoSignInPanel({ pluginId = 'AutoSignIn', sdk }: Plugin
                       <Button
                         variant="secondary"
                         size="sm"
-                        disabled={busy || runningBatch}
-                        onClick={() => handleSignSingle(s.id, s.name)}
+                        loading={busy}
+                        disabled={runningBatch}
+                        onClick={() => void handleSignSingle(s.id, s.name)}
                       >
                         {busy ? '签到中...' : '单站签到'}
                       </Button>
                     </div>
-                  </div>
+                  </Well>
                 )
               })}
             </div>
@@ -483,284 +741,311 @@ export default function AutoSignInPanel({ pluginId = 'AutoSignIn', sdk }: Plugin
         </Surface>
       )}
 
-      {/* Tab 2: 策略与自定义规则 */}
       {tab === 'config' && (
-        <Surface className="p-4 space-y-5">
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-            <Well className="p-3 flex items-center justify-between gap-3">
-              <div>
-                <div className="text-sm font-medium text-[var(--fg-primary)]">启用每日定时签到</div>
-                <div className="text-xs text-[var(--fg-muted)]">按下方 5 段 Cron 表达式由宿主自动调度</div>
-              </div>
-              <Switch
-                checked={cfg.enabled}
-                onCheckedChange={(v: boolean) => setCfg(prev => ({ ...prev, enabled: v }))}
-              />
-            </Well>
+        <div className="space-y-4">
+          <Surface padding="md" className="space-y-4">
+            <SectionHeader
+              title="调度与执行策略"
+              description="配置每日定时调度、通知告警与站点并发请求参数"
+              actions={
+                <Badge tone={cfg.enabled ? 'ok' : 'neutral'}>
+                  {cfg.enabled ? `定时开启 · ${cfg.cron}` : '定时未启用'}
+                </Badge>
+              }
+            />
 
-            <Well className="p-3 flex items-center justify-between gap-3">
-              <div>
-                <div className="text-sm font-medium text-[var(--fg-primary)]">跳过今日已签站点</div>
-                <div className="text-xs text-[var(--fg-muted)]">同一天内已成功签到或保活的站点自动跳过</div>
-              </div>
-              <Switch
-                checked={cfg.skip_signed_today}
-                onCheckedChange={(v: boolean) => setCfg(prev => ({ ...prev, skip_signed_today: v }))}
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              <SettingRow
+                title="启用每日定时签到"
+                description="按下方 5 段 Cron 表达式由宿主自动调度"
+                control={
+                  <Switch
+                    checked={cfg.enabled}
+                    onCheckedChange={(v: boolean) => setCfg(prev => ({ ...prev, enabled: v }))}
+                  />
+                }
               />
-            </Well>
-
-            <Well className="p-3 flex items-center justify-between gap-3">
-              <div>
-                <div className="text-sm font-medium text-[var(--fg-primary)]">推送签到汇总通知</div>
-                <div className="text-xs text-[var(--fg-muted)]">批量签到完成后通过宿主通知渠道推送结果</div>
-              </div>
-              <Switch
-                checked={cfg.notify}
-                onCheckedChange={(v: boolean) => setCfg(prev => ({ ...prev, notify: v }))}
+              <SettingRow
+                title="跳过今日已签站点"
+                description="同一天内已成功签到或保活的站点自动跳过"
+                control={
+                  <Switch
+                    checked={cfg.skip_signed_today}
+                    onCheckedChange={(v: boolean) => setCfg(prev => ({ ...prev, skip_signed_today: v }))}
+                  />
+                }
               />
-            </Well>
-
-            <Well className="p-3 flex items-center justify-between gap-3">
-              <div>
-                <div className="text-sm font-medium text-[var(--fg-primary)]">仅异常/失效时通知</div>
-                <div className="text-xs text-[var(--fg-muted)]">全部站点正常时静默，仅失败或 Cookie 失效时告警</div>
-              </div>
-              <Switch
-                checked={cfg.notify_on_failure_only}
-                onCheckedChange={(v: boolean) => setCfg(prev => ({ ...prev, notify_on_failure_only: v }))}
+              <SettingRow
+                title="推送签到汇总通知"
+                description="批量签到完成后通过宿主通知渠道推送结果"
+                control={
+                  <Switch
+                    checked={cfg.notify}
+                    onCheckedChange={(v: boolean) => setCfg(prev => ({ ...prev, notify: v }))}
+                  />
+                }
               />
-            </Well>
-          </div>
-
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-            <div className="space-y-1.5">
-              <Label>定时 Cron（5 段）</Label>
-              <Input
-                value={cfg.cron}
-                onChange={(e: any) => setCfg(prev => ({ ...prev, cron: e.target.value }))}
-                placeholder="0 8 * * *"
-              />
-              <div className="flex flex-wrap gap-1.5 pt-1">
-                {CRON_PRESETS.map(p => (
-                  <Button
-                    key={p.value}
-                    variant="ghost"
-                    size="sm"
-                    onClick={() => setCfg(prev => ({ ...prev, cron: p.value }))}
-                  >
-                    {p.label}
-                  </Button>
-                ))}
-              </div>
-            </div>
-
-            <div className="space-y-1.5">
-              <Label>站点筛选模式</Label>
-              <Select
-                value={cfg.site_mode}
-                onValueChange={(v: any) => setCfg(prev => ({ ...prev, site_mode: v }))}
-                options={[
-                  { value: 'all', label: '全部已启用私站' },
-                  { value: 'include', label: '仅签到选中站点' },
-                  { value: 'exclude', label: '排除选中站点' },
-                ]}
+              <SettingRow
+                title="仅异常/失效时通知"
+                description="全部站点正常时静默，仅失败或 Cookie 失效时告警"
+                control={
+                  <Switch
+                    checked={cfg.notify_on_failure_only}
+                    onCheckedChange={(v: boolean) => setCfg(prev => ({ ...prev, notify_on_failure_only: v }))}
+                  />
+                }
               />
             </div>
 
-            <div className="space-y-1.5">
-              <Label>并发数（1–4）</Label>
-              <NumberInput
-                value={cfg.concurrency}
-                min={1}
-                max={4}
-                onChange={(v: number) => setCfg(prev => ({ ...prev, concurrency: v }))}
-              />
-            </div>
-
-            <div className="space-y-1.5">
-              <Label>失败重试次数（0–3）</Label>
-              <NumberInput
-                value={cfg.retry_count}
-                min={0}
-                max={3}
-                onChange={(v: number) => setCfg(prev => ({ ...prev, retry_count: v }))}
-              />
-            </div>
-
-            <div className="space-y-1.5">
-              <Label>站间最小延迟（秒）</Label>
-              <NumberInput
-                value={cfg.delay_min_sec}
-                min={0}
-                max={30}
-                onChange={(v: number) => setCfg(prev => ({ ...prev, delay_min_sec: v }))}
-              />
-            </div>
-
-            <div className="space-y-1.5">
-              <Label>单站超时（5–30 秒）</Label>
-              <NumberInput
-                value={cfg.timeout_sec}
-                min={5}
-                max={30}
-                onChange={(v: number) => setCfg(prev => ({ ...prev, timeout_sec: v }))}
-              />
-            </div>
-          </div>
-
-          {cfg.site_mode !== 'all' && (
-            <div className="space-y-2 border-t border-[var(--border-hairline)] pt-4">
-              <Label>
-                {cfg.site_mode === 'include' ? '选择参与签到的站点' : '选择排除签到的站点'}（已选 {cfg.selected_sites.length} 个）
-              </Label>
-              <div className="flex flex-wrap gap-2">
-                {(overview?.sites || []).map(s => {
-                  const active = cfg.selected_sites.includes(s.id)
-                  return (
-                    <Button
-                      key={s.id}
-                      variant={active ? 'primary' : 'secondary'}
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+              <div className="space-y-2">
+                <div>
+                  <Label>定时 Cron（5 段）</Label>
+                  <Input
+                    value={cfg.cron}
+                    onChange={(e: any) => setCfg(prev => ({ ...prev, cron: e.target.value }))}
+                    placeholder="0 8 * * *"
+                  />
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {CRON_PRESETS.map(p => (
+                    <ChoiceChip
+                      key={p.value}
                       size="sm"
-                      onClick={() => toggleSiteSelected(s.id)}
+                      selected={cfg.cron === p.value}
+                      onClick={() => setCfg(prev => ({ ...prev, cron: p.value }))}
                     >
-                      {s.name}
-                    </Button>
-                  )
-                })}
+                      {p.label}
+                    </ChoiceChip>
+                  ))}
+                </div>
               </div>
-            </div>
-          )}
 
-          {/* 自定义站点签到规则 */}
-          <div className="space-y-3 border-t border-[var(--border-hairline)] pt-4">
-            <div className="flex items-center justify-between gap-2">
               <div>
-                <div className="text-sm font-medium text-[var(--fg-primary)]">自定义站点签到规则（可选）</div>
-                <div className="text-xs text-[var(--fg-muted)]">
-                  默认自动适配 NexusPHP / signin.php / TTG 与首页保活；小众站点可在此自定义相对路径、POST 表单与关键词。
-                </div>
+                <Label>站点筛选模式</Label>
+                <Select
+                  value={cfg.site_mode}
+                  onValueChange={(v: any) => setCfg(prev => ({ ...prev, site_mode: v }))}
+                  options={[
+                    { value: 'all', label: '全部已启用私站' },
+                    { value: 'include', label: '仅签到选中站点' },
+                    { value: 'exclude', label: '排除选中站点' },
+                  ]}
+                />
               </div>
-              <Button variant="secondary" size="sm" onClick={addCustomRule}>
-                新增规则
-              </Button>
+
+              <div>
+                <Label>并发数（1–4）</Label>
+                <NumberInput
+                  value={cfg.concurrency}
+                  min={1}
+                  max={4}
+                  onValueChange={(v: number) => setCfg(prev => ({ ...prev, concurrency: v }))}
+                />
+              </div>
+
+              <div>
+                <Label>失败重试次数（0–3）</Label>
+                <NumberInput
+                  value={cfg.retry_count}
+                  min={0}
+                  max={3}
+                  onValueChange={(v: number) => setCfg(prev => ({ ...prev, retry_count: v }))}
+                />
+              </div>
+
+              <div>
+                <Label>站间最小延迟（秒）</Label>
+                <NumberInput
+                  value={cfg.delay_min_sec}
+                  min={0}
+                  max={30}
+                  onValueChange={(v: number) => setCfg(prev => ({ ...prev, delay_min_sec: v }))}
+                />
+              </div>
+
+              <div>
+                <Label>单站超时（5–30 秒）</Label>
+                <NumberInput
+                  value={cfg.timeout_sec}
+                  min={5}
+                  max={30}
+                  onValueChange={(v: number) => setCfg(prev => ({ ...prev, timeout_sec: v }))}
+                />
+              </div>
             </div>
 
-            {cfg.custom_rules.map((r, idx) => (
-              <Well key={idx} className="p-3 space-y-3">
-                <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
-                  <div className="space-y-1">
-                    <Label>匹配域名</Label>
-                    <Input
-                      value={r.domain || ''}
-                      onChange={(e: any) => updateCustomRule(idx, { domain: e.target.value })}
-                      placeholder="site.example.com"
-                    />
-                  </div>
-                  <div className="space-y-1">
-                    <Label>HTTP 方法</Label>
-                    <Select
-                      value={r.method || 'GET'}
-                      onValueChange={(v: string) => updateCustomRule(idx, { method: v })}
-                      options={[
-                        { value: 'GET', label: 'GET' },
-                        { value: 'POST', label: 'POST' },
-                      ]}
-                    />
-                  </div>
-                  <div className="space-y-1 md:col-span-2">
-                    <Label>相对签到路径（必须以 / 开头）</Label>
-                    <Input
-                      value={r.path || ''}
-                      onChange={(e: any) => updateCustomRule(idx, { path: e.target.value })}
-                      placeholder="/attendance.php"
-                    />
-                  </div>
-                </div>
-                <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-                  <div className="space-y-1">
-                    <Label>POST Body（可选）</Label>
-                    <Input
-                      value={r.body || ''}
-                      onChange={(e: any) => updateCustomRule(idx, { body: e.target.value })}
-                      placeholder='action=sign 或 {"ok":true}'
-                    />
-                  </div>
-                  <div className="space-y-1">
-                    <Label>成功关键字（逗号分隔）</Label>
-                    <Input
-                      value={(r.success_keywords || []).join(',')}
-                      onChange={(e: any) =>
-                        updateCustomRule(idx, {
-                          success_keywords: String(e.target.value || '')
-                            .split(',')
-                            .map(x => x.trim())
-                            .filter(Boolean),
-                        })
-                      }
-                      placeholder="签到成功,success"
-                    />
-                  </div>
-                  <div className="flex items-end justify-between gap-2">
-                    <div className="flex-1 space-y-1">
-                      <Label>已签关键字（逗号分隔）</Label>
-                      <Input
-                        value={(r.already_keywords || []).join(',')}
-                        onChange={(e: any) =>
-                          updateCustomRule(idx, {
-                            already_keywords: String(e.target.value || '')
-                              .split(',')
-                              .map(x => x.trim())
-                              .filter(Boolean),
-                          })
-                        }
-                        placeholder="已经签到,already"
-                      />
-                    </div>
-                    <Button variant="ghost" size="sm" onClick={() => removeCustomRule(idx)}>
-                      删除
-                    </Button>
-                  </div>
+            {cfg.site_mode !== 'all' && (
+              <Well padding="sm" className="space-y-2">
+                <Label className="mb-0">
+                  {cfg.site_mode === 'include' ? '选择参与签到的站点' : '选择排除签到的站点'}（已选{' '}
+                  <span className="tabular-nums">{cfg.selected_sites.length}</span> 个）
+                </Label>
+                <div className="flex flex-wrap gap-2">
+                  {(overview?.sites || []).map(s => {
+                    const active = cfg.selected_sites.includes(s.id)
+                    return (
+                      <ChoiceChip
+                        key={s.id}
+                        selected={active}
+                        onClick={() => toggleSiteSelected(s.id)}
+                      >
+                        {s.name}
+                      </ChoiceChip>
+                    )
+                  })}
                 </div>
               </Well>
-            ))}
-          </div>
+            )}
+          </Surface>
 
-          <div className="flex justify-end pt-2 border-t border-[var(--border-hairline)]">
-            <Button variant="primary" disabled={saving} onClick={handleSaveConfig}>
-              {saving ? '保存中...' : '保存配置'}
-            </Button>
-          </div>
-        </Surface>
+          <Surface padding="md" className="space-y-4">
+            <SectionHeader
+              title="自定义站点签到规则（可选）"
+              description="默认自动适配 NexusPHP / signin.php / TTG 与首页保活；小众站点可自定义相对路径、POST 表单与关键词"
+              actions={
+                <Button variant="secondary" size="sm" onClick={addCustomRule}>
+                  新增规则
+                </Button>
+              }
+            />
+
+            {cfg.custom_rules.length === 0 ? (
+              <InlineNote tone="neutral">
+                当前未配置自定义规则，默认将自动匹配主流 PT 站点签到端点与首页保活。
+              </InlineNote>
+            ) : (
+              <div className="space-y-3">
+                {cfg.custom_rules.map((r, idx) => (
+                  <Well key={idx} padding="sm" className="space-y-3">
+                    <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
+                      <div>
+                        <Label>匹配域名</Label>
+                        <Input
+                          value={r.domain || ''}
+                          onChange={(e: any) => updateCustomRule(idx, { domain: e.target.value })}
+                          placeholder="site.example.com"
+                        />
+                      </div>
+                      <div>
+                        <Label>HTTP 方法</Label>
+                        <Select
+                          value={r.method || 'GET'}
+                          onValueChange={(v: string) => updateCustomRule(idx, { method: v })}
+                          options={[
+                            { value: 'GET', label: 'GET' },
+                            { value: 'POST', label: 'POST' },
+                          ]}
+                        />
+                      </div>
+                      <div className="md:col-span-2">
+                        <Label>相对签到路径（必须以 / 开头）</Label>
+                        <Input
+                          value={r.path || ''}
+                          onChange={(e: any) => updateCustomRule(idx, { path: e.target.value })}
+                          placeholder="/attendance.php"
+                        />
+                      </div>
+                    </div>
+                    <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                      <div>
+                        <Label>POST Body（可选）</Label>
+                        <Input
+                          value={r.body || ''}
+                          onChange={(e: any) => updateCustomRule(idx, { body: e.target.value })}
+                          placeholder='action=sign 或 {"ok":true}'
+                        />
+                      </div>
+                      <div>
+                        <Label>成功关键字（逗号分隔）</Label>
+                        <Input
+                          value={(r.success_keywords || []).join(',')}
+                          onChange={(e: any) =>
+                            updateCustomRule(idx, {
+                              success_keywords: String(e.target.value || '')
+                                .split(',')
+                                .map(x => x.trim())
+                                .filter(Boolean),
+                            })
+                          }
+                          placeholder="签到成功,success"
+                        />
+                      </div>
+                      <div className="flex items-end justify-between gap-2">
+                        <div className="flex-1 min-w-0">
+                          <Label>已签关键字（逗号分隔）</Label>
+                          <Input
+                            value={(r.already_keywords || []).join(',')}
+                            onChange={(e: any) =>
+                              updateCustomRule(idx, {
+                                already_keywords: String(e.target.value || '')
+                                  .split(',')
+                                  .map(x => x.trim())
+                                  .filter(Boolean),
+                              })
+                            }
+                            placeholder="已经签到,already"
+                          />
+                        </div>
+                        <Button variant="ghost" size="sm" onClick={() => removeCustomRule(idx)}>
+                          删除
+                        </Button>
+                      </div>
+                    </div>
+                  </Well>
+                ))}
+              </div>
+            )}
+          </Surface>
+        </div>
       )}
 
-      {/* Tab 3: 签到历史 */}
       {tab === 'history' && (
-        <Surface className="p-4 space-y-3">
-          <div className="flex items-center justify-between gap-2">
-            <div className="text-sm font-medium text-[var(--fg-primary)]">最近签到记录</div>
-            {(overview?.history?.length || 0) > 0 && (
-              <Button variant="ghost" size="sm" onClick={handleClearHistory}>
-                清空记录
-              </Button>
-            )}
-          </div>
+        <Surface padding="md" className="space-y-4">
+          <SectionHeader
+            title="最近签到记录"
+            description="展示定时任务、手动批量与单站签到的结果统计与执行耗时"
+            actions={
+              (overview?.history?.length || 0) > 0 ? (
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => {
+                    if (DangerConfirmDialog || ConfirmDialog) {
+                      setConfirmClearOpen(true)
+                    } else {
+                      void handleClearHistory()
+                    }
+                  }}
+                >
+                  清空记录
+                </Button>
+              ) : undefined
+            }
+          />
 
           {!overview?.history?.length ? (
-            <EmptyState title="暂无签到历史" description="点击上方「立即全部签到」或等待每日定时任务执行后即可在此查看记录。" />
+            <EmptyState
+              title="暂无签到历史"
+              description="点击上方「立即全部签到」或等待每日定时任务执行后即可在此查看记录。"
+            />
           ) : (
             <div className="space-y-2">
               {overview.history.map(h => (
-                <Well key={h.run_id} className="p-3 space-y-1.5">
+                <Well key={h.run_id} padding="sm" className="space-y-2">
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
                       <Badge tone={h.failed_count + h.expired_count > 0 ? 'warn' : 'ok'}>
                         {h.trigger === 'cron' ? '定时任务' : h.trigger === 'single' ? '单站签到' : '手动批量'}
                       </Badge>
-                      <span className="text-xs font-mono text-[var(--fg-muted)]">{formatTimeShort(h.started_at)}</span>
-                      <span className="text-xs text-[var(--fg-muted)]">耗时 {h.duration_ms}ms</span>
+                      <span className="text-xs font-mono text-[var(--fg-muted)] tabular-nums">
+                        {formatTimeShort(h.started_at)}
+                      </span>
+                      <span className="text-xs text-[var(--fg-muted)] tabular-nums">耗时 {h.duration_ms}ms</span>
                     </div>
-                    <div className="text-xs text-[var(--fg-secondary)]">
-                      总计 {h.total_sites} · 首次 {h.signed_count} · 已签 {h.already_count} · 保活 {h.visited_count} · 跳过 {h.skipped_count} · 失效 {h.expired_count} · 失败 {h.failed_count}
+                    <div className="text-xs text-[var(--fg-secondary)] tabular-nums">
+                      总计 {h.total_sites} · 首次 {h.signed_count} · 已签 {h.already_count} · 保活 {h.visited_count} · 跳过{' '}
+                      {h.skipped_count} · 失效 {h.expired_count} · 失败 {h.failed_count}
                     </div>
                   </div>
                 </Well>
@@ -769,6 +1054,39 @@ export default function AutoSignInPanel({ pluginId = 'AutoSignIn', sdk }: Plugin
           )}
         </Surface>
       )}
+
+      {/* 5. 统一未保存吸底栏 */}
+      <UnsavedChangesBar
+        visible={isDirty}
+        saving={saving}
+        saveText="保存配置"
+        discardText="放弃修改"
+        onSave={handleSaveConfig}
+        onDiscard={handleResetConfig}
+      />
+
+      {DangerConfirmDialog ? (
+        <DangerConfirmDialog
+          open={confirmClearOpen}
+          onOpenChange={setConfirmClearOpen}
+          title="清空全部签到历史？"
+          description="将清除插件保存的所有历史签到汇总记录，不影响已配置策略与规则。"
+          confirmText="清空记录"
+          loading={clearingHistory}
+          onConfirm={handleClearHistory}
+        />
+      ) : ConfirmDialog ? (
+        <ConfirmDialog
+          open={confirmClearOpen}
+          onOpenChange={setConfirmClearOpen}
+          title="清空全部签到历史？"
+          description="将清除插件保存的所有历史签到汇总记录，不影响已配置策略与规则。"
+          confirmText="清空记录"
+          tone="danger"
+          loading={clearingHistory}
+          onConfirm={handleClearHistory}
+        />
+      ) : null}
     </div>
   )
 }

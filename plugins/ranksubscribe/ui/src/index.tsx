@@ -362,6 +362,99 @@ function countConfigDiff(a: PluginConfig | null, b: PluginConfig | null): number
 }
 
 /**
+ * 兼容旧宿主未导出新增统一原语（MetricTile / Well / SettingRow / ChoiceChip / SectionHeader）时的同构回退。
+ */
+function resolveUnifiedUi(ui: any) {
+  const { Surface } = ui
+  const toneClassMap: Record<string, string> = {
+    neutral: 'text-[var(--fg-primary)]',
+    accent: 'text-[var(--accent-text)]',
+    info: 'text-[var(--status-info)]',
+    ok: 'text-[var(--status-ok)]',
+    warn: 'text-[var(--status-warn)]',
+    err: 'text-[var(--status-err)]',
+  }
+  const FallbackMetricTile = ({ label, value, hint, tone = 'neutral', icon, className = '' }: any) => (
+    <Surface padding="sm" className={`min-w-0 ${className}`.trim()}>
+      <div className="flex items-center justify-between gap-2">
+        <span className="text-xs font-medium text-[var(--fg-muted)] truncate">{label}</span>
+        {icon && <span className="text-[var(--fg-muted)] shrink-0">{icon}</span>}
+      </div>
+      <div
+        className={`mt-1.5 text-[20px] font-semibold tracking-[-0.02em] leading-7 tabular-nums truncate ${
+          toneClassMap[tone] || toneClassMap.neutral
+        }`}
+      >
+        {value}
+      </div>
+      {hint && <div className="mt-1 text-xs text-[var(--fg-muted)] leading-4 truncate">{hint}</div>}
+    </Surface>
+  )
+  const FallbackWell = ({ padding = 'sm', interactive = false, selected = false, className = '', ...props }: any) => {
+    const padCls = padding === 'none' ? 'p-0' : padding === 'md' ? 'p-4' : padding === 'lg' ? 'p-5' : 'p-3'
+    return (
+      <div
+        className={`${interactive ? 'mp-tile' : 'mp-well'} ${selected ? 'is-selected' : ''} ${padCls} ${className}`.trim()}
+        {...props}
+      />
+    )
+  }
+  const FallbackSettingRow = ({ title, description, control, disabled = false, className = '', ...props }: any) => (
+    <div
+      className={`mp-well flex items-center justify-between gap-3 px-3 py-2 min-h-[44px] ${
+        disabled ? 'opacity-60 ' : ''
+      }${className}`.trim()}
+      {...props}
+    >
+      <div className="min-w-0 flex-1">
+        <div className="text-[13px] font-medium text-[var(--fg-primary)] leading-5">{title}</div>
+        {description && <div className="mt-0.5 text-xs text-[var(--fg-muted)] leading-4">{description}</div>}
+      </div>
+      <div className="shrink-0 flex items-center gap-2">{control}</div>
+    </div>
+  )
+  const FallbackChoiceChip = ({
+    selected = false,
+    size = 'md',
+    className = '',
+    type = 'button',
+    children,
+    ...props
+  }: any) => (
+    <button
+      type={type}
+      aria-pressed={selected}
+      className={`mp-touch-target inline-flex items-center justify-center gap-1.5 rounded-lg border text-xs font-medium whitespace-nowrap transition-colors duration-150 cursor-pointer disabled:pointer-events-none disabled:opacity-50 ${
+        size === 'sm' ? 'h-7 px-3' : 'h-8 px-3'
+      } ${
+        selected
+          ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] border-[var(--border-subtle)]'
+          : 'bg-[var(--tile-bg)] text-[var(--fg-secondary)] border-transparent hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)]'
+      } ${className}`.trim()}
+      {...props}
+    >
+      {children}
+    </button>
+  )
+  const FallbackSectionHeader = ({ title, description, actions, className = '' }: any) => (
+    <div className={`flex items-center justify-between gap-3 ${className}`.trim()}>
+      <div className="min-w-0">
+        <h2 className="text-[13.5px] font-semibold tracking-[-0.01em] text-[var(--fg-primary)] leading-5">{title}</h2>
+        {description && <p className="mt-0.5 text-xs text-[var(--fg-muted)] truncate">{description}</p>}
+      </div>
+      {actions && <div className="flex items-center gap-2 shrink-0">{actions}</div>}
+    </div>
+  )
+  return {
+    MetricTile: ui.MetricTile || FallbackMetricTile,
+    Well: ui.Well || FallbackWell,
+    SettingRow: ui.SettingRow || FallbackSettingRow,
+    ChoiceChip: ui.ChoiceChip || FallbackChoiceChip,
+    SectionHeader: ui.SectionHeader || FallbackSectionHeader,
+  }
+}
+
+/**
  * 可复用的订阅策略编辑器正文（无嵌套弹窗，用于来源默认策略弹窗 & 规则弹窗内部页签）。
  */
 function PolicyEditorFields({
@@ -379,7 +472,8 @@ function PolicyEditorFields({
   hostOptions: HostOptionsState
   inheritedSummary?: string
 }) {
-  const { Well, InlineNote, SectionHeader, Label, Input, SearchInput, Select, Switch, Button } = sdk.ui
+  const { InlineNote, Label, Input, SearchInput, Select, Switch, Button } = sdk.ui
+  const { Well, SettingRow, ChoiceChip, SectionHeader } = useMemo(() => resolveUnifiedUi(sdk.ui), [sdk.ui])
   const uid = useStableId('rs')
   const [siteQuery, setSiteQuery] = useState('')
 
@@ -407,23 +501,21 @@ function PolicyEditorFields({
         </InlineNote>
       )}
 
-      <Well padding="sm" className="flex items-center justify-between gap-3">
-        <div>
-          <div className="text-xs font-semibold text-[var(--fg-primary)]">
-            启用{mediaType === 'movie' ? '电影' : '电视剧'}订阅参数覆写
-          </div>
-          <div className="mt-0.5 text-xs text-[var(--fg-muted)]">开启后按整块生效，留空字段沿用主程序全局默认</div>
-        </div>
-        <Switch
-          aria-label={`启用${mediaType === 'movie' ? '电影' : '电视剧'}订阅参数覆写`}
-          checked={draft.enabled}
-          onCheckedChange={(v: boolean) => onChange(p => ({ ...p, enabled: v }))}
-        />
-      </Well>
+      <SettingRow
+        title={`启用${mediaType === 'movie' ? '电影' : '电视剧'}订阅参数覆写`}
+        description="开启后按整块生效，留空字段沿用主程序全局默认"
+        control={
+          <Switch
+            aria-label={`启用${mediaType === 'movie' ? '电影' : '电视剧'}订阅参数覆写`}
+            checked={draft.enabled}
+            onCheckedChange={(v: boolean) => onChange(p => ({ ...p, enabled: v }))}
+          />
+        }
+      />
 
       <div className={draft.enabled ? 'space-y-4' : 'space-y-4 opacity-50 pointer-events-none'}>
         {/* 分组 1：下载与存储 */}
-        <div className="space-y-2.5">
+        <div className="space-y-3">
           <SectionHeader title="下载与存储" />
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <div>
@@ -458,7 +550,7 @@ function PolicyEditorFields({
         </div>
 
         {/* 分组 2：过滤规则与站点 */}
-        <div className="space-y-2.5">
+        <div className="space-y-3">
           <SectionHeader title="过滤规则与站点" />
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <Well padding="sm" className="space-y-2">
@@ -481,10 +573,10 @@ function PolicyEditorFields({
                   hostOptions.filter_groups.map(fg => {
                     const active = (draft.filter_groups || []).includes(fg)
                     return (
-                      <button
+                      <ChoiceChip
                         key={fg}
-                        type="button"
-                        aria-pressed={active}
+                        size="sm"
+                        selected={active}
                         onClick={() =>
                           onChange(p => {
                             const cur = p.filter_groups || []
@@ -492,14 +584,9 @@ function PolicyEditorFields({
                             return { ...p, filter_groups: next }
                           })
                         }
-                        className={`rounded-md px-2 py-1 text-xs transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]/40 ${
-                          active
-                            ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] font-medium'
-                            : 'bg-[var(--tile-bg)] text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)]'
-                        }`}
                       >
                         {fg}
-                      </button>
+                      </ChoiceChip>
                     )
                   })
                 )}
@@ -543,10 +630,10 @@ function PolicyEditorFields({
                   filteredSites.map(site => {
                     const active = selectedSiteIds.includes(site.id)
                     return (
-                      <button
+                      <ChoiceChip
                         key={site.id}
-                        type="button"
-                        aria-pressed={active}
+                        size="sm"
+                        selected={active}
                         onClick={() =>
                           onChange(p => {
                             const cur = p.sites || []
@@ -554,14 +641,9 @@ function PolicyEditorFields({
                             return { ...p, sites: next }
                           })
                         }
-                        className={`rounded-md px-2 py-1 text-xs transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]/40 ${
-                          active
-                            ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] font-medium'
-                            : 'bg-[var(--tile-bg)] text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)]'
-                        }`}
                       >
                         {site.name}
-                      </button>
+                      </ChoiceChip>
                     )
                   })
                 )}
@@ -590,53 +672,63 @@ function PolicyEditorFields({
         </div>
 
         {/* 分组 3：洗版与高级开关 */}
-        <div className="space-y-2.5">
+        <div className="space-y-3">
           <SectionHeader title="洗版与入库策略" />
           <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-            <Well padding="xs" className="flex items-center justify-between gap-2">
-              <span className="text-xs text-[var(--fg-primary)]">开启洗版</span>
-              <Switch
-                aria-label="开启洗版"
-                checked={!!draft.best_version}
-                onCheckedChange={(v: boolean) => onChange(p => ({ ...p, best_version: v }))}
-              />
-            </Well>
-            <Well padding="xs" className="flex items-center justify-between gap-2">
-              <span className="text-xs text-[var(--fg-primary)]">跳过媒体库已存在拦截</span>
-              <Switch
-                aria-label="跳过媒体库已存在拦截"
-                checked={!!draft.skip_library_check}
-                onCheckedChange={(v: boolean) => onChange(p => ({ ...p, skip_library_check: v }))}
-              />
-            </Well>
+            <SettingRow
+              title="开启洗版"
+              control={
+                <Switch
+                  aria-label="开启洗版"
+                  checked={!!draft.best_version}
+                  onCheckedChange={(v: boolean) => onChange(p => ({ ...p, best_version: v }))}
+                />
+              }
+            />
+            <SettingRow
+              title="跳过媒体库已存在拦截"
+              control={
+                <Switch
+                  aria-label="跳过媒体库已存在拦截"
+                  checked={!!draft.skip_library_check}
+                  onCheckedChange={(v: boolean) => onChange(p => ({ ...p, skip_library_check: v }))}
+                />
+              }
+            />
             {draft.best_version && (
               <>
                 {mediaType === 'tv' && (
-                  <Well padding="xs" className="flex items-center justify-between gap-2">
-                    <span className="text-xs text-[var(--fg-primary)]">仅整季合集包洗版</span>
-                    <Switch
-                      aria-label="仅整季合集包洗版"
-                      checked={!!draft.best_version_full}
-                      onCheckedChange={(v: boolean) => onChange(p => ({ ...p, best_version_full: v }))}
-                    />
-                  </Well>
+                  <SettingRow
+                    title="仅整季合集包洗版"
+                    control={
+                      <Switch
+                        aria-label="仅整季合集包洗版"
+                        checked={!!draft.best_version_full}
+                        onCheckedChange={(v: boolean) => onChange(p => ({ ...p, best_version_full: v }))}
+                      />
+                    }
+                  />
                 )}
-                <Well padding="xs" className="flex items-center justify-between gap-2">
-                  <span className="text-xs text-[var(--fg-primary)]">同集洗版自动替旧</span>
-                  <Switch
-                    aria-label="同集洗版自动替旧"
-                    checked={!!draft.replace_old_on_upgrade}
-                    onCheckedChange={(v: boolean) => onChange(p => ({ ...p, replace_old_on_upgrade: v }))}
-                  />
-                </Well>
-                <Well padding="xs" className="flex items-center justify-between gap-2">
-                  <span className="text-xs text-[var(--fg-primary)]">完结转洗版待机</span>
-                  <Switch
-                    aria-label="完结转洗版待机"
-                    checked={!!draft.hold_for_best_version}
-                    onCheckedChange={(v: boolean) => onChange(p => ({ ...p, hold_for_best_version: v }))}
-                  />
-                </Well>
+                <SettingRow
+                  title="同集洗版自动替旧"
+                  control={
+                    <Switch
+                      aria-label="同集洗版自动替旧"
+                      checked={!!draft.replace_old_on_upgrade}
+                      onCheckedChange={(v: boolean) => onChange(p => ({ ...p, replace_old_on_upgrade: v }))}
+                    />
+                  }
+                />
+                <SettingRow
+                  title="完结转洗版待机"
+                  control={
+                    <Switch
+                      aria-label="完结转洗版待机"
+                      checked={!!draft.hold_for_best_version}
+                      onCheckedChange={(v: boolean) => onChange(p => ({ ...p, hold_for_best_version: v }))}
+                    />
+                  }
+                />
               </>
             )}
           </div>
@@ -650,12 +742,10 @@ export default function RankSubscribePanel({ pluginId = 'RankSubscribe', sdk }: 
   const { ui, api, toast, lucide } = sdk
   const {
     Surface,
-    Well,
     Button,
     Badge,
     StatusDot,
     InlineNote,
-    SectionHeader,
     EmptyState,
     Skeleton,
     Input,
@@ -672,10 +762,6 @@ export default function RankSubscribePanel({ pluginId = 'RankSubscribe', sdk }: 
     UnsavedChangesBar,
     useUnsavedGuard,
     QueryErrorState,
-    Tabs,
-    TabsList,
-    TabsTrigger,
-    TabsContent,
     Dialog,
     DialogContent,
     DialogHeader,
@@ -689,6 +775,7 @@ export default function RankSubscribePanel({ pluginId = 'RankSubscribe', sdk }: 
     DropdownMenuItem,
     DropdownMenuSeparator,
   } = ui
+  const { MetricTile, Well, SettingRow, ChoiceChip, SectionHeader } = useMemo(() => resolveUnifiedUi(ui), [ui])
 
   const {
     ChevronDown,
@@ -1347,22 +1434,34 @@ export default function RankSubscribePanel({ pluginId = 'RankSubscribe', sdk }: 
     })
   }
 
+  const mainTabOptions = useMemo(
+    () => [
+      { value: 'config' as const, label: '榜单配置', icon: <Settings className="h-3.5 w-3.5" /> },
+      { value: 'subscribes' as const, label: '订阅管理', icon: <Film className="h-3.5 w-3.5" />, badge: subscribes.length },
+      { value: 'history' as const, label: '处理历史', icon: <ScrollText className="h-3.5 w-3.5" />, badge: historyItems.length },
+      { value: 'blacklist' as const, label: '黑名单', icon: <ShieldAlert className="h-3.5 w-3.5" />, badge: blacklistItems.length },
+    ],
+    [subscribes.length, historyItems.length, blacklistItems.length],
+  )
+
   // 首屏加载骨架与错误恢复
   if (initialLoading) {
     return (
       <div className="space-y-4">
-        <Surface padding="sm" className="flex items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <Skeleton className="h-8 w-72" />
           <div className="flex items-center gap-2">
-            <Skeleton className="h-7 w-24" />
-            <Skeleton className="h-7 w-36" />
-            <Skeleton className="h-7 w-40" />
+            <Skeleton className="h-8 w-24" />
+            <Skeleton className="h-8 w-28" />
           </div>
-          <div className="flex items-center gap-2">
-            <Skeleton className="h-7 w-24" />
-            <Skeleton className="h-7 w-24" />
-          </div>
-        </Surface>
-        <Surface className="space-y-3">
+        </div>
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+          <Skeleton className="h-24 w-full" />
+          <Skeleton className="h-24 w-full" />
+          <Skeleton className="h-24 w-full" />
+          <Skeleton className="h-24 w-full" />
+        </div>
+        <Surface padding="md" className="space-y-3">
           <Skeleton className="h-5 w-40" />
           <Skeleton className="h-16 w-full" />
           <Skeleton className="h-16 w-full" />
@@ -1395,69 +1494,35 @@ export default function RankSubscribePanel({ pluginId = 'RankSubscribe', sdk }: 
       ? '请先启用至少一个榜单来源'
       : ''
 
+  const refreshBtn = (
+    <Button
+      variant="ghost"
+      size="sm"
+      aria-label="刷新状态与列表"
+      title={isDirty ? '刷新运行时数据（保留未保存配置）' : '刷新全部数据'}
+      loading={busy === 'load'}
+      onClick={() => void loadAll({ forceReloadConfig: !isDirty })}
+    >
+      <RefreshCw className="h-3.5 w-3.5" /> 刷新
+    </Button>
+  )
+
   return (
     <div className="space-y-4">
-      {/* 单行紧凑状态与主操作栏（对齐 SeedCleaner，零重复页头、零套娃 KPI） */}
-      <Surface padding="sm" className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-2 min-w-0">
-          <span
-            className={`inline-flex items-center gap-1.5 h-7 px-2.5 rounded-md text-xs font-medium shrink-0 ${
-              config.global.enabled
-                ? 'bg-[var(--status-ok-soft)] text-[var(--status-ok)]'
-                : 'bg-[var(--tile-bg)] text-[var(--fg-secondary)]'
-            }`}
-          >
-            <StatusDot status={config.global.enabled ? 'ok' : 'idle'} />
-            {config.global.enabled ? '自动调度运行中' : '自动调度已停用'}
-          </span>
+      {/* 1. 单行顶部工作条：左侧唯一 SegmentedControl 主导航 + 右侧 ≤2 个高频动作 */}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <SegmentedControl
+          roleMode="tab"
+          ariaLabel="榜单自动订阅主视图"
+          value={activeTab}
+          onValueChange={handleTabChange}
+          options={mainTabOptions}
+        />
 
-          <span
-            className={`inline-flex items-center gap-1.5 h-7 px-2.5 rounded-md text-xs font-medium shrink-0 ${
-              hostOptions.library_ready
-                ? 'bg-[var(--status-info-soft)] text-[var(--status-info)]'
-                : 'bg-[var(--status-warn-soft)] text-[var(--status-warn)]'
-            }`}
-            title={
-              hostOptions.library_ready
-                ? `已连接 ${hostOptions.media_server_count} 个媒体服，本地快照 ${hostOptions.library_item_count} 条`
-                : '未连接可用媒体服务器且本地媒体库快照为空'
-            }
-          >
-            {hostOptions.library_ready ? (
-              <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
-            ) : (
-              <ShieldAlert className="h-3.5 w-3.5 shrink-0" />
-            )}
-            <span className="tabular-nums">
-              {hostOptions.library_ready
-                ? `媒体库已就绪 (${hostOptions.library_item_count})`
-                : '媒体库未同步 · 拦截保护'}
-            </span>
-          </span>
-
-          <div className="inline-flex flex-wrap items-center gap-x-3 gap-y-1 h-7 px-2.5 rounded-md bg-[var(--tile-bg)] text-xs text-[var(--fg-secondary)] tabular-nums">
-            <span>
-              启用源 <strong className="font-mono text-[var(--fg-primary)]">{enabledSourceCount}/7</strong>
-            </span>
-            <span>
-              订阅 <strong className="font-mono text-[var(--fg-primary)]">{subscribes.length}</strong>
-            </span>
-            <span>
-              黑名单 <strong className="font-mono text-[var(--fg-primary)]">{blacklistItems.length}</strong>
-            </span>
-            <span>
-              历史/账本{' '}
-              <strong className="font-mono text-[var(--fg-primary)]">
-                {historyItems.length}/{statusData?.stats?.ledger_total ?? 0}
-              </strong>
-            </span>
-          </div>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+        <div className="flex items-center gap-2 shrink-0">
           <Button
             variant="secondary"
-            size="xs"
+            size="sm"
             loading={busy === 'dry:all'}
             disabled={enabledSourceCount === 0}
             title={enabledSourceCount === 0 ? '请先启用至少一个榜单来源' : '完整核验媒体库与查重，绝不实际创建订阅'}
@@ -1466,8 +1531,8 @@ export default function RankSubscribePanel({ pluginId = 'RankSubscribe', sdk }: 
             <Eye className="h-3.5 w-3.5" /> 核验试跑
           </Button>
           <Button
-            variant="tonal"
-            size="xs"
+            variant="primary"
+            size="sm"
             loading={busy === 'run:all'}
             disabled={Boolean(runAllDisabledReason)}
             title={runAllDisabledReason || '按当前配置执行全部已启用来源'}
@@ -1475,20 +1540,10 @@ export default function RankSubscribePanel({ pluginId = 'RankSubscribe', sdk }: 
           >
             <Play className="h-3.5 w-3.5" /> 全源立即运行
           </Button>
-          <Button
-            variant="ghost"
-            size="icon-sm"
-            aria-label="刷新状态与列表"
-            title={isDirty ? '刷新运行时数据（保留未保存配置）' : '刷新全部数据'}
-            loading={busy === 'load'}
-            onClick={() => void loadAll({ forceReloadConfig: !isDirty })}
-          >
-            <RefreshCw className="h-3.5 w-3.5" />
-          </Button>
         </div>
-      </Surface>
+      </div>
 
-      {/* 媒体库未就绪预警条 */}
+      {/* 2. 可选状态提示条（媒体库未就绪预警条，常态隐藏） */}
       {!hostOptions.library_ready && !config.global.exist_library_ok && (
         <InlineNote tone="warn">
           未检测到在线媒体服务器且本地媒体库快照为空。
@@ -1498,37 +1553,76 @@ export default function RankSubscribePanel({ pluginId = 'RankSubscribe', sdk }: 
         </InlineNote>
       )}
 
+      {/* 3. KPI 概览条（仅主视图展示，固定 2/4 列等高 MetricTile） */}
+      {activeTab === 'config' && (
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+          <MetricTile
+            label="自动调度"
+            value={config.global.enabled ? '运行中' : '已停用'}
+            hint={`已启用 ${enabledSourceCount}/${SOURCE_ORDER.length} 个榜单来源`}
+            tone={config.global.enabled ? 'ok' : 'neutral'}
+            icon={<StatusDot status={config.global.enabled ? 'ok' : 'idle'} />}
+          />
+          <MetricTile
+            label="媒体库核验"
+            value={hostOptions.library_ready ? hostOptions.library_item_count : '未同步'}
+            hint={
+              hostOptions.library_ready
+                ? `已连接 ${hostOptions.media_server_count} 个媒体服`
+                : '本地快照为空 · 拦截保护'
+            }
+            tone={hostOptions.library_ready ? 'info' : 'warn'}
+            icon={
+              hostOptions.library_ready ? (
+                <ShieldCheck className="h-3.5 w-3.5" />
+              ) : (
+                <ShieldAlert className="h-3.5 w-3.5" />
+              )
+            }
+          />
+          <MetricTile
+            label="活动订阅"
+            value={subscribes.length}
+            hint={`黑名单 ${blacklistItems.length} 条规则`}
+            tone="accent"
+          />
+          <MetricTile
+            label="处理历史 / 账本"
+            value={`${historyItems.length} / ${statusData?.stats?.ledger_total ?? 0}`}
+            hint={`单源上限 ${config.global.max_subscribe_per_run || '不限'}`}
+            tone="neutral"
+          />
+        </div>
+      )}
+
       {/* 演习试跑（Dry-Run）结果预览面板 */}
       {dryRunPreview && (
-        <Surface padding="sm" className="space-y-3">
-          <div className="flex items-start justify-between gap-3">
-            <div className="min-w-0">
-              <div className="flex flex-wrap items-center gap-2">
-                <Badge tone={dryRunPreview.abortedReason ? 'err' : 'info'}>核验试跑（未实际下单）</Badge>
-                <span className="text-xs font-medium text-[var(--fg-primary)]">{dryRunPreview.summary}</span>
-              </div>
-              {dryRunPreview.abortedReason && (
-                <p className="mt-1 text-xs text-[var(--status-err)]">熔断原因：{dryRunPreview.abortedReason}</p>
-              )}
-            </div>
-            <Button
-              variant="ghost"
-              size="icon-sm"
-              aria-label="关闭试跑预览"
-              title="关闭试跑预览"
-              onClick={() => setDryRunPreview(null)}
-            >
-              <X className="h-3.5 w-3.5" />
-            </Button>
-          </div>
-
+        <Surface padding="md" className="space-y-3">
+          <SectionHeader
+            title="核验试跑结果（未实际下单）"
+            description={dryRunPreview.summary}
+            actions={
+              <Button
+                variant="ghost"
+                size="icon-sm"
+                aria-label="关闭试跑预览"
+                title="关闭试跑预览"
+                onClick={() => setDryRunPreview(null)}
+              >
+                <X className="h-3.5 w-3.5" />
+              </Button>
+            }
+          />
+          {dryRunPreview.abortedReason && (
+            <InlineNote tone="err">熔断原因：{dryRunPreview.abortedReason}</InlineNote>
+          )}
           {dryRunPreview.items.length > 0 && (
             <Well padding="none" className="max-h-72 overflow-y-auto divide-y divide-[var(--border-hairline)]">
               {dryRunPreview.items.map((it, idx) => {
                 const st = STATUS_META[it.status] || { label: it.status, tone: 'neutral' as const }
                 const previewLabel = it.status === 'subscribed' ? '预计新增' : st.label
                 return (
-                  <div key={`${it.title}-${idx}`} className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-xs">
+                  <div key={`${it.title}-${idx}`} className="flex flex-wrap items-center justify-between gap-2 px-4 py-2 text-xs">
                     <div className="flex flex-wrap items-center gap-2 min-w-0">
                       <Badge tone={st.tone}>{previewLabel}</Badge>
                       <span className="font-medium text-[var(--fg-primary)]">
@@ -1547,63 +1641,37 @@ export default function RankSubscribePanel({ pluginId = 'RankSubscribe', sdk }: 
         </Surface>
       )}
 
-      {/* 四大功能分段标签页（对齐 SeedCleaner segmented 样式，无重复图标间距） */}
-      <Tabs value={activeTab} onValueChange={handleTabChange} className="space-y-3.5">
-        <TabsList variant="segmented">
-          <TabsTrigger value="config" variant="segmented">
-            <Settings className="h-3.5 w-3.5" /> 榜单配置
-          </TabsTrigger>
-          <TabsTrigger value="subscribes" variant="segmented">
-            <Film className="h-3.5 w-3.5" /> 订阅管理
-            <span className="font-mono text-xs tabular-nums text-[var(--fg-muted)]">{subscribes.length}</span>
-          </TabsTrigger>
-          <TabsTrigger value="history" variant="segmented">
-            <ScrollText className="h-3.5 w-3.5" /> 处理历史
-            <span className="font-mono text-xs tabular-nums text-[var(--fg-muted)]">{historyItems.length}</span>
-          </TabsTrigger>
-          <TabsTrigger value="blacklist" variant="segmented">
-            <ShieldAlert className="h-3.5 w-3.5" /> 黑名单
-            <span className="font-mono text-xs tabular-nums text-[var(--fg-muted)]">{blacklistItems.length}</span>
-          </TabsTrigger>
-        </TabsList>
-
-        {/* ==================== Tab 1: 榜单配置 ==================== */}
-        <TabsContent value="config" className="space-y-3">
+      {/* 4. 主内容分区 */}
+      {/* ==================== 视图 1: 榜单配置 ==================== */}
+      {activeTab === 'config' && (
+        <div className="space-y-3">
           {/* 移动端横向滚动配置导航条（避免 <lg 下滑 2.5 屏才见到配置） */}
           <div className="flex items-center gap-1.5 overflow-x-auto pb-1 lg:hidden mp-no-scrollbar">
-            <button
-              type="button"
+            <ChoiceChip
+              size="sm"
+              selected={selectedNav === 'global'}
               aria-current={selectedNav === 'global' ? 'page' : undefined}
               onClick={() => handleNavChange('global')}
-              className={`inline-flex shrink-0 items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]/40 ${
-                selectedNav === 'global'
-                  ? 'bg-[var(--accent-soft)] text-[var(--accent-text)]'
-                  : 'bg-[var(--bg-surface)] text-[var(--fg-secondary)]'
-              }`}
             >
               <StatusDot status={config.global.enabled ? 'ok' : 'idle'} />
               全局设置
-            </button>
+            </ChoiceChip>
             {SOURCE_ORDER.map(sid => {
               const sc = config.sources[sid]
               const spec = providerById[sid]
               const st = sourceStatusById[sid]
               const hasErr = Boolean(st?.last_error)
               return (
-                <button
+                <ChoiceChip
                   key={sid}
-                  type="button"
+                  size="sm"
+                  selected={selectedNav === sid}
                   aria-current={selectedNav === sid ? 'page' : undefined}
                   onClick={() => handleNavChange(sid)}
-                  className={`inline-flex shrink-0 items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]/40 ${
-                    selectedNav === sid
-                      ? 'bg-[var(--accent-soft)] text-[var(--accent-text)]'
-                      : 'bg-[var(--bg-surface)] text-[var(--fg-secondary)]'
-                  }`}
                 >
                   <StatusDot status={hasErr ? 'err' : sc?.enabled ? 'ok' : 'idle'} />
                   <span>{spec?.name || sid}</span>
-                </button>
+                </ChoiceChip>
               )
             })}
           </div>
@@ -1627,7 +1695,7 @@ export default function RankSubscribePanel({ pluginId = 'RankSubscribe', sdk }: 
                   </span>
                   <StatusDot status={config.global.enabled ? 'ok' : 'idle'} />
                 </button>
-                <div className="my-1.5 border-t border-[var(--border-hairline)]" />
+                <div className="my-2 border-t border-[var(--border-hairline)]" />
                 {SOURCE_ORDER.map(sid => {
                   const sc = config.sources[sid]
                   const spec = providerById[sid]
@@ -1663,68 +1731,69 @@ export default function RankSubscribePanel({ pluginId = 'RankSubscribe', sdk }: 
             {/* 右侧配置主面板 */}
             <div className="space-y-4 lg:col-span-9">
               {selectedNav === 'global' ? (
-                <Surface className="space-y-4">
+                <Surface padding="md" className="space-y-4">
                   <SectionHeader
                     title="全局设置与防误订护栏"
                     description="控制总开关、媒体库入库核验安全阀、单次新增上限与去重账本保留"
+                    actions={refreshBtn}
                   />
 
                   <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                    <Well padding="sm" className="flex items-center justify-between gap-3">
-                      <div className="min-w-0">
-                        <div className="text-xs font-medium text-[var(--fg-primary)]">启用插件总开关</div>
-                        <div className="mt-0.5 text-xs text-[var(--fg-muted)]">关闭后停止所有数据源的定时任务</div>
-                      </div>
-                      <Switch
-                        aria-label="启用插件总开关"
-                        checked={config.global.enabled}
-                        onCheckedChange={(v: boolean) =>
-                          setConfig(p => (p ? { ...p, global: { ...p.global, enabled: v } } : p))
-                        }
-                      />
-                    </Well>
+                    <SettingRow
+                      title="启用插件总开关"
+                      description="关闭后停止所有数据源的定时任务"
+                      control={
+                        <Switch
+                          aria-label="启用插件总开关"
+                          checked={config.global.enabled}
+                          onCheckedChange={(v: boolean) =>
+                            setConfig(p => (p ? { ...p, global: { ...p.global, enabled: v } } : p))
+                          }
+                        />
+                      }
+                    />
 
-                    <Well padding="sm" className="flex items-center justify-between gap-3">
-                      <div className="min-w-0">
-                        <div className="text-xs font-medium text-[var(--fg-primary)]">强制核验媒体库可用（推荐）</div>
-                        <div className="mt-0.5 text-xs text-[var(--fg-muted)]">媒体服离线且快照为空时熔断中止，防盲拉新订阅</div>
-                      </div>
-                      <Switch
-                        aria-label="强制核验媒体库可用"
-                        checked={config.global.require_library_check}
-                        onCheckedChange={(v: boolean) =>
-                          setConfig(p => (p ? { ...p, global: { ...p.global, require_library_check: v } } : p))
-                        }
-                      />
-                    </Well>
+                    <SettingRow
+                      title="强制核验媒体库可用（推荐）"
+                      description="媒体服离线且快照为空时熔断中止，防盲拉新订阅"
+                      control={
+                        <Switch
+                          aria-label="强制核验媒体库可用"
+                          checked={config.global.require_library_check}
+                          onCheckedChange={(v: boolean) =>
+                            setConfig(p => (p ? { ...p, global: { ...p.global, require_library_check: v } } : p))
+                          }
+                        />
+                      }
+                    />
 
-                    <Well padding="sm" className="flex items-center justify-between gap-3">
-                      <div className="min-w-0">
-                        <div className="text-xs font-medium text-[var(--fg-primary)]">剧集已有部分入库集时也跳过</div>
-                        <div className="mt-0.5 text-xs text-[var(--fg-muted)]">目标季库里已有任意已入库剧集即跳过防重复下单</div>
-                      </div>
-                      <Switch
-                        aria-label="剧集已有部分入库集时也跳过"
-                        checked={config.global.skip_partial_library}
-                        onCheckedChange={(v: boolean) =>
-                          setConfig(p => (p ? { ...p, global: { ...p.global, skip_partial_library: v } } : p))
-                        }
-                      />
-                    </Well>
+                    <SettingRow
+                      title="剧集已有部分入库集时也跳过"
+                      description="目标季库里已有任意已入库剧集即跳过防重复下单"
+                      control={
+                        <Switch
+                          aria-label="剧集已有部分入库集时也跳过"
+                          checked={config.global.skip_partial_library}
+                          onCheckedChange={(v: boolean) =>
+                            setConfig(p => (p ? { ...p, global: { ...p.global, skip_partial_library: v } } : p))
+                          }
+                        />
+                      }
+                    />
 
-                    <Well padding="sm" className="flex items-center justify-between gap-3">
-                      <div className="min-w-0">
-                        <div className="text-xs font-medium text-[var(--fg-primary)]">媒体库已存在仍订阅</div>
-                        <div className="mt-0.5 text-xs text-[var(--fg-muted)]">仅配合洗版规则时开启，默认关闭防重复下单</div>
-                      </div>
-                      <Switch
-                        aria-label="媒体库已存在仍订阅"
-                        checked={config.global.exist_library_ok}
-                        onCheckedChange={(v: boolean) =>
-                          setConfig(p => (p ? { ...p, global: { ...p.global, exist_library_ok: v } } : p))
-                        }
-                      />
-                    </Well>
+                    <SettingRow
+                      title="媒体库已存在仍订阅"
+                      description="仅配合洗版规则时开启，默认关闭防重复下单"
+                      control={
+                        <Switch
+                          aria-label="媒体库已存在仍订阅"
+                          checked={config.global.exist_library_ok}
+                          onCheckedChange={(v: boolean) =>
+                            setConfig(p => (p ? { ...p, global: { ...p.global, exist_library_ok: v } } : p))
+                          }
+                        />
+                      }
+                    />
                   </div>
 
                   {config.global.exist_library_ok && (
@@ -1779,19 +1848,19 @@ export default function RankSubscribePanel({ pluginId = 'RankSubscribe', sdk }: 
                     </div>
                   </div>
 
-                  <Well padding="sm" className="flex items-center justify-between gap-3">
-                    <div className="min-w-0">
-                      <div className="text-xs font-medium text-[var(--fg-primary)]">保存后立即运行一次所有已启用来源</div>
-                      <div className="mt-0.5 text-xs text-[var(--fg-muted)]">一次性触发，保存落盘后自动复位关闭</div>
-                    </div>
-                    <Switch
-                      aria-label="保存后立即运行一次所有已启用来源"
-                      checked={!!config.global.run_on_save}
-                      onCheckedChange={(v: boolean) =>
-                        setConfig(p => (p ? { ...p, global: { ...p.global, run_on_save: v } } : p))
-                      }
-                    />
-                  </Well>
+                  <SettingRow
+                    title="保存后立即运行一次所有已启用来源"
+                    description="一次性触发，保存落盘后自动复位关闭"
+                    control={
+                      <Switch
+                        aria-label="保存后立即运行一次所有已启用来源"
+                        checked={!!config.global.run_on_save}
+                        onCheckedChange={(v: boolean) =>
+                          setConfig(p => (p ? { ...p, global: { ...p.global, run_on_save: v } } : p))
+                        }
+                      />
+                    }
+                  />
 
                   <div className="flex flex-wrap items-center gap-2 border-t border-[var(--border-hairline)] pt-3">
                     <Button
@@ -1850,58 +1919,50 @@ export default function RankSubscribePanel({ pluginId = 'RankSubscribe', sdk }: 
               ) : activeSourceCfg ? (
                 <>
                   {/* 来源头部与调度 */}
-                  <Surface className="space-y-4">
-                    <div className="flex flex-wrap items-start justify-between gap-3 border-b border-[var(--border-hairline)] pb-3">
-                      <div className="min-w-0">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <h2 className="text-[13.5px] font-semibold tracking-[-0.01em] text-[var(--fg-primary)]">
-                            {activeSourceSpec?.name || selectedNav}
-                          </h2>
+                  <Surface padding="md" className="space-y-4">
+                    <SectionHeader
+                      title={activeSourceSpec?.name || selectedNav}
+                      description={activeSourceSpec?.description}
+                      actions={
+                        <>
                           <Badge tone={activeSourceCfg.enabled ? 'ok' : 'neutral'}>
                             {activeSourceCfg.enabled ? '已启用' : '未启用'}
                           </Badge>
-                        </div>
-                        <p className="mt-0.5 text-xs text-[var(--fg-muted)]">{activeSourceSpec?.description}</p>
-                        {activeSourceStatus?.last_run_at && (
-                          <p
-                            className={`mt-1 text-xs tabular-nums ${
-                              activeSourceStatus.last_error ? 'text-[var(--status-warn)]' : 'text-[var(--fg-muted)]'
-                            }`}
+                          <Button
+                            variant="secondary"
+                            size="sm"
+                            loading={busy === `test:${selectedNav}`}
+                            onClick={() => void testSource(selectedNav)}
                           >
-                            上次运行：{activeSourceStatus.last_run_at} · {activeSourceStatus.last_message}
-                          </p>
-                        )}
-                      </div>
+                            <FlaskConical className="h-3.5 w-3.5" /> 连通测试
+                          </Button>
+                          <Button
+                            variant="secondary"
+                            size="sm"
+                            loading={busy === `dry:${selectedNav}`}
+                            onClick={() => void runSourceNow(selectedNav, true)}
+                          >
+                            <Eye className="h-3.5 w-3.5" /> 核验试跑
+                          </Button>
+                          <Button
+                            variant="tonal"
+                            size="sm"
+                            loading={busy === `run:${selectedNav}`}
+                            onClick={() => void runSourceNow(selectedNav, false)}
+                          >
+                            <Play className="h-3.5 w-3.5" /> 立即运行
+                          </Button>
+                        </>
+                      }
+                    />
 
-                      <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-                        <Button
-                          variant="secondary"
-                          size="sm"
-                          loading={busy === `test:${selectedNav}`}
-                          onClick={() => void testSource(selectedNav)}
-                        >
-                          <FlaskConical className="h-3.5 w-3.5" /> 连通测试
-                        </Button>
-                        <Button
-                          variant="secondary"
-                          size="sm"
-                          loading={busy === `dry:${selectedNav}`}
-                          onClick={() => void runSourceNow(selectedNav, true)}
-                        >
-                          <Eye className="h-3.5 w-3.5" /> 核验试跑
-                        </Button>
-                        <Button
-                          variant="tonal"
-                          size="sm"
-                          loading={busy === `run:${selectedNav}`}
-                          onClick={() => void runSourceNow(selectedNav, false)}
-                        >
-                          <Play className="h-3.5 w-3.5" /> 立即运行
-                        </Button>
-                      </div>
-                    </div>
+                    {activeSourceStatus?.last_run_at && (
+                      <InlineNote tone={activeSourceStatus.last_error ? 'warn' : 'neutral'} className="tabular-nums">
+                        上次运行：{activeSourceStatus.last_run_at} · {activeSourceStatus.last_message}
+                      </InlineNote>
+                    )}
 
-                    {/* 连通性测试结果：使用无硬框 InlineNote，彻底根治 border-ok 缺失类 */}
+                    {/* 连通性测试结果：使用无硬框 InlineNote */}
                     {testResult[selectedNav] && (
                       <InlineNote tone={testResult[selectedNav].ok ? 'ok' : 'warn'}>
                         <div className="font-medium text-[var(--fg-primary)]">{testResult[selectedNav].message}</div>
@@ -1919,32 +1980,38 @@ export default function RankSubscribePanel({ pluginId = 'RankSubscribe', sdk }: 
                       </InlineNote>
                     )}
 
-                    {/* 开关组（无框 Well） */}
-                    <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
-                      <Well padding="sm" className="flex items-center justify-between gap-2">
-                        <span className="text-xs font-medium text-[var(--fg-primary)]">启用此来源</span>
-                        <Switch
-                          aria-label="启用此来源"
-                          checked={activeSourceCfg.enabled}
-                          onCheckedChange={(v: boolean) => updateSource(selectedNav, s => ({ ...s, enabled: v }))}
-                        />
-                      </Well>
-                      <Well padding="sm" className="flex items-center justify-between gap-2">
-                        <span className="text-xs font-medium text-[var(--fg-primary)]">单次汇总通知</span>
-                        <Switch
-                          aria-label="单次汇总通知"
-                          checked={activeSourceCfg.notify}
-                          onCheckedChange={(v: boolean) => updateSource(selectedNav, s => ({ ...s, notify: v }))}
-                        />
-                      </Well>
-                      <Well padding="sm" className="flex items-center justify-between gap-2">
-                        <span className="text-xs font-medium text-[var(--fg-primary)]">使用宿主代理</span>
-                        <Switch
-                          aria-label="使用宿主代理"
-                          checked={activeSourceCfg.use_proxy}
-                          onCheckedChange={(v: boolean) => updateSource(selectedNav, s => ({ ...s, use_proxy: v }))}
-                        />
-                      </Well>
+                    {/* 开关组（无框 SettingRow） */}
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                      <SettingRow
+                        title="启用此来源"
+                        control={
+                          <Switch
+                            aria-label="启用此来源"
+                            checked={activeSourceCfg.enabled}
+                            onCheckedChange={(v: boolean) => updateSource(selectedNav, s => ({ ...s, enabled: v }))}
+                          />
+                        }
+                      />
+                      <SettingRow
+                        title="单次汇总通知"
+                        control={
+                          <Switch
+                            aria-label="单次汇总通知"
+                            checked={activeSourceCfg.notify}
+                            onCheckedChange={(v: boolean) => updateSource(selectedNav, s => ({ ...s, notify: v }))}
+                          />
+                        }
+                      />
+                      <SettingRow
+                        title="使用宿主代理"
+                        control={
+                          <Switch
+                            aria-label="使用宿主代理"
+                            checked={activeSourceCfg.use_proxy}
+                            onCheckedChange={(v: boolean) => updateSource(selectedNav, s => ({ ...s, use_proxy: v }))}
+                          />
+                        }
+                      />
                     </div>
 
                     <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
@@ -1957,30 +2024,25 @@ export default function RankSubscribePanel({ pluginId = 'RankSubscribe', sdk }: 
                           placeholder={activeSourceSpec?.default_cron || '0 8 * * *'}
                           className="font-mono text-xs"
                         />
-                        <div className="mt-1.5 flex flex-wrap gap-1.5">
+                        <div className="mt-2 flex flex-wrap gap-1.5">
                           {CRON_PRESETS.map(p => {
                             const active = activeSourceCfg.cron.trim() === p.value
                             return (
-                              <button
+                              <ChoiceChip
                                 key={p.value}
-                                type="button"
-                                aria-pressed={active}
+                                size="sm"
+                                selected={active}
                                 onClick={() => updateSource(selectedNav, s => ({ ...s, cron: p.value }))}
-                                className={`rounded-md px-2 py-0.5 text-xs transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]/40 ${
-                                  active
-                                    ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] font-medium'
-                                    : 'bg-[var(--tile-bg)] text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)]'
-                                }`}
                               >
                                 {p.label}
-                              </button>
+                              </ChoiceChip>
                             )
                           })}
                         </div>
                       </div>
 
                       {selectedNav === 'douban' && (
-                        <div className="space-y-2.5">
+                        <div className="space-y-3">
                           <div>
                             <Label htmlFor={`${uid}-rsshub`}>RSSHub 回退 / 豆列基址</Label>
                             <Input
@@ -2037,60 +2099,59 @@ export default function RankSubscribePanel({ pluginId = 'RankSubscribe', sdk }: 
                       )}
 
                       {selectedNav === 'mikan' && (
-                        <Well padding="sm" className="flex items-center justify-between gap-3 self-start">
-                          <div>
-                            <div className="text-xs font-medium text-[var(--fg-primary)]">自动抓详情页补全 Bangumi ID</div>
-                            <div className="mt-0.5 text-xs text-[var(--fg-muted)]">识别准确度大幅提升，抓取略慢</div>
-                          </div>
-                          <Switch
-                            aria-label="自动抓详情页补全 Bangumi ID"
-                            checked={!!activeSourceCfg.resolve_bangumi}
-                            onCheckedChange={(v: boolean) =>
-                              updateSource(selectedNav, s => ({ ...s, resolve_bangumi: v }))
-                            }
-                          />
-                        </Well>
+                        <SettingRow
+                          className="self-start"
+                          title="自动抓详情页补全 Bangumi ID"
+                          description="识别准确度大幅提升，抓取略慢"
+                          control={
+                            <Switch
+                              aria-label="自动抓详情页补全 Bangumi ID"
+                              checked={!!activeSourceCfg.resolve_bangumi}
+                              onCheckedChange={(v: boolean) =>
+                                updateSource(selectedNav, s => ({ ...s, resolve_bangumi: v }))
+                              }
+                            />
+                          }
+                        />
                       )}
 
                       {selectedNav === 'netflix' && (
-                        <Well padding="sm" className="flex items-center justify-between gap-3 self-start">
-                          <div>
-                            <div className="text-xs font-medium text-[var(--fg-primary)]">启用周更缓存</div>
-                            <div className="mt-0.5 text-xs text-[var(--fg-muted)]">缓存同周 TSV 数据防重复拉取</div>
-                          </div>
-                          <Switch
-                            aria-label="启用周更缓存"
-                            checked={activeSourceCfg.weekly_cache !== false}
-                            onCheckedChange={(v: boolean) => updateSource(selectedNav, s => ({ ...s, weekly_cache: v }))}
-                          />
-                        </Well>
+                        <SettingRow
+                          className="self-start"
+                          title="启用周更缓存"
+                          description="缓存同周 TSV 数据防重复拉取"
+                          control={
+                            <Switch
+                              aria-label="启用周更缓存"
+                              checked={activeSourceCfg.weekly_cache !== false}
+                              onCheckedChange={(v: boolean) => updateSource(selectedNav, s => ({ ...s, weekly_cache: v }))}
+                            />
+                          }
+                        />
                       )}
                     </div>
 
-                    {/* 来源默认订阅策略（无框 Well + 实时策略摘要） */}
-                    <Well padding="sm" className="flex flex-wrap items-center justify-between gap-3">
-                      <div className="min-w-0 space-y-0.5">
-                        <div className="text-xs font-medium text-[var(--fg-primary)]">来源默认订阅策略（优先级：规则覆写 &gt; 来源默认 &gt; 全局默认）</div>
-                        <div className="text-xs text-[var(--fg-muted)]">
-                          电影：{summarizePolicy(activeSourceCfg.default_policy?.movie)} · 剧集：
-                          {summarizePolicy(activeSourceCfg.default_policy?.tv)}
-                        </div>
-                      </div>
-                      <div className="flex items-center gap-2 shrink-0">
-                        <Button variant="secondary" size="sm" onClick={() => openSourcePolicyEditor(selectedNav, 'movie')}>
-                          电影默认
-                          {activeSourceCfg.default_policy?.movie?.enabled && <Badge tone="ok">已启</Badge>}
-                        </Button>
-                        <Button variant="secondary" size="sm" onClick={() => openSourcePolicyEditor(selectedNav, 'tv')}>
-                          剧集默认
-                          {activeSourceCfg.default_policy?.tv?.enabled && <Badge tone="ok">已启</Badge>}
-                        </Button>
-                      </div>
-                    </Well>
+                    {/* 来源默认订阅策略（无框 SettingRow + 实时策略摘要） */}
+                    <SettingRow
+                      title="来源默认订阅策略（优先级：规则覆写 > 来源默认 > 全局默认）"
+                      description={`电影：${summarizePolicy(activeSourceCfg.default_policy?.movie)} · 剧集：${summarizePolicy(activeSourceCfg.default_policy?.tv)}`}
+                      control={
+                        <>
+                          <Button variant="secondary" size="sm" onClick={() => openSourcePolicyEditor(selectedNav, 'movie')}>
+                            电影默认
+                            {activeSourceCfg.default_policy?.movie?.enabled && <Badge tone="ok">已启</Badge>}
+                          </Button>
+                          <Button variant="secondary" size="sm" onClick={() => openSourcePolicyEditor(selectedNav, 'tv')}>
+                            剧集默认
+                            {activeSourceCfg.default_policy?.tv?.enabled && <Badge tone="ok">已启</Badge>}
+                          </Button>
+                        </>
+                      }
+                    />
                   </Surface>
 
                   {/* 监听榜单规则列表（单容器 divide-y，零套娃） */}
-                  <Surface className="space-y-3">
+                  <Surface padding="md" className="space-y-3">
                     <SectionHeader
                       title={`监听榜单规则 (${activeSourceCfg.rules.length})`}
                       description="规则开关、编辑与删除立即保存生效"
@@ -2157,7 +2218,7 @@ export default function RankSubscribePanel({ pluginId = 'RankSubscribe', sdk }: 
                           return (
                             <div
                               key={r.id || idx}
-                              className="flex flex-wrap items-center justify-between gap-3 px-3.5 py-2.5"
+                              className="flex flex-wrap items-center justify-between gap-3 px-4 py-3"
                             >
                               <div className="min-w-0 flex-1">
                                 <div className="flex flex-wrap items-center gap-1.5">
@@ -2167,7 +2228,7 @@ export default function RankSubscribePanel({ pluginId = 'RankSubscribe', sdk }: 
                                   {r.all_seasons && <Badge tone="info">全季度</Badge>}
                                   {hasRuleOverride && <Badge tone="ok">规则覆写</Badge>}
                                 </div>
-                                <div className="mt-1 flex flex-wrap gap-x-3 gap-y-0.5 text-xs tabular-nums text-[var(--fg-muted)]">
+                                <div className="mt-1 flex flex-wrap gap-x-3 gap-y-1 text-xs tabular-nums text-[var(--fg-muted)]">
                                   <span>上限 {r.limit ?? 0} 条</span>
                                   <span>{r.media_type === 'movie' ? '仅电影' : r.media_type === 'tv' ? '仅剧集' : '全部类型'}</span>
                                   {r.min_vote ? <span>评分 ≥ {r.min_vote}</span> : null}
@@ -2176,7 +2237,7 @@ export default function RankSubscribePanel({ pluginId = 'RankSubscribe', sdk }: 
                                 </div>
                               </div>
 
-                              <div className="flex items-center gap-1.5 shrink-0">
+                              <div className="flex items-center gap-2 shrink-0">
                                 <Switch
                                   aria-label={`启停规则 ${r.name}`}
                                   disabled={busy === 'save'}
@@ -2228,181 +2289,452 @@ export default function RankSubscribePanel({ pluginId = 'RankSubscribe', sdk }: 
               ) : null}
             </div>
           </div>
-        </TabsContent>
+        </div>
+      )}
 
-        {/* ==================== Tab 2: 订阅管理 ==================== */}
-        <TabsContent value="subscribes">
-          <Surface className="space-y-3">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex flex-wrap items-center gap-2">
-                {filteredSubs.length > 0 && (
-                  <label className="inline-flex items-center gap-2 rounded-lg bg-[var(--tile-bg)] px-2.5 h-8 text-xs text-[var(--fg-secondary)] cursor-pointer select-none">
-                    <Checkbox
-                      aria-label="全选当前列表订阅"
-                      checked={allVisibleSubsSelected}
-                      onCheckedChange={(checked: boolean | 'indeterminate') =>
-                        setSelectedSubIDs(checked === true ? filteredSubs.map(s => s.id) : [])
-                      }
-                    />
-                    <span className="tabular-nums">全选 ({filteredSubs.length})</span>
-                  </label>
-                )}
-                <SearchInput
-                  size="sm"
-                  value={subSearch}
-                  onValueChange={setSubSearch}
-                  placeholder="搜索订阅名称..."
-                  className="w-56"
-                />
-                <div className="w-40">
-                  <Select
-                    size="sm"
-                    aria-label="按来源筛选订阅"
-                    value={subSourceFilter}
-                    onValueChange={setSubSourceFilter}
-                    options={sourceFilterOptions}
+      {/* ==================== 视图 2: 订阅管理 ==================== */}
+      {activeTab === 'subscribes' && (
+        <Surface padding="md" className="space-y-4">
+          <SectionHeader
+            title={`订阅管理 (${filteredSubs.length})`}
+            description={`由「${config.global.username}」自动创建的活动订阅，支持批量暂停、恢复、取消或拉黑`}
+            actions={refreshBtn}
+          />
+
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              {filteredSubs.length > 0 && (
+                <label className="inline-flex items-center gap-2 rounded-lg bg-[var(--tile-bg)] px-3 h-8 text-xs text-[var(--fg-secondary)] cursor-pointer select-none">
+                  <Checkbox
+                    aria-label="全选当前列表订阅"
+                    checked={allVisibleSubsSelected}
+                    onCheckedChange={(checked: boolean | 'indeterminate') =>
+                      setSelectedSubIDs(checked === true ? filteredSubs.map(s => s.id) : [])
+                    }
                   />
-                </div>
-              </div>
-
-              {selectedSubIDs.length > 0 && (
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <Badge tone="info">已选 {selectedSubIDs.length}</Badge>
-                  <Button
-                    variant="secondary"
-                    size="sm"
-                    loading={busy === 'sub:pause'}
-                    onClick={() => void batchSubAction('pause', selectedSubIDs)}
-                  >
-                    <Pause className="h-3.5 w-3.5" /> 暂停
-                  </Button>
-                  <Button
-                    variant="secondary"
-                    size="sm"
-                    loading={busy === 'sub:resume'}
-                    onClick={() => void batchSubAction('resume', selectedSubIDs)}
-                  >
-                    <Play className="h-3.5 w-3.5" /> 恢复
-                  </Button>
-                  <Button
-                    variant="secondary"
-                    size="sm"
-                    onClick={() =>
-                      openConfirm({
-                        danger: true,
-                        title: `取消选中的 ${selectedSubIDs.length} 条订阅？`,
-                        description: '将从宿主活动订阅中移除这些条目。',
-                        impacts: [`停止追更并删除 ${selectedSubIDs.length} 条活动订阅`, '不加入黑名单，若清空账本后再次上榜可能重新评估'],
-                        confirmText: '取消订阅',
-                        onConfirm: () => batchSubAction('delete', selectedSubIDs),
-                      })
-                    }
-                  >
-                    <Trash2 className="h-3.5 w-3.5" /> 取消订阅
-                  </Button>
-                  <Button
-                    variant="danger"
-                    size="sm"
-                    onClick={() =>
-                      openConfirm({
-                        danger: true,
-                        title: `取消并永久拉黑选中的 ${selectedSubIDs.length} 条订阅？`,
-                        description: '移除活动订阅的同时写入整部/全季黑名单规则。',
-                        impacts: [`删除 ${selectedSubIDs.length} 条活动订阅`, '拉黑后所有来源不再自动订阅这些作品（可在黑名单移出）'],
-                        confirmText: '取消并拉黑',
-                        onConfirm: () => batchSubAction('block', selectedSubIDs, 'all'),
-                      })
-                    }
-                  >
-                    <ShieldAlert className="h-3.5 w-3.5" /> 取消并拉黑
-                  </Button>
-                </div>
+                  <span className="tabular-nums">全选 ({filteredSubs.length})</span>
+                </label>
               )}
+              <SearchInput
+                size="sm"
+                value={subSearch}
+                onValueChange={setSubSearch}
+                placeholder="搜索订阅名称..."
+                className="w-56"
+              />
+              <div className="w-40">
+                <Select
+                  size="sm"
+                  aria-label="按来源筛选订阅"
+                  value={subSourceFilter}
+                  onValueChange={setSubSourceFilter}
+                  options={sourceFilterOptions}
+                />
+              </div>
             </div>
 
-            {filteredSubs.length === 0 ? (
-              <EmptyState
-                icon={<Film className="h-7 w-7" />}
-                title={subscribes.length === 0 ? `暂无由「${config.global.username}」创建的活动订阅` : '没有匹配的订阅条目'}
-                description={subscribes.length === 0 ? '开启榜单来源并运行后，本插件创建的活动订阅将集中展示于此。' : undefined}
-                action={
-                  subSearch || subSourceFilter !== 'all' ? (
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      onClick={() => {
-                        setSubSearch('')
-                        setSubSourceFilter('all')
-                      }}
-                    >
-                      清空筛选
-                    </Button>
-                  ) : undefined
-                }
+            {selectedSubIDs.length > 0 && (
+              <div className="flex flex-wrap items-center gap-2">
+                <Badge tone="info">已选 {selectedSubIDs.length}</Badge>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  loading={busy === 'sub:pause'}
+                  onClick={() => void batchSubAction('pause', selectedSubIDs)}
+                >
+                  <Pause className="h-3.5 w-3.5" /> 暂停
+                </Button>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  loading={busy === 'sub:resume'}
+                  onClick={() => void batchSubAction('resume', selectedSubIDs)}
+                >
+                  <Play className="h-3.5 w-3.5" /> 恢复
+                </Button>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={() =>
+                    openConfirm({
+                      danger: true,
+                      title: `取消选中的 ${selectedSubIDs.length} 条订阅？`,
+                      description: '将从宿主活动订阅中移除这些条目。',
+                      impacts: [`停止追更并删除 ${selectedSubIDs.length} 条活动订阅`, '不加入黑名单，若清空账本后再次上榜可能重新评估'],
+                      confirmText: '取消订阅',
+                      onConfirm: () => batchSubAction('delete', selectedSubIDs),
+                    })
+                  }
+                >
+                  <Trash2 className="h-3.5 w-3.5" /> 取消订阅
+                </Button>
+                <Button
+                  variant="danger"
+                  size="sm"
+                  onClick={() =>
+                    openConfirm({
+                      danger: true,
+                      title: `取消并永久拉黑选中的 ${selectedSubIDs.length} 条订阅？`,
+                      description: '移除活动订阅的同时写入整部/全季黑名单规则。',
+                      impacts: [`删除 ${selectedSubIDs.length} 条活动订阅`, '拉黑后所有来源不再自动订阅这些作品（可在黑名单移出）'],
+                      confirmText: '取消并拉黑',
+                      onConfirm: () => batchSubAction('block', selectedSubIDs, 'all'),
+                    })
+                  }
+                >
+                  <ShieldAlert className="h-3.5 w-3.5" /> 取消并拉黑
+                </Button>
+              </div>
+            )}
+          </div>
+
+          {filteredSubs.length === 0 ? (
+            <EmptyState
+              icon={<Film className="h-7 w-7" />}
+              title={subscribes.length === 0 ? `暂无由「${config.global.username}」创建的活动订阅` : '没有匹配的订阅条目'}
+              description={subscribes.length === 0 ? '开启榜单来源并运行后，本插件创建的活动订阅将集中展示于此。' : undefined}
+              action={
+                subSearch || subSourceFilter !== 'all' ? (
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => {
+                      setSubSearch('')
+                      setSubSourceFilter('all')
+                    }}
+                  >
+                    清空筛选
+                  </Button>
+                ) : undefined
+              }
+            />
+          ) : (
+            <Well padding="none" className="divide-y divide-[var(--border-hairline)]">
+              {filteredSubs.map(sub => {
+                const checked = selectedSubIDs.includes(sub.id)
+                const total = sub.total_episode || 0
+                const lack = sub.lack_episode || 0
+                const done = Math.max(0, total - lack)
+                const displayTitle = `${sub.name}${sub.type === '电视剧' && sub.season != null ? ` S${String(sub.season).padStart(2, '0')}` : ''}`
+                return (
+                  <div key={sub.id} className="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
+                    <div className="flex min-w-0 flex-1 items-center gap-3">
+                      <Checkbox
+                        aria-label={`选择订阅 ${displayTitle}`}
+                        checked={checked}
+                        onCheckedChange={(v: boolean | 'indeterminate') =>
+                          setSelectedSubIDs(prev => (v === true ? [...prev, sub.id] : prev.filter(id => id !== sub.id)))
+                        }
+                      />
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="text-[13px] font-medium text-[var(--fg-primary)]">{displayTitle}</span>
+                          {sub.year && <span className="font-mono text-xs tabular-nums text-[var(--fg-muted)]">{sub.year}</span>}
+                          <Badge tone={sub.state === 'S' ? 'warn' : 'ok'}>{sub.state === 'S' ? '已暂停' : '运行中'}</Badge>
+                          <Badge tone="info">{sub.source_name || '未知来源'}</Badge>
+                          {sub.best_version && <Badge tone="neutral">洗版</Badge>}
+                        </div>
+                        <div className="mt-1 text-xs tabular-nums text-[var(--fg-muted)]">
+                          {sub.type}
+                          {total > 0 ? ` · 进度 ${done} / ${total}` : ''}
+                          {sub.rule_name ? ` · 规则：${sub.rule_name}` : ''}
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-2 shrink-0">
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        loading={busy === `sub:${sub.state === 'S' ? 'resume' : 'pause'}`}
+                        onClick={() => void batchSubAction(sub.state === 'S' ? 'resume' : 'pause', [sub.id])}
+                      >
+                        {sub.state === 'S' ? <Play className="h-3.5 w-3.5" /> : <Pause className="h-3.5 w-3.5" />}
+                        {sub.state === 'S' ? '恢复' : '暂停'}
+                      </Button>
+                      <DropdownMenu>
+                        <DropdownMenuTrigger asChild>
+                          <Button variant="secondary" size="sm" aria-label={`更多操作 ${displayTitle}`}>
+                            更多 <ChevronDown className="h-3.5 w-3.5" />
+                          </Button>
+                        </DropdownMenuTrigger>
+                        <DropdownMenuContent align="end">
+                          <DropdownMenuItem
+                            onSelect={() =>
+                              openConfirm({
+                                danger: false,
+                                title: `取消订阅《${displayTitle}》？`,
+                                description: '将从宿主活动订阅中移除，不加入黑名单。',
+                                confirmText: '取消订阅',
+                                onConfirm: () => batchSubAction('delete', [sub.id]),
+                              })
+                            }
+                          >
+                            <Trash2 /> 取消订阅
+                          </DropdownMenuItem>
+                          <DropdownMenuSeparator />
+                          <DropdownMenuItem
+                            danger
+                            onSelect={() =>
+                              openConfirm({
+                                danger: false,
+                                title:
+                                  sub.type === '电视剧'
+                                    ? `取消并拉黑《${displayTitle}》（仅本季）？`
+                                    : `取消并拉黑《${displayTitle}》？`,
+                                description: '将取消当前订阅并加入黑名单，防止榜单重复自动订阅。',
+                                confirmText: '确认拉黑',
+                                onConfirm: () =>
+                                  batchSubAction('block', [sub.id], sub.type === '电视剧' ? 'season' : 'all'),
+                              })
+                            }
+                          >
+                            <ShieldAlert /> {sub.type === '电视剧' ? '取消并拉黑本季' : '取消并拉黑'}
+                          </DropdownMenuItem>
+                          {sub.type === '电视剧' && (
+                            <DropdownMenuItem
+                              danger
+                              onSelect={() =>
+                                openConfirm({
+                                  danger: true,
+                                  title: `取消并拉黑整剧《${sub.name}》？`,
+                                  description: '该剧集所有季度（含未来新季）都将被永久忽略。',
+                                  impacts: [`取消《${displayTitle}》活动订阅`, `写入《${sub.name}》全季黑名单规则`],
+                                  confirmText: '拉黑整剧',
+                                  onConfirm: () => batchSubAction('block', [sub.id], 'all'),
+                                })
+                              }
+                            >
+                              <ShieldAlert /> 取消并拉黑整剧
+                            </DropdownMenuItem>
+                          )}
+                        </DropdownMenuContent>
+                      </DropdownMenu>
+                    </div>
+                  </div>
+                )
+              })}
+            </Well>
+          )}
+        </Surface>
+      )}
+
+      {/* ==================== 视图 3: 处理历史 ==================== */}
+      {activeTab === 'history' && (
+        <Surface padding="md" className="space-y-4">
+          <SectionHeader
+            title={`处理历史 (${filteredHistory.length})`}
+            description={`独立去重账本累计 ${statusData?.stats?.ledger_total ?? 0} 条，可按来源与状态排查未识别条目`}
+            actions={
+              <>
+                {refreshBtn}
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  loading={busy === 'hist:clear-unrec'}
+                  onClick={() =>
+                    openConfirm({
+                      danger: false,
+                      title: '清理全部未识别与异常拦截记录？',
+                      description: '仅清理状态为「未识别 / 季号不明」与「异常拦截」的展示记录，不影响已订阅账本与黑名单。',
+                      confirmText: '确认清理',
+                      onConfirm: async () => {
+                        setBusy('hist:clear-unrec')
+                        try {
+                          const res = unpack(await api.post(`${base}/history/clear-unrecognized`, {}))
+                          toast.success(`已清理 ${res?.deleted ?? 0} 条未识别/异常记录`)
+                          await loadRuntimeData()
+                        } finally {
+                          setBusy(null)
+                        }
+                      },
+                    })
+                  }
+                >
+                  <Trash2 className="h-3.5 w-3.5" /> 清理未识别/异常
+                </Button>
+              </>
+            }
+          />
+
+          <div className="flex flex-wrap items-center gap-2">
+            <SearchInput
+              size="sm"
+              value={histSearch}
+              onValueChange={v => {
+                setHistSearch(v)
+                setHistVisibleCount(HISTORY_PAGE_STEP)
+              }}
+              placeholder="搜索片名或原因..."
+              className="w-56"
+            />
+            <div className="w-36">
+              <Select
+                size="sm"
+                aria-label="按来源筛选处理历史"
+                value={histSourceFilter}
+                onValueChange={v => {
+                  setHistSourceFilter(v)
+                  setHistVisibleCount(HISTORY_PAGE_STEP)
+                }}
+                options={histSourceOptions}
               />
-            ) : (
+            </div>
+            <div className="w-40">
+              <Select
+                size="sm"
+                aria-label="按状态筛选处理历史"
+                value={histStatusFilter}
+                onValueChange={v => {
+                  setHistStatusFilter(v)
+                  setHistVisibleCount(HISTORY_PAGE_STEP)
+                }}
+                options={histStatusOptions}
+              />
+            </div>
+          </div>
+
+          {filteredHistory.length === 0 ? (
+            <EmptyState
+              icon={<ScrollText className="h-7 w-7" />}
+              title="暂无匹配的处理历史"
+              action={
+                histSearch || histSourceFilter !== 'all' || histStatusFilter !== 'all' ? (
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => {
+                      setHistSearch('')
+                      setHistSourceFilter('all')
+                      setHistStatusFilter('all')
+                    }}
+                  >
+                    清空筛选
+                  </Button>
+                ) : undefined
+              }
+            />
+          ) : (
+            <>
               <Well padding="none" className="divide-y divide-[var(--border-hairline)]">
-                {filteredSubs.map(sub => {
-                  const checked = selectedSubIDs.includes(sub.id)
-                  const total = sub.total_episode || 0
-                  const lack = sub.lack_episode || 0
-                  const done = Math.max(0, total - lack)
-                  const displayTitle = `${sub.name}${sub.type === '电视剧' && sub.season != null ? ` S${String(sub.season).padStart(2, '0')}` : ''}`
+                {filteredHistory.slice(0, histVisibleCount).map(h => {
+                  const st = STATUS_META[h.status] || { label: h.status, tone: 'neutral' as const }
+                  const canReRecognize = h.status === 'unrecognized' || h.status === 'error'
+                  const displayTitle = `${h.title}${h.media_type === '电视剧' && h.season != null ? ` S${String(h.season).padStart(2, '0')}` : ''}`
+                  const openSupplement = () =>
+                    setSupplementModal({
+                      open: true,
+                      unique: h.unique,
+                      title: h.title || '',
+                      media_type: h.media_type || '电视剧',
+                      year: h.year || '',
+                      tmdb_id: h.tmdb_id ? String(h.tmdb_id) : '',
+                      douban_id: h.douban_id || '',
+                      bangumi_id: h.bangumi_id ? String(h.bangumi_id) : '',
+                      season: h.season != null ? String(h.season) : '1',
+                      exist_ok: false,
+                    })
                   return (
-                    <div key={sub.id} className="flex flex-wrap items-center justify-between gap-3 px-3.5 py-2.5">
-                      <div className="flex min-w-0 flex-1 items-center gap-3">
-                        <Checkbox
-                          aria-label={`选择订阅 ${displayTitle}`}
-                          checked={checked}
-                          onCheckedChange={(v: boolean | 'indeterminate') =>
-                            setSelectedSubIDs(prev => (v === true ? [...prev, sub.id] : prev.filter(id => id !== sub.id)))
-                          }
-                        />
-                        <div className="min-w-0">
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <span className="text-[13px] font-medium text-[var(--fg-primary)]">{displayTitle}</span>
-                            {sub.year && <span className="font-mono text-xs tabular-nums text-[var(--fg-muted)]">{sub.year}</span>}
-                            <Badge tone={sub.state === 'S' ? 'warn' : 'ok'}>{sub.state === 'S' ? '已暂停' : '运行中'}</Badge>
-                            <Badge tone="info">{sub.source_name || '未知来源'}</Badge>
-                            {sub.best_version && <Badge tone="neutral">洗版</Badge>}
-                          </div>
-                          <div className="mt-0.5 text-xs tabular-nums text-[var(--fg-muted)]">
-                            {sub.type}
-                            {total > 0 ? ` · 进度 ${done} / ${total}` : ''}
-                            {sub.rule_name ? ` · 规则：${sub.rule_name}` : ''}
-                          </div>
+                    <div key={h.unique} className="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <Badge tone={st.tone}>{st.label}</Badge>
+                          <span className="text-[13px] font-medium text-[var(--fg-primary)]">{displayTitle}</span>
+                          {h.year && <span className="font-mono text-xs tabular-nums text-[var(--fg-muted)]">{h.year}</span>}
+                          <Badge tone="neutral">{providerById[h.source_id]?.name || h.source_id}</Badge>
+                          {h.rule_name && <span className="text-xs text-[var(--fg-muted)]">{h.rule_name}</span>}
+                        </div>
+                        <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-[var(--fg-muted)]">
+                          <span>{h.reason || '-'}</span>
+                          <span className="tabular-nums">· {h.updated_at}</span>
+                          {h.tmdb_id ? (
+                            <button
+                              type="button"
+                              onClick={() => void handleCopyID('TMDB', String(h.tmdb_id))}
+                              title="点击复制 TMDB ID"
+                              className="font-mono hover:text-[var(--accent-text)] cursor-pointer"
+                            >
+                              TMDB:{h.tmdb_id}
+                            </button>
+                          ) : null}
+                          {h.douban_id ? (
+                            <button
+                              type="button"
+                              onClick={() => void handleCopyID('Douban', String(h.douban_id))}
+                              title="点击复制豆瓣 ID"
+                              className="font-mono hover:text-[var(--accent-text)] cursor-pointer"
+                            >
+                              Douban:{h.douban_id}
+                            </button>
+                          ) : null}
+                          {h.bangumi_id ? (
+                            <button
+                              type="button"
+                              onClick={() => void handleCopyID('Bangumi', String(h.bangumi_id))}
+                              title="点击复制 Bangumi ID"
+                              className="font-mono hover:text-[var(--accent-text)] cursor-pointer"
+                            >
+                              BGM:{h.bangumi_id}
+                            </button>
+                          ) : null}
                         </div>
                       </div>
 
-                      <div className="flex items-center gap-1.5 shrink-0">
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          loading={busy === `sub:${sub.state === 'S' ? 'resume' : 'pause'}`}
-                          onClick={() => void batchSubAction(sub.state === 'S' ? 'resume' : 'pause', [sub.id])}
-                        >
-                          {sub.state === 'S' ? <Play className="h-3.5 w-3.5" /> : <Pause className="h-3.5 w-3.5" />}
-                          {sub.state === 'S' ? '恢复' : '暂停'}
-                        </Button>
+                      <div className="flex items-center gap-2 shrink-0">
+                        {canReRecognize ? (
+                          <Button
+                            variant="secondary"
+                            size="sm"
+                            loading={busy === `rec:${h.unique}`}
+                            onClick={async () => {
+                              setBusy(`rec:${h.unique}`)
+                              try {
+                                const res = unpack(await api.post(`${base}/history/recognize`, { unique: h.unique }))
+                                toast.info(res?.created ? '重新识别并订阅成功' : `处理状态：${STATUS_META[res?.status]?.label || res?.status || '未订阅'}`)
+                                await loadRuntimeData()
+                              } catch (err: any) {
+                                toast.error(err?.message || '重新识别失败')
+                              } finally {
+                                setBusy(null)
+                              }
+                            }}
+                          >
+                            <RefreshCw className="h-3.5 w-3.5" /> 重识别
+                          </Button>
+                        ) : (
+                          <Button variant="ghost" size="sm" onClick={openSupplement}>
+                            <Edit3 className="h-3.5 w-3.5" /> 补充编辑
+                          </Button>
+                        )}
+
                         <DropdownMenu>
                           <DropdownMenuTrigger asChild>
-                            <Button variant="secondary" size="sm" aria-label={`更多操作 ${displayTitle}`}>
-                              更多 <ChevronDown className="h-3.5 w-3.5" />
+                            <Button variant="ghost" size="icon-sm" aria-label={`更多操作 ${displayTitle}`} title="更多操作">
+                              <ChevronDown className="h-3.5 w-3.5" />
                             </Button>
                           </DropdownMenuTrigger>
                           <DropdownMenuContent align="end">
+                            {canReRecognize && (
+                              <DropdownMenuItem onSelect={openSupplement}>
+                                <Edit3 /> 补充编辑并重订
+                              </DropdownMenuItem>
+                            )}
                             <DropdownMenuItem
                               onSelect={() =>
                                 openConfirm({
                                   danger: false,
-                                  title: `取消订阅《${displayTitle}》？`,
-                                  description: '将从宿主活动订阅中移除，不加入黑名单。',
-                                  confirmText: '取消订阅',
-                                  onConfirm: () => batchSubAction('delete', [sub.id]),
+                                  title: `将《${h.title}》加入黑名单？`,
+                                  description: '加入后该作品将不再被榜单自动订阅。',
+                                  confirmText: '加入黑名单',
+                                  onConfirm: async () => {
+                                    await api.post(`${base}/blacklist/add`, { kind: 'history', unique: h.unique, scope: 'all' })
+                                    toast.success(`已将《${h.title}》加入黑名单`)
+                                    await loadRuntimeData()
+                                  },
                                 })
                               }
                             >
-                              <Trash2 /> 取消订阅
+                              <ShieldAlert /> 加入黑名单
                             </DropdownMenuItem>
                             <DropdownMenuSeparator />
                             <DropdownMenuItem
@@ -2410,36 +2742,19 @@ export default function RankSubscribePanel({ pluginId = 'RankSubscribe', sdk }: 
                               onSelect={() =>
                                 openConfirm({
                                   danger: false,
-                                  title:
-                                    sub.type === '电视剧'
-                                      ? `取消并拉黑《${displayTitle}》（仅本季）？`
-                                      : `取消并拉黑《${displayTitle}》？`,
-                                  description: '将取消当前订阅并加入黑名单，防止榜单重复自动订阅。',
-                                  confirmText: '确认拉黑',
-                                  onConfirm: () =>
-                                    batchSubAction('block', [sub.id], sub.type === '电视剧' ? 'season' : 'all'),
+                                  title: `删除《${displayTitle}》历史并解除去重账本？`,
+                                  description: '删除后若该作品再次上榜且不在媒体库/活动订阅中，将被重新评估。',
+                                  confirmText: '删除并解账本',
+                                  onConfirm: async () => {
+                                    await api.post(`${base}/history/delete`, { uniques: [h.unique] })
+                                    toast.success('已删除处理历史并解除去重账本')
+                                    await loadRuntimeData()
+                                  },
                                 })
                               }
                             >
-                              <ShieldAlert /> {sub.type === '电视剧' ? '取消并拉黑本季' : '取消并拉黑'}
+                              <Trash2 /> 删除并解账本
                             </DropdownMenuItem>
-                            {sub.type === '电视剧' && (
-                              <DropdownMenuItem
-                                danger
-                                onSelect={() =>
-                                  openConfirm({
-                                    danger: true,
-                                    title: `取消并拉黑整剧《${sub.name}》？`,
-                                    description: '该剧集所有季度（含未来新季）都将被永久忽略。',
-                                    impacts: [`取消《${displayTitle}》活动订阅`, `写入《${sub.name}》全季黑名单规则`],
-                                    confirmText: '拉黑整剧',
-                                    onConfirm: () => batchSubAction('block', [sub.id], 'all'),
-                                  })
-                                }
-                              >
-                                <ShieldAlert /> 取消并拉黑整剧
-                              </DropdownMenuItem>
-                            )}
                           </DropdownMenuContent>
                         </DropdownMenu>
                       </div>
@@ -2447,344 +2762,113 @@ export default function RankSubscribePanel({ pluginId = 'RankSubscribe', sdk }: 
                   )
                 })}
               </Well>
-            )}
-          </Surface>
-        </TabsContent>
 
-        {/* ==================== Tab 3: 处理历史 ==================== */}
-        <TabsContent value="history">
-          <Surface className="space-y-3">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex flex-wrap items-center gap-2">
-                <SearchInput
-                  size="sm"
-                  value={histSearch}
-                  onValueChange={v => {
-                    setHistSearch(v)
-                    setHistVisibleCount(HISTORY_PAGE_STEP)
-                  }}
-                  placeholder="搜索片名或原因..."
-                  className="w-56"
-                />
-                <div className="w-36">
-                  <Select
+              {filteredHistory.length > histVisibleCount && (
+                <div className="flex items-center justify-between pt-1 text-xs text-[var(--fg-muted)] tabular-nums">
+                  <span>
+                    当前显示 {histVisibleCount} / {filteredHistory.length} 条
+                  </span>
+                  <Button
+                    variant="secondary"
                     size="sm"
-                    aria-label="按来源筛选处理历史"
-                    value={histSourceFilter}
-                    onValueChange={v => {
-                      setHistSourceFilter(v)
-                      setHistVisibleCount(HISTORY_PAGE_STEP)
-                    }}
-                    options={histSourceOptions}
-                  />
+                    onClick={() => setHistVisibleCount(c => c + HISTORY_PAGE_STEP)}
+                  >
+                    加载更多 ({Math.min(HISTORY_PAGE_STEP, filteredHistory.length - histVisibleCount)} 条)
+                  </Button>
                 </div>
-                <div className="w-40">
-                  <Select
-                    size="sm"
-                    aria-label="按状态筛选处理历史"
-                    value={histStatusFilter}
-                    onValueChange={v => {
-                      setHistStatusFilter(v)
-                      setHistVisibleCount(HISTORY_PAGE_STEP)
-                    }}
-                    options={histStatusOptions}
-                  />
-                </div>
-              </div>
+              )}
+            </>
+          )}
+        </Surface>
+      )}
 
-              <Button
-                variant="secondary"
-                size="sm"
-                loading={busy === 'hist:clear-unrec'}
-                onClick={() =>
-                  openConfirm({
-                    danger: false,
-                    title: '清理全部未识别与异常拦截记录？',
-                    description: '仅清理状态为「未识别 / 季号不明」与「异常拦截」的展示记录，不影响已订阅账本与黑名单。',
-                    confirmText: '确认清理',
-                    onConfirm: async () => {
-                      setBusy('hist:clear-unrec')
-                      try {
-                        const res = unpack(await api.post(`${base}/history/clear-unrecognized`, {}))
-                        toast.success(`已清理 ${res?.deleted ?? 0} 条未识别/异常记录`)
-                        await loadRuntimeData()
-                      } finally {
-                        setBusy(null)
-                      }
-                    },
-                  })
-                }
-              >
-                <Trash2 className="h-3.5 w-3.5" /> 清理未识别/异常
-              </Button>
-            </div>
-
-            {filteredHistory.length === 0 ? (
-              <EmptyState
-                icon={<ScrollText className="h-7 w-7" />}
-                title="暂无匹配的处理历史"
-                action={
-                  histSearch || histSourceFilter !== 'all' || histStatusFilter !== 'all' ? (
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      onClick={() => {
-                        setHistSearch('')
-                        setHistSourceFilter('all')
-                        setHistStatusFilter('all')
-                      }}
-                    >
-                      清空筛选
-                    </Button>
-                  ) : undefined
-                }
-              />
-            ) : (
+      {/* ==================== 视图 4: 黑名单 ==================== */}
+      {activeTab === 'blacklist' && (
+        <Surface padding="md" className="space-y-4">
+          <SectionHeader
+            title={`黑名单规则 (${filteredBlacklist.length})`}
+            description="命中黑名单的影视永不自动订阅，清空处理历史不会删除黑名单"
+            actions={
               <>
-                <Well padding="none" className="divide-y divide-[var(--border-hairline)]">
-                  {filteredHistory.slice(0, histVisibleCount).map(h => {
-                    const st = STATUS_META[h.status] || { label: h.status, tone: 'neutral' as const }
-                    const canReRecognize = h.status === 'unrecognized' || h.status === 'error'
-                    const displayTitle = `${h.title}${h.media_type === '电视剧' && h.season != null ? ` S${String(h.season).padStart(2, '0')}` : ''}`
-                    const openSupplement = () =>
-                      setSupplementModal({
-                        open: true,
-                        unique: h.unique,
-                        title: h.title || '',
-                        media_type: h.media_type || '电视剧',
-                        year: h.year || '',
-                        tmdb_id: h.tmdb_id ? String(h.tmdb_id) : '',
-                        douban_id: h.douban_id || '',
-                        bangumi_id: h.bangumi_id ? String(h.bangumi_id) : '',
-                        season: h.season != null ? String(h.season) : '1',
-                        exist_ok: false,
-                      })
-                    return (
-                      <div key={h.unique} className="flex flex-wrap items-center justify-between gap-3 px-3.5 py-2.5">
-                        <div className="min-w-0 flex-1">
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <Badge tone={st.tone}>{st.label}</Badge>
-                            <span className="text-[13px] font-medium text-[var(--fg-primary)]">{displayTitle}</span>
-                            {h.year && <span className="font-mono text-xs tabular-nums text-[var(--fg-muted)]">{h.year}</span>}
-                            <Badge tone="neutral">{providerById[h.source_id]?.name || h.source_id}</Badge>
-                            {h.rule_name && <span className="text-xs text-[var(--fg-muted)]">{h.rule_name}</span>}
-                          </div>
-                          <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-[var(--fg-muted)]">
-                            <span>{h.reason || '-'}</span>
-                            <span className="tabular-nums">· {h.updated_at}</span>
-                            {h.tmdb_id ? (
-                              <button
-                                type="button"
-                                onClick={() => void handleCopyID('TMDB', String(h.tmdb_id))}
-                                title="点击复制 TMDB ID"
-                                className="font-mono hover:text-[var(--accent-text)] cursor-pointer"
-                              >
-                                TMDB:{h.tmdb_id}
-                              </button>
-                            ) : null}
-                            {h.douban_id ? (
-                              <button
-                                type="button"
-                                onClick={() => void handleCopyID('Douban', String(h.douban_id))}
-                                title="点击复制豆瓣 ID"
-                                className="font-mono hover:text-[var(--accent-text)] cursor-pointer"
-                              >
-                                Douban:{h.douban_id}
-                              </button>
-                            ) : null}
-                            {h.bangumi_id ? (
-                              <button
-                                type="button"
-                                onClick={() => void handleCopyID('Bangumi', String(h.bangumi_id))}
-                                title="点击复制 Bangumi ID"
-                                className="font-mono hover:text-[var(--accent-text)] cursor-pointer"
-                              >
-                                BGM:{h.bangumi_id}
-                              </button>
-                            ) : null}
-                          </div>
-                        </div>
-
-                        <div className="flex items-center gap-1.5 shrink-0">
-                          {canReRecognize ? (
-                            <Button
-                              variant="secondary"
-                              size="sm"
-                              loading={busy === `rec:${h.unique}`}
-                              onClick={async () => {
-                                setBusy(`rec:${h.unique}`)
-                                try {
-                                  const res = unpack(await api.post(`${base}/history/recognize`, { unique: h.unique }))
-                                  toast.info(res?.created ? '重新识别并订阅成功' : `处理状态：${STATUS_META[res?.status]?.label || res?.status || '未订阅'}`)
-                                  await loadRuntimeData()
-                                } catch (err: any) {
-                                  toast.error(err?.message || '重新识别失败')
-                                } finally {
-                                  setBusy(null)
-                                }
-                              }}
-                            >
-                              <RefreshCw className="h-3.5 w-3.5" /> 重识别
-                            </Button>
-                          ) : (
-                            <Button variant="ghost" size="sm" onClick={openSupplement}>
-                              <Edit3 className="h-3.5 w-3.5" /> 补充编辑
-                            </Button>
-                          )}
-
-                          <DropdownMenu>
-                            <DropdownMenuTrigger asChild>
-                              <Button variant="ghost" size="icon-sm" aria-label={`更多操作 ${displayTitle}`} title="更多操作">
-                                <ChevronDown className="h-3.5 w-3.5" />
-                              </Button>
-                            </DropdownMenuTrigger>
-                            <DropdownMenuContent align="end">
-                              {canReRecognize && (
-                                <DropdownMenuItem onSelect={openSupplement}>
-                                  <Edit3 /> 补充编辑并重订
-                                </DropdownMenuItem>
-                              )}
-                              <DropdownMenuItem
-                                onSelect={() =>
-                                  openConfirm({
-                                    danger: false,
-                                    title: `将《${h.title}》加入黑名单？`,
-                                    description: '加入后该作品将不再被榜单自动订阅。',
-                                    confirmText: '加入黑名单',
-                                    onConfirm: async () => {
-                                      await api.post(`${base}/blacklist/add`, { kind: 'history', unique: h.unique, scope: 'all' })
-                                      toast.success(`已将《${h.title}》加入黑名单`)
-                                      await loadRuntimeData()
-                                    },
-                                  })
-                                }
-                              >
-                                <ShieldAlert /> 加入黑名单
-                              </DropdownMenuItem>
-                              <DropdownMenuSeparator />
-                              <DropdownMenuItem
-                                danger
-                                onSelect={() =>
-                                  openConfirm({
-                                    danger: false,
-                                    title: `删除《${displayTitle}》历史并解除去重账本？`,
-                                    description: '删除后若该作品再次上榜且不在媒体库/活动订阅中，将被重新评估。',
-                                    confirmText: '删除并解账本',
-                                    onConfirm: async () => {
-                                      await api.post(`${base}/history/delete`, { uniques: [h.unique] })
-                                      toast.success('已删除处理历史并解除去重账本')
-                                      await loadRuntimeData()
-                                    },
-                                  })
-                                }
-                              >
-                                <Trash2 /> 删除并解账本
-                              </DropdownMenuItem>
-                            </DropdownMenuContent>
-                          </DropdownMenu>
-                        </div>
-                      </div>
-                    )
-                  })}
-                </Well>
-
-                {filteredHistory.length > histVisibleCount && (
-                  <div className="flex items-center justify-between pt-1 text-xs text-[var(--fg-muted)] tabular-nums">
-                    <span>
-                      当前显示 {histVisibleCount} / {filteredHistory.length} 条
-                    </span>
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      onClick={() => setHistVisibleCount(c => c + HISTORY_PAGE_STEP)}
-                    >
-                      加载更多 ({Math.min(HISTORY_PAGE_STEP, filteredHistory.length - histVisibleCount)} 条)
-                    </Button>
-                  </div>
-                )}
+                {refreshBtn}
+                <Button variant="primary" size="sm" onClick={() => setBlModal(p => ({ ...p, open: true }))}>
+                  <Plus className="h-3.5 w-3.5" /> 手动添加黑名单
+                </Button>
               </>
-            )}
-          </Surface>
-        </TabsContent>
+            }
+          />
 
-        {/* ==================== Tab 4: 黑名单 ==================== */}
-        <TabsContent value="blacklist">
-          <Surface className="space-y-3">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <SearchInput
-                size="sm"
-                value={blSearch}
-                onValueChange={setBlSearch}
-                placeholder="搜索黑名单片名或备注..."
-                className="w-56"
-              />
-              <Button variant="primary" size="sm" onClick={() => setBlModal(p => ({ ...p, open: true }))}>
-                <Plus className="h-3.5 w-3.5" /> 手动添加黑名单
-              </Button>
-            </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <SearchInput
+              size="sm"
+              value={blSearch}
+              onValueChange={setBlSearch}
+              placeholder="搜索黑名单片名或备注..."
+              className="w-56"
+            />
+          </div>
 
-            {filteredBlacklist.length === 0 ? (
-              <EmptyState
-                icon={<ShieldAlert className="h-7 w-7" />}
-                title={blacklistItems.length === 0 ? '暂无黑名单规则' : '没有匹配的黑名单规则'}
-                description={blacklistItems.length === 0 ? '命中黑名单的影视永不自动订阅，清空处理历史不会删除黑名单。' : undefined}
-                action={
-                  blSearch ? (
-                    <Button variant="secondary" size="sm" onClick={() => setBlSearch('')}>
-                      清空筛选
-                    </Button>
-                  ) : undefined
-                }
-              />
-            ) : (
-              <Well padding="none" className="divide-y divide-[var(--border-hairline)]">
-                {filteredBlacklist.map(b => (
-                  <div key={b.id} className="flex flex-wrap items-center justify-between gap-3 px-3.5 py-2.5">
-                    <div className="min-w-0 flex-1">
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <span className="text-[13px] font-medium text-[var(--fg-primary)]">{b.title || '(仅 ID 规则)'}</span>
-                        {b.year && <span className="font-mono text-xs tabular-nums text-[var(--fg-muted)]">{b.year}</span>}
-                        <Badge tone="neutral">{b.media_type || '全部'}</Badge>
-                        <Badge tone="warn">
-                          {b.scope === 'season' && b.season != null
-                            ? `仅忽略 S${String(b.season).padStart(2, '0')}`
-                            : '忽略全部季'}
-                        </Badge>
-                        {b.tmdb_id ? <span className="font-mono text-xs text-[var(--fg-muted)]">TMDB:{b.tmdb_id}</span> : null}
-                        {b.douban_id ? <span className="font-mono text-xs text-[var(--fg-muted)]">Douban:{b.douban_id}</span> : null}
-                        {b.bangumi_id ? <span className="font-mono text-xs text-[var(--fg-muted)]">BGM:{b.bangumi_id}</span> : null}
-                      </div>
-                      <div className="mt-0.5 text-xs tabular-nums text-[var(--fg-muted)]">
-                        {b.note || '手动添加'} · {b.created_at}
-                      </div>
+          {filteredBlacklist.length === 0 ? (
+            <EmptyState
+              icon={<ShieldAlert className="h-7 w-7" />}
+              title={blacklistItems.length === 0 ? '暂无黑名单规则' : '没有匹配的黑名单规则'}
+              description={blacklistItems.length === 0 ? '命中黑名单的影视永不自动订阅，清空处理历史不会删除黑名单。' : undefined}
+              action={
+                blSearch ? (
+                  <Button variant="secondary" size="sm" onClick={() => setBlSearch('')}>
+                    清空筛选
+                  </Button>
+                ) : undefined
+              }
+            />
+          ) : (
+            <Well padding="none" className="divide-y divide-[var(--border-hairline)]">
+              {filteredBlacklist.map(b => (
+                <div key={b.id} className="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="text-[13px] font-medium text-[var(--fg-primary)]">{b.title || '(仅 ID 规则)'}</span>
+                      {b.year && <span className="font-mono text-xs tabular-nums text-[var(--fg-muted)]">{b.year}</span>}
+                      <Badge tone="neutral">{b.media_type || '全部'}</Badge>
+                      <Badge tone="warn">
+                        {b.scope === 'season' && b.season != null
+                          ? `仅忽略 S${String(b.season).padStart(2, '0')}`
+                          : '忽略全部季'}
+                      </Badge>
+                      {b.tmdb_id ? <span className="font-mono text-xs text-[var(--fg-muted)]">TMDB:{b.tmdb_id}</span> : null}
+                      {b.douban_id ? <span className="font-mono text-xs text-[var(--fg-muted)]">Douban:{b.douban_id}</span> : null}
+                      {b.bangumi_id ? <span className="font-mono text-xs text-[var(--fg-muted)]">BGM:{b.bangumi_id}</span> : null}
                     </div>
-
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      onClick={() =>
-                        openConfirm({
-                          danger: false,
-                          title: `移出黑名单「${b.title || b.tmdb_id || b.id}」？`,
-                          description: '移出后若该作品再次上榜，将恢复正常自动评估。',
-                          confirmText: '移出黑名单',
-                          onConfirm: async () => {
-                            await api.post(`${base}/blacklist/delete`, { ids: [b.id] })
-                            toast.success('已移出黑名单')
-                            await loadRuntimeData()
-                          },
-                        })
-                      }
-                    >
-                      <Trash2 className="h-3.5 w-3.5 text-[var(--status-err)]" /> 移除
-                    </Button>
+                    <div className="mt-1 text-xs tabular-nums text-[var(--fg-muted)]">
+                      {b.note || '手动添加'} · {b.created_at}
+                    </div>
                   </div>
-                ))}
-              </Well>
-            )}
-          </Surface>
-        </TabsContent>
-      </Tabs>
+
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    onClick={() =>
+                      openConfirm({
+                        danger: false,
+                        title: `移出黑名单「${b.title || b.tmdb_id || b.id}」？`,
+                        description: '移出后若该作品再次上榜，将恢复正常自动评估。',
+                        confirmText: '移出黑名单',
+                        onConfirm: async () => {
+                          await api.post(`${base}/blacklist/delete`, { ids: [b.id] })
+                          toast.success('已移出黑名单')
+                          await loadRuntimeData()
+                        },
+                      })
+                    }
+                  >
+                    <Trash2 className="h-3.5 w-3.5 text-[var(--status-err)]" /> 移除
+                  </Button>
+                </div>
+              ))}
+            </Well>
+          )}
+        </Surface>
+      )}
 
       {/* 未保存更改吸底条 + 离页拦截 */}
       <UnsavedChangesBar
@@ -3024,21 +3108,19 @@ export default function RankSubscribePanel({ pluginId = 'RankSubscribe', sdk }: 
                     </div>
                   </div>
 
-                  <Well padding="sm" className="flex items-center justify-between gap-3">
-                    <div>
-                      <div className="text-xs font-medium text-[var(--fg-primary)]">剧集季号未明确时订阅全部正片季</div>
-                      <div className="mt-0.5 text-xs text-[var(--fg-muted)]">
-                        关闭时，多季剧集未带明确季号将记为「未识别」防止误订第一季
-                      </div>
-                    </div>
-                    <Switch
-                      aria-label="剧集季号未明确时订阅全部正片季"
-                      checked={!!ruleModal.draft.all_seasons}
-                      onCheckedChange={(v: boolean) =>
-                        setRuleModal(p => (p.draft ? { ...p, draft: { ...p.draft, all_seasons: v } } : p))
-                      }
-                    />
-                  </Well>
+                  <SettingRow
+                    title="剧集季号未明确时订阅全部正片季"
+                    description="关闭时，多季剧集未带明确季号将记为「未识别」防止误订第一季"
+                    control={
+                      <Switch
+                        aria-label="剧集季号未明确时订阅全部正片季"
+                        checked={!!ruleModal.draft.all_seasons}
+                        onCheckedChange={(v: boolean) =>
+                          setRuleModal(p => (p.draft ? { ...p, draft: { ...p.draft, all_seasons: v } } : p))
+                        }
+                      />
+                    }
+                  />
                 </div>
               )}
 
@@ -3266,14 +3348,17 @@ export default function RankSubscribePanel({ pluginId = 'RankSubscribe', sdk }: 
                 placeholder="可选"
               />
             </div>
-            <Well padding="xs" className="flex items-center justify-between gap-2 sm:col-span-2">
-              <span className="text-xs text-[var(--fg-primary)]">媒体库已存在仍允许创建</span>
-              <Switch
-                aria-label="媒体库已存在仍允许创建"
-                checked={supplementModal.exist_ok}
-                onCheckedChange={(v: boolean) => setSupplementModal(p => ({ ...p, exist_ok: v }))}
-              />
-            </Well>
+            <SettingRow
+              className="sm:col-span-2"
+              title="媒体库已存在仍允许创建"
+              control={
+                <Switch
+                  aria-label="媒体库已存在仍允许创建"
+                  checked={supplementModal.exist_ok}
+                  onCheckedChange={(v: boolean) => setSupplementModal(p => ({ ...p, exist_ok: v }))}
+                />
+              }
+            />
           </DialogBody>
           <DialogFooter>
             <Button variant="ghost" size="sm" onClick={() => setSupplementModal(p => ({ ...p, open: false }))}>

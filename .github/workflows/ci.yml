@@ -39,7 +39,8 @@ jobs:
           CGO_ENABLED=0 go vet ./...
           CGO_ENABLED=1 go test -race -count=1 ./...
 
-      - name: Build All Plugin ESM UIs
+      - name: Build All Plugin ESM UIs & Verify UI Spec
         run: |
           npm ci
           npm run build:ui
+          python3 scripts/check_ui_spec.py

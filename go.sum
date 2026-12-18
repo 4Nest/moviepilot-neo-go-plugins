@@ -1,5 +1,5 @@
-github.com/4Nest/moviepilot-neo-go/pkg/pluginsdk v0.0.0-20261218005849-72b5add2d1e6 h1:vaLUjuJgW/l31C0g2SNsYBbvUblJ2MWL8l1n9EIgIMY=
-github.com/4Nest/moviepilot-neo-go/pkg/pluginsdk v0.0.0-20261218005849-72b5add2d1e6/go.mod h1:J8VgeFGoJwUwqaSSXimo+OphZjc43HKvIIHQ4B+9yyk=
+github.com/4Nest/moviepilot-neo-go/pkg/pluginsdk v0.0.0-20261218084840-966507cbc8c3 h1:g5iVpZJe5YNpbdDd0urUPptBPTmhaNwtUvxacf/vUGo=
+github.com/4Nest/moviepilot-neo-go/pkg/pluginsdk v0.0.0-20261218084840-966507cbc8c3/go.mod h1:J8VgeFGoJwUwqaSSXimo+OphZjc43HKvIIHQ4B+9yyk=
 github.com/dlclark/regexp2 v1.12.0 h1:0j4c5qQmnC6XOWNjP3PIXURXN2gWx76rd3KvgdPkCz8=
 github.com/dlclark/regexp2 v1.12.0/go.mod h1:DHkYz0B9wPfa6wondMfaivmHpzrQ3v9q8cnmRbL6yW8=
 golang.org/x/net v0.65.0 h1:NiZK95UyWpPSIeZVsl5H2z+a8qIkbdgqW0FklA2Bpmw=

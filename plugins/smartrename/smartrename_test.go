@@ -673,3 +673,52 @@ func TestSmartRenamePlugin_P2_4_RecordHitSerialDebounceAndStopFlush(t *testing.T
 		}
 	}
 }
+
+func TestSmartRenamePlugin_P2_4_ClearHistoryLinearizableWithFlush(t *testing.T) {
+	ctx := context.Background()
+	p := NewPlugin()
+	p.persistDebounce = 15 * time.Millisecond
+	mockHost := newDelayedMockKVHost()
+
+	p.mu.Lock()
+	p.host = mockHost
+	p.cfg.Enabled = true
+	p.mu.Unlock()
+
+	// 并发交错写入与清空历史，验证 Stop 后内存 history 与持久化 KV 严格一致（绝不会出现旧快照回写覆盖空历史）
+	var wg sync.WaitGroup
+	for i := 0; i < 20; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			p.recordHit(ctx, mockHost, pluginsdk.TransferRenameRequest{Category: "电影"}, ApplyTrace{
+				BaseStr:  fmt.Sprintf("B-%d.mkv", idx),
+				FinalStr: fmt.Sprintf("A-%d.mkv", idx),
+				Updated:  true,
+			})
+			if idx%5 == 0 {
+				time.Sleep(10 * time.Millisecond)
+				_ = p.handleClearHistory(ctx)
+			}
+		}(i)
+	}
+	wg.Wait()
+	// 末尾再做一次明确清空，模拟用户点击清空时恰好撞上防抖 worker flush
+	_ = p.handleClearHistory(ctx)
+	if err := p.Stop(ctx); err != nil {
+		t.Fatalf("Stop 失败: %v", err)
+	}
+
+	p.mu.RLock()
+	memHist := append([]RenameHistoryRecord(nil), p.history...)
+	p.mu.RUnlock()
+
+	var persistedHist []RenameHistoryRecord
+	foundHist, err := mockHost.KVGet(ctx, kvHistoryKey, &persistedHist)
+	if err != nil || !foundHist {
+		t.Fatalf("未读取到持久化 history: found=%v err=%v", foundHist, err)
+	}
+	if len(memHist) != 0 || len(persistedHist) != 0 {
+		t.Fatalf("清空历史后不应被旧快照回写覆盖: mem=%d persisted=%d", len(memHist), len(persistedHist))
+	}
+}

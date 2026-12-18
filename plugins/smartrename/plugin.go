@@ -411,15 +411,16 @@ func (p *SmartRenamePlugin) handleSimulate(req *pluginsdk.ActionRequest) *plugin
 }
 
 func (p *SmartRenamePlugin) handleClearHistory(ctx context.Context) *pluginsdk.ActionResponse {
+	p.kvWriteMu.Lock()
+	defer p.kvWriteMu.Unlock()
+
 	p.mu.Lock()
 	p.history = make([]RenameHistoryRecord, 0, maxHistoryRecords)
 	host := p.host
 	p.mu.Unlock()
 
 	if host != nil {
-		p.kvWriteMu.Lock()
 		_ = host.KVSet(ctx, kvHistoryKey, []RenameHistoryRecord{})
-		p.kvWriteMu.Unlock()
 	}
 	return pluginsdk.OK(map[string]any{"cleared": true}, "已清空重命名命中记录")
 }
@@ -556,6 +557,9 @@ func (p *SmartRenamePlugin) stopAndFlushPersistWorker(ctx context.Context) {
 }
 
 func (p *SmartRenamePlugin) flushPersistSnapshot(timeout time.Duration) {
+	p.kvWriteMu.Lock()
+	defer p.kvWriteMu.Unlock()
+
 	p.persistDirty.Store(false)
 
 	p.mu.RLock()
@@ -570,9 +574,6 @@ func (p *SmartRenamePlugin) flushPersistSnapshot(timeout time.Duration) {
 	if timeout <= 0 {
 		timeout = kvPersistTimeout
 	}
-
-	p.kvWriteMu.Lock()
-	defer p.kvWriteMu.Unlock()
 
 	pCtx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()

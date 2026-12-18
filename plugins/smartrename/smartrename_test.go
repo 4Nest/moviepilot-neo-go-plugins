@@ -3,9 +3,14 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"math/rand"
 	"net/http"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/4Nest/moviepilot-neo-go/pkg/pluginsdk"
 )
@@ -430,5 +435,290 @@ func TestSmartRenameEngine_ComplexMoviePilotJinja2Templates(t *testing.T) {
 	wantTV := "双城之战 (2021) {tmdb-94605}/Season 02/双城之战 - S02E05 - [2026] [2160p] Netflix.WEB-DL.x264.DoVi.DDP.5.1.中字@特效字幕-ADWeb.mkv"
 	if !trTV.Updated || trTV.TemplateMatchedBy != "category:欧美剧" || trTV.FinalStr != wantTV {
 		t.Fatalf("复杂剧集模板分组结果不符:\n got: %s\nwant: %s\ntrace=%+v", trTV.FinalStr, wantTV, trTV)
+	}
+}
+
+func TestSmartRenameEngine_P1_1_SanitizeSingleSegmentFieldsBeforeRerender(t *testing.T) {
+	cfg := Config{
+		Enabled:        true,
+		Separator:      ".",
+		SeparatorTypes: []string{"edition"},
+		TemplateGroups: "日番:{{title}} ({{year}})/{{title}} - {{org_string}}{{fileExt}}",
+	}
+	rules, err := CompileConfig(cfg)
+	if err != nil {
+		t.Fatalf("编译配置失败: %v", err)
+	}
+
+	// 1. 含 "/" 的片名与含 "/"、".."、":" 的 org_string 命中模板覆盖，渲染前清洗防止裂变出多级目录
+	tr := rules.Apply(pluginsdk.TransferRenameRequest{
+		TemplateString: "{{title}}/{{title}}{{fileExt}}",
+		RenameDict: map[string]any{
+			"title":      "Fate/stay night",
+			"year":       "2014",
+			"org_string": "Season 01/Fate/stay night..Ep:01",
+			"edition":    "BluRay REMUX",
+			"fileExt":    ".mkv",
+		},
+		RenderStr: "Fate stay night/Fate stay night.mkv",
+		Category:  "日番",
+	})
+	if !tr.Updated {
+		t.Fatalf("期望模板覆盖生效: %+v", tr)
+	}
+	want := "Fate stay night (2014)/Fate stay night - Season 01 Fate stay nightEp：01.mkv"
+	if tr.FinalStr != want {
+		t.Fatalf("单段字段清洗结果不符:\n got: %q\nwant: %q", tr.FinalStr, want)
+	}
+	if strings.Count(tr.FinalStr, "/") != 1 {
+		t.Fatalf("期望仅保留 1 个目录分隔符，实际=%d (%q)", strings.Count(tr.FinalStr, "/"), tr.FinalStr)
+	}
+
+	// 2. Face/Off 仅触发字段分隔符转换重渲时，同样不得裂变出额外目录层
+	trFaceOff := rules.Apply(pluginsdk.TransferRenameRequest{
+		TemplateString: "{{title}} ({{year}})/{{title}} - {{edition}}{{fileExt}}",
+		RenameDict: map[string]any{
+			"title":   "Face/Off",
+			"year":    "1997",
+			"edition": "BluRay REMUX",
+			"fileExt": ".mkv",
+		},
+		RenderStr: "Face Off (1997)/Face Off - BluRay REMUX.mkv",
+		Category:  "欧美电影",
+	})
+	if !trFaceOff.Updated {
+		t.Fatalf("期望字段分隔符重渲生效: %+v", trFaceOff)
+	}
+	wantFaceOff := "Face Off (1997)/Face Off - BluRay.REMUX.mkv"
+	if trFaceOff.FinalStr != wantFaceOff {
+		t.Fatalf("Face/Off 重渲结果不符:\n got: %q\nwant: %q", trFaceOff.FinalStr, wantFaceOff)
+	}
+}
+
+func TestSmartRenameEngine_P1_2_SyncTitleYearWhenTitleSeparatorUpdated(t *testing.T) {
+	// 同时勾选 title 与 title_year，验证不会因为 map 遍历顺序导致 "(2022)" 被错误替换成 ".(2022)"
+	cfg := Config{
+		Enabled:        true,
+		Separator:      ".",
+		SeparatorTypes: []string{"title", "title_year"},
+	}
+	rules, err := CompileConfig(cfg)
+	if err != nil {
+		t.Fatalf("编译配置失败: %v", err)
+	}
+
+	tpl := "{{title_year}}/{{title_year}}{{fileExt}}"
+	tr := rules.Apply(pluginsdk.TransferRenameRequest{
+		TemplateString: tpl,
+		RenameDict: map[string]any{
+			"title":      "Top Gun",
+			"year":       "2022",
+			"title_year": "Top Gun (2022)",
+			"fileExt":    ".mkv",
+		},
+		RenderStr: "Top Gun (2022)/Top Gun (2022).mkv",
+	})
+	if !tr.Updated {
+		t.Fatalf("期望 title 与 title_year 同步更新: %+v", tr)
+	}
+	want := "Top.Gun (2022)/Top.Gun (2022).mkv"
+	if tr.FinalStr != want {
+		t.Fatalf("title_year 同步重算不符:\n got: %q\nwant: %q", tr.FinalStr, want)
+	}
+
+	// 空 year 兜底：title_year 同步为 updatedTitle
+	trNoYear := rules.Apply(pluginsdk.TransferRenameRequest{
+		TemplateString: tpl,
+		RenameDict: map[string]any{
+			"title":      "Top Gun",
+			"year":       "",
+			"title_year": "Top Gun",
+			"fileExt":    ".mkv",
+		},
+		RenderStr: "Top Gun/Top Gun.mkv",
+	})
+	if !trNoYear.Updated || trNoYear.FinalStr != "Top.Gun/Top.Gun.mkv" {
+		t.Fatalf("空 year 兜底异常: %+v", trNoYear)
+	}
+}
+
+type delayedMockKVHost struct {
+	mu           sync.Mutex
+	kv           map[string][]byte
+	inFlight     atomic.Int32
+	maxConcurrent atomic.Int32
+	writeCalls   atomic.Int64
+}
+
+func newDelayedMockKVHost() *delayedMockKVHost {
+	return &delayedMockKVHost{
+		kv: make(map[string][]byte),
+	}
+}
+
+func (m *delayedMockKVHost) KVGet(_ context.Context, key string, dst any) (bool, error) {
+	m.mu.Lock()
+	raw, ok := m.kv[key]
+	m.mu.Unlock()
+	if !ok {
+		return false, nil
+	}
+	if err := json.Unmarshal(raw, dst); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func (m *delayedMockKVHost) KVSet(ctx context.Context, key string, value any) error {
+	cur := m.inFlight.Add(1)
+	defer m.inFlight.Add(-1)
+	for {
+		prev := m.maxConcurrent.Load()
+		if cur <= prev || m.maxConcurrent.CompareAndSwap(prev, cur) {
+			break
+		}
+	}
+
+	// 注入随机延迟，放大并发乱序覆盖风险（若存在并发写会立即暴露）
+	delay := time.Duration(5+rand.Intn(20)) * time.Millisecond
+	select {
+	case <-time.After(delay):
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+
+	raw, err := json.Marshal(value)
+	if err != nil {
+		return err
+	}
+	m.mu.Lock()
+	m.kv[key] = raw
+	m.mu.Unlock()
+	m.writeCalls.Add(1)
+	return nil
+}
+
+func (m *delayedMockKVHost) ConfigSave(_ context.Context, _ map[string]any) error {
+	return nil
+}
+
+func TestSmartRenamePlugin_P2_4_RecordHitSerialDebounceAndStopFlush(t *testing.T) {
+	ctx := context.Background()
+	p := NewPlugin()
+	p.persistDebounce = 25 * time.Millisecond
+	mockHost := newDelayedMockKVHost()
+
+	p.mu.Lock()
+	p.host = mockHost
+	p.cfg.Enabled = true
+	p.mu.Unlock()
+
+	const totalWorkers = 80
+	var wg sync.WaitGroup
+	wg.Add(totalWorkers)
+	for i := 0; i < totalWorkers; i++ {
+		go func(idx int) {
+			defer wg.Done()
+			req := pluginsdk.TransferRenameRequest{
+				Category: "电影",
+				TMDBID:   1000 + idx,
+			}
+			trace := ApplyTrace{
+				BaseStr:  fmt.Sprintf("Before-%03d.mkv", idx),
+				FinalStr: fmt.Sprintf("After-%03d.mkv", idx),
+				Updated:  true,
+			}
+			p.recordHit(ctx, mockHost, req, trace)
+		}(i)
+	}
+	wg.Wait()
+
+	// 优雅关闭时必须同步 flush 最后一批脏快照
+	if err := p.Stop(ctx); err != nil {
+		t.Fatalf("Stop 失败: %v", err)
+	}
+
+	if maxC := mockHost.maxConcurrent.Load(); maxC > 1 {
+		t.Fatalf("KVSet 必须严格串行写入，实际最大并发=%d", maxC)
+	}
+	if calls := mockHost.writeCalls.Load(); calls >= int64(totalWorkers*2) {
+		t.Fatalf("期望防抖合并高频命中，但写入次数过高=%d", calls)
+	}
+
+	p.mu.RLock()
+	memStats := p.stats
+	memHist := append([]RenameHistoryRecord(nil), p.history...)
+	p.mu.RUnlock()
+
+	var persistedStats RenameStats
+	foundStats, err := mockHost.KVGet(ctx, kvStatsKey, &persistedStats)
+	if err != nil || !foundStats {
+		t.Fatalf("未读取到持久化 stats: found=%v err=%v", foundStats, err)
+	}
+	if persistedStats.TotalCalls != totalWorkers || persistedStats.UpdatedCalls != totalWorkers || persistedStats != memStats {
+		t.Fatalf("持久化 stats 与内存最终状态不一致: persisted=%+v mem=%+v", persistedStats, memStats)
+	}
+
+	var persistedHist []RenameHistoryRecord
+	foundHist, err := mockHost.KVGet(ctx, kvHistoryKey, &persistedHist)
+	if err != nil || !foundHist {
+		t.Fatalf("未读取到持久化 history: found=%v err=%v", foundHist, err)
+	}
+	if len(persistedHist) != maxHistoryRecords || len(memHist) != maxHistoryRecords {
+		t.Fatalf("历史记录条数不符: persisted=%d mem=%d", len(persistedHist), len(memHist))
+	}
+	for i := range memHist {
+		if persistedHist[i].ID != memHist[i].ID || persistedHist[i].After != memHist[i].After {
+			t.Fatalf("第 %d 条历史不一致: persisted=%+v mem=%+v", i, persistedHist[i], memHist[i])
+		}
+	}
+}
+
+func TestSmartRenamePlugin_P2_4_ClearHistoryLinearizableWithFlush(t *testing.T) {
+	ctx := context.Background()
+	p := NewPlugin()
+	p.persistDebounce = 15 * time.Millisecond
+	mockHost := newDelayedMockKVHost()
+
+	p.mu.Lock()
+	p.host = mockHost
+	p.cfg.Enabled = true
+	p.mu.Unlock()
+
+	// 并发交错写入与清空历史，验证 Stop 后内存 history 与持久化 KV 严格一致（绝不会出现旧快照回写覆盖空历史）
+	var wg sync.WaitGroup
+	for i := 0; i < 20; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			p.recordHit(ctx, mockHost, pluginsdk.TransferRenameRequest{Category: "电影"}, ApplyTrace{
+				BaseStr:  fmt.Sprintf("B-%d.mkv", idx),
+				FinalStr: fmt.Sprintf("A-%d.mkv", idx),
+				Updated:  true,
+			})
+			if idx%5 == 0 {
+				time.Sleep(10 * time.Millisecond)
+				_ = p.handleClearHistory(ctx)
+			}
+		}(i)
+	}
+	wg.Wait()
+	// 末尾再做一次明确清空，模拟用户点击清空时恰好撞上防抖 worker flush
+	_ = p.handleClearHistory(ctx)
+	if err := p.Stop(ctx); err != nil {
+		t.Fatalf("Stop 失败: %v", err)
+	}
+
+	p.mu.RLock()
+	memHist := append([]RenameHistoryRecord(nil), p.history...)
+	p.mu.RUnlock()
+
+	var persistedHist []RenameHistoryRecord
+	foundHist, err := mockHost.KVGet(ctx, kvHistoryKey, &persistedHist)
+	if err != nil || !foundHist {
+		t.Fatalf("未读取到持久化 history: found=%v err=%v", foundHist, err)
+	}
+	if len(memHist) != 0 || len(persistedHist) != 0 {
+		t.Fatalf("清空历史后不应被旧快照回写覆盖: mem=%d persisted=%d", len(memHist), len(persistedHist))
 	}
 }

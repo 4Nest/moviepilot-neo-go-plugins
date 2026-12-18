@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -12,6 +13,22 @@ import (
 )
 
 const regexMatchTimeout = 50 * time.Millisecond
+
+var (
+	reControlChars  = regexp.MustCompile(`[\x01-\x1f\x7f]+`)
+	reMultiSpace    = regexp.MustCompile(`\s{2,}`)
+	reAudioDTSColon = regexp.MustCompile(`(?i)\bDTS:X\b`)
+
+	singleSegmentRenameFields = map[string]struct{}{
+		"title": {}, "en_title": {}, "original_title": {}, "original_name": {}, "title_year": {},
+		"name": {}, "en_name": {}, "episode_title": {}, "part": {},
+		"customization": {}, "variant": {}, "releaseGroup": {}, "webSource": {},
+		"audioCodec": {}, "edition": {}, "wordRewrittenName": {}, "org_string": {},
+	}
+	strictPathRenameFields = map[string]struct{}{
+		"variant": {}, "customization": {}, "part": {},
+	}
+)
 
 type compiledReplacementRule struct {
 	LineNo      int
@@ -234,6 +251,24 @@ func (r *CompiledRules) Apply(req pluginsdk.TransferRenameRequest) ApplyTrace {
 			}
 		}
 	}
+	// P1-2：当 title 被字段分隔符改写时，按宿主 BuildRenameContext 同款规则同步重算 title_year
+	if _, titleChanged := changedFields["title"]; titleChanged {
+		if updatedTitle, ok := dictCopy["title"].(string); ok {
+			yearStr := dictStringValue(dictCopy, "year")
+			newTitleYear := updatedTitle
+			if yearStr != "" {
+				newTitleYear = updatedTitle + " (" + yearStr + ")"
+			}
+			if oldTitleYear, hasTitleYear := dictCopy["title_year"].(string); hasTitleYear {
+				if oldTitleYear != newTitleYear {
+					dictCopy["title_year"] = newTitleYear
+					changedFields["title_year"] = oldTitleYear + " -> " + newTitleYear
+				}
+			} else {
+				dictCopy["title_year"] = newTitleYear
+			}
+		}
+	}
 	if len(changedFields) > 0 {
 		trace.ChangedFields = changedFields
 	}
@@ -241,8 +276,10 @@ func (r *CompiledRules) Apply(req pluginsdk.TransferRenameRequest) ApplyTrace {
 	// 3. 决策候选串：字段改写 -> 模板覆盖 -> 沿用链上基础串
 	candidate := baseStr
 	if (len(changedFields) > 0 || templateOverride) && tplStr != "" {
-		dedupeVideoCodecBit(tplStr, dictCopy)
-		rendered, err := RenderRenameTemplate(tplStr, dictCopy)
+		// P1-1：仅在最终重渲前对渲染字典副本执行宿主同款单段字段清洗，不影响前序规则匹配
+		renderDict := sanitizeRenameDict(dictCopy)
+		dedupeVideoCodecBit(tplStr, renderDict)
+		rendered, err := RenderRenameTemplate(tplStr, renderDict)
 		if err != nil || strings.TrimSpace(rendered) == "" {
 			if err != nil {
 				trace.Warning = "模板重渲失败，已回退原渲染结果: " + err.Error()
@@ -354,4 +391,71 @@ func dedupeVideoCodecBit(tpl string, ctx map[string]any) {
 	if codec != "" && bit != "" && strings.Contains(strings.ToLower(codec), strings.ToLower(bit)) {
 		ctx["videoBit"] = ""
 	}
+}
+
+func dictStringValue(dict map[string]any, key string) string {
+	v, ok := dict[key]
+	if !ok || v == nil {
+		return ""
+	}
+	switch val := v.(type) {
+	case string:
+		return strings.TrimSpace(val)
+	case int:
+		if val > 0 {
+			return strconv.Itoa(val)
+		}
+	case int64:
+		if val > 0 {
+			return strconv.Itoa(int(val))
+		}
+	case float64:
+		if val > 0 {
+			return strconv.Itoa(int(val))
+		}
+	}
+	return ""
+}
+
+func sanitizeControlChars(s string) string {
+	s = strings.ReplaceAll(s, "\x00", "")
+	s = reControlChars.ReplaceAllString(s, " ")
+	return strings.TrimSpace(s)
+}
+
+func sanitizeIllegalColon(s string) string {
+	if !strings.ContainsRune(s, ':') {
+		return s
+	}
+	// 先将 DTS:X 规范为 DTS-X，再将片名中残余半角冒号（如 Top Gun: Maverick）统一转为全角冒号
+	s = reAudioDTSColon.ReplaceAllString(s, "DTS-X")
+	return strings.ReplaceAll(s, ":", "：")
+}
+
+// sanitizeRenameDict 复刻宿主 internal/metainfo.sanitizeRenameDict：
+// 在最终模板渲染前清洗单段字段中的 `/`、`\`、`..` 与半角冒号，防止裂变出错误多级目录。
+func sanitizeRenameDict(dict map[string]any) map[string]any {
+	out := make(map[string]any, len(dict))
+	for k, v := range dict {
+		if strings.HasPrefix(k, "_") {
+			continue
+		}
+		if s, ok := v.(string); ok {
+			cleaned := sanitizeControlChars(s)
+			if _, isStrict := strictPathRenameFields[k]; isStrict {
+				cleaned = strings.NewReplacer("/", " ", `\`, " ", "..", "").Replace(cleaned)
+				cleaned = strings.TrimSpace(reMultiSpace.ReplaceAllString(cleaned, " "))
+			} else if _, isSingle := singleSegmentRenameFields[k]; isSingle {
+				cleaned = strings.NewReplacer("/", " ", `\`, " ", "..", "").Replace(cleaned)
+				cleaned = sanitizeIllegalColon(cleaned)
+				cleaned = strings.TrimSpace(reMultiSpace.ReplaceAllString(cleaned, " "))
+			} else {
+				cleaned = sanitizeIllegalColon(cleaned)
+			}
+			out[k] = cleaned
+		} else {
+			out[k] = v
+		}
+	}
+	return out
 }

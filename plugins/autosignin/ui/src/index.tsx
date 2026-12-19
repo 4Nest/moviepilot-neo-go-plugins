@@ -8,7 +8,7 @@ interface PluginPanelProps {
 type RunMode = 'auto' | 'signin' | 'login'
 type ActionType = 'signin' | 'login'
 type StepMode = 'direct' | 'form'
-type SiteFilterKey = 'all' | 'fail' | 'ok' | 'signin' | 'off'
+type SiteFilterKey = 'all' | 'fail' | 'ok' | 'signin' | 'login' | 'off'
 type HistoryFilterKey = 'all' | 'attention'
 
 interface SitePolicy {
@@ -154,8 +154,8 @@ const DEFAULT_CONFIG: AutoSignInConfig = {
 const STATUS_META: Record<string, { label: string; tone: 'ok' | 'info' | 'warn' | 'err' | 'neutral' }> = {
   signed: { label: '签到成功', tone: 'ok' },
   already: { label: '今日已签', tone: 'info' },
-  logged_in: { label: '登录有效', tone: 'ok' },
-  visited: { label: '访问保活', tone: 'ok' },
+  logged_in: { label: '保活有效', tone: 'info' },
+  visited: { label: '访问保活', tone: 'info' },
   captcha_required: { label: '需验证码', tone: 'warn' },
   cookie_expired: { label: 'Cookie 失效', tone: 'err' },
   cloudflare: { label: 'CF 质询', tone: 'warn' },
@@ -174,6 +174,11 @@ const CONTENT_TYPE_OPTIONS = [
   { value: 'application/x-www-form-urlencoded', label: 'Form 表单 (x-www-form-urlencoded)' },
   { value: 'application/json', label: 'JSON (application/json)' },
 ]
+
+/** 双栏操作表四列统一模板：站点 | 策略([签][登]) | 今日状态(右对齐) | 执行动作 */
+const OPS_TABLE_GRID_STYLE = {
+  gridTemplateColumns: 'minmax(0, 1.35fr) 68px minmax(0, 1fr) 28px',
+}
 
 function parseKeywordsInput(raw: string): string[] {
   return String(raw || '')
@@ -345,6 +350,164 @@ function getRunModeLabel(mode?: RunMode): string {
   return '按策略全部'
 }
 
+function compactDomain(domain?: string): string {
+  return String(domain || '')
+    .trim()
+    .replace(/^https?:\/\//i, '')
+    .replace(/^www\./i, '')
+    .replace(/\/.*$/, '')
+}
+
+function compactBonusBadge(raw?: string): string {
+  const txt = String(raw || '').trim()
+  if (!txt) return ''
+  const m = txt.match(/([0-9]+(?:\.[0-9]+)?)/)
+  if (m) return `+${m[1]}`
+  return txt.startsWith('+') ? txt : `+${txt}`
+}
+
+/** 统一判断站点是否处于「需关注」状态（与工具条计数和筛选完全一致） */
+function isSiteNeedsAttention(s: SiteRowView, today: string, pol: SitePolicy): boolean {
+  const signToday = s.latest_signin && s.latest_signin.signed_date === today ? s.latest_signin : undefined
+  const loginToday = s.latest_login && s.latest_login.signed_date === today ? s.latest_login : undefined
+  if (isFailureStatus(signToday?.status) || isFailureStatus(loginToday?.status)) {
+    return true
+  }
+  return Boolean(s.latest_signin?.status === 'captcha_required' && pol.signin)
+}
+
+interface RowStatusPresentation {
+  mode: 'captcha_action' | 'text'
+  text: string
+  tone: 'ok' | 'info' | 'warn' | 'err' | 'muted'
+  dot: 'ok' | 'info' | 'warn' | 'err' | 'idle'
+  tooltip: string
+}
+
+function buildRowStatusPresentation(
+  s: SiteRowView,
+  today: string,
+  pol: SitePolicy,
+  policyModified: boolean,
+): RowStatusPresentation {
+  const signRec = s.latest_signin
+  const loginRec = s.latest_login
+  const signIsToday = Boolean(signRec && signRec.signed_date === today)
+  const loginIsToday = Boolean(loginRec && loginRec.signed_date === today)
+
+  const tooltipParts: string[] = []
+  if (signRec) {
+    tooltipParts.push(`签到(${signRec.signed_date} ${formatTimeClock(signRec.updated_at)}): ${signRec.message}`)
+  } else {
+    tooltipParts.push(`签到: ${pol.signin ? '待今日执行' : '未启用'}`)
+  }
+  if (loginRec) {
+    tooltipParts.push(`模拟登录(${loginRec.signed_date} ${formatTimeClock(loginRec.updated_at)}): ${loginRec.message}`)
+  } else {
+    tooltipParts.push(`模拟登录: ${pol.login ? '待今日执行' : '未启用'}`)
+  }
+  const tooltip = tooltipParts.join('\n')
+
+  const isCaptchaSite = Boolean(
+    signRec?.status === 'captcha_required' && (signIsToday || pol.signin),
+  )
+
+  // 1. 需图形验证码：优先提供内联一键切保活微按钮（零额外占高）
+  if (s.enabled && isCaptchaSite) {
+    if (pol.signin || !pol.login) {
+      return {
+        mode: 'captcha_action',
+        text: '需验证 · 切保活',
+        tone: 'warn',
+        dot: 'warn',
+        tooltip,
+      }
+    }
+    if (policyModified) {
+      return {
+        mode: 'text',
+        text: '已切保活 · 待保存',
+        tone: 'info',
+        dot: 'info',
+        tooltip,
+      }
+    }
+  }
+
+  // 2. 今日失败 / Cookie 失效 / CF 质询（点击状态可展开完整原因）
+  const todayFail =
+    (signIsToday && isFailureStatus(signRec?.status) && signRec) ||
+    (loginIsToday && isFailureStatus(loginRec?.status) && loginRec) ||
+    null
+  if (todayFail) {
+    const clock = formatTimeClock(todayFail.updated_at)
+    const label =
+      todayFail.status === 'cookie_expired'
+        ? 'Cookie 失效'
+        : todayFail.status === 'cloudflare'
+          ? 'CF 质询'
+          : todayFail.status === 'captcha_required'
+            ? '需验证码'
+            : '执行失败'
+    const isWarn = todayFail.status === 'cloudflare' || todayFail.status === 'captcha_required'
+    return {
+      mode: 'text',
+      text: clock ? `${label} · ${clock}` : label,
+      tone: isWarn ? 'warn' : 'err',
+      dot: !s.enabled ? 'idle' : isWarn ? 'warn' : 'err',
+      tooltip,
+    }
+  }
+
+  // 3. 今日正常已签：连签 N 天 · HH:MM / 已签 · +奖励
+  if (signIsToday && isSuccessStatus(signRec?.status)) {
+    const clock = formatTimeClock(signRec?.updated_at)
+    const bonus = compactBonusBadge(signRec?.bonus_text)
+    let text: string
+    if (signRec?.streak_days && signRec.streak_days > 0) {
+      const suffix = bonus || clock
+      text = suffix ? `连签 ${signRec.streak_days} 天 · ${suffix}` : `连签 ${signRec.streak_days} 天`
+    } else if (bonus) {
+      text = `已签 · ${bonus}`
+    } else if (clock) {
+      text = `已签 · ${clock}`
+    } else {
+      text = '今日已签'
+    }
+    return {
+      mode: 'text',
+      text,
+      tone: 'ok',
+      dot: !s.enabled ? 'idle' : 'ok',
+      tooltip,
+    }
+  }
+
+  // 4. 今日模拟登录保活有效
+  if (loginIsToday && isSuccessStatus(loginRec?.status)) {
+    const clock = formatTimeClock(loginRec?.updated_at)
+    return {
+      mode: 'text',
+      text: clock ? `保活有效 · ${clock}` : '保活有效',
+      tone: 'info',
+      dot: !s.enabled ? 'idle' : 'info',
+      tooltip,
+    }
+  }
+
+  // 5. 禁用 / 未启用 / 历史连签待签 / 待执行
+  if (!s.enabled) {
+    return { mode: 'text', text: '站点已禁用', tone: 'muted', dot: 'idle', tooltip }
+  }
+  if (!pol.signin && !pol.login) {
+    return { mode: 'text', text: '未启用', tone: 'muted', dot: 'idle', tooltip }
+  }
+  if (signRec?.streak_days && signRec.streak_days > 0) {
+    return { mode: 'text', text: `连签 ${signRec.streak_days} 天 · 待签`, tone: 'muted', dot: 'idle', tooltip }
+  }
+  return { mode: 'text', text: '待今日执行', tone: 'muted', dot: 'idle', tooltip }
+}
+
 /* ==================== 向下兼容旧宿主的同构 UI 原语回退 ==================== */
 
 function FallbackSectionHeader({
@@ -409,47 +572,6 @@ function FallbackStatusDot({
             ? 'bg-[var(--accent-primary)]'
             : 'bg-[var(--fg-muted)]'
   return <span className={`inline-block h-1.5 w-1.5 rounded-full shrink-0 ${colorClass} ${className}`} />
-}
-
-function FallbackMetricTile({
-  label,
-  value,
-  hint,
-  tone = 'neutral',
-  className = '',
-  onClick,
-}: {
-  label: string
-  value: any
-  hint?: any
-  tone?: 'neutral' | 'accent' | 'info' | 'ok' | 'warn' | 'err'
-  className?: string
-  onClick?: () => void
-}) {
-  const toneClass =
-    tone === 'accent'
-      ? 'text-[var(--accent-text)]'
-      : tone === 'info'
-        ? 'text-[var(--status-info)]'
-        : tone === 'ok'
-          ? 'text-[var(--status-ok)]'
-          : tone === 'warn'
-            ? 'text-[var(--status-warn)]'
-            : tone === 'err'
-              ? 'text-[var(--status-err)]'
-              : 'text-[var(--fg-primary)]'
-  return (
-    <div
-      onClick={onClick}
-      className={`rounded-xl bg-[var(--bg-surface)] border border-[var(--border-hairline)] p-3 min-w-0 ${onClick ? 'cursor-pointer hover:bg-[var(--tile-bg)] transition-colors' : ''} ${className}`}
-    >
-      <div className="text-xs font-medium text-[var(--fg-muted)] truncate">{label}</div>
-      <div className={`mt-1.5 text-[20px] font-semibold tracking-[-0.02em] leading-7 tabular-nums truncate ${toneClass}`}>
-        {value}
-      </div>
-      {hint && <div className="mt-1 text-xs text-[var(--fg-muted)] leading-4 truncate">{hint}</div>}
-    </div>
-  )
 }
 
 function FallbackSettingRow({
@@ -552,7 +674,7 @@ function FallbackUnsavedChangesBar({
   onSave,
   onDiscard,
   saveText = '保存配置',
-  discardText = '放弃修改',
+  discardText = '还原',
 }: {
   visible: boolean
   count?: number
@@ -753,7 +875,6 @@ export default function AutoSignInPanel({ pluginId = 'AutoSignIn', sdk }: Plugin
 
   const SegmentedControl = ui.SegmentedControl || FallbackSegmentedControl
   const SectionHeader = ui.SectionHeader || FallbackSectionHeader
-  const MetricTile = ui.MetricTile || FallbackMetricTile
   const Well = ui.Well || FallbackWell
   const StatusDot = ui.StatusDot || FallbackStatusDot
   const SettingRow = ui.SettingRow || FallbackSettingRow
@@ -775,7 +896,7 @@ export default function AutoSignInPanel({ pluginId = 'AutoSignIn', sdk }: Plugin
   const [siteFilter, setSiteFilter] = useState<SiteFilterKey>('all')
   const [historyFilter, setHistoryFilter] = useState<HistoryFilterKey>('all')
   const [expandedRunId, setExpandedRunId] = useState<string | null>(null)
-  const [expandedMsgKey, setExpandedMsgKey] = useState<string | null>(null)
+  const [expandedSiteId, setExpandedSiteId] = useState<number | null>(null)
 
   const searchWrapRef = useRef<HTMLDivElement | null>(null)
   const actionBase = `plugin/${pluginId}/action`
@@ -923,7 +1044,7 @@ export default function AutoSignInPanel({ pluginId = 'AutoSignIn', sdk }: Plugin
     }
   }
 
-  const handleRunSingle = async (siteId: number, siteName: string, mode: 'signin' | 'login') => {
+  const handleRunSingle = async (siteId: number, siteName: string, mode: ActionType) => {
     const key = `${siteId}:${mode}`
     setSingleBusyKey(key)
     const actionLabel = mode === 'login' ? '模拟登录' : '签到'
@@ -1040,12 +1161,13 @@ export default function AutoSignInPanel({ pluginId = 'AutoSignIn', sdk }: Plugin
       }
       const signToday = s.latest_signin && s.latest_signin.signed_date === today ? s.latest_signin : undefined
       const loginToday = s.latest_login && s.latest_login.signed_date === today ? s.latest_login : undefined
-      const hasCaptcha = signToday?.status === 'captcha_required' || s.latest_signin?.status === 'captcha_required'
-      const hasFail = isFailureStatus(signToday?.status) || isFailureStatus(loginToday?.status)
-      const hasOK = !hasFail && (isSuccessStatus(signToday?.status) || isSuccessStatus(loginToday?.status))
+      const hasAttn = isSiteNeedsAttention(s, today, pol)
+      const hasOK = !hasAttn && (isSuccessStatus(signToday?.status) || isSuccessStatus(loginToday?.status))
+      const hasCaptcha =
+        signToday?.status === 'captcha_required' || (s.latest_signin?.status === 'captcha_required' && pol.signin)
 
       if (hasCaptcha) countCaptcha++
-      if (hasFail) countFail++
+      if (hasAttn) countFail++
       if (hasOK) countOK++
       if (!s.enabled || (!pol.signin && !pol.login)) countOff++
     }
@@ -1069,16 +1191,18 @@ export default function AutoSignInPanel({ pluginId = 'AutoSignIn', sdk }: Plugin
       const pol = resolveSitePolicyLocal(s.id, cfg)
       const signToday = s.latest_signin && s.latest_signin.signed_date === today ? s.latest_signin : undefined
       const loginToday = s.latest_login && s.latest_login.signed_date === today ? s.latest_login : undefined
-      const hasFail = isFailureStatus(signToday?.status) || isFailureStatus(loginToday?.status)
-      const hasOK = !hasFail && (isSuccessStatus(signToday?.status) || isSuccessStatus(loginToday?.status))
+      const hasAttn = isSiteNeedsAttention(s, today, pol)
+      const hasOK = !hasAttn && (isSuccessStatus(signToday?.status) || isSuccessStatus(loginToday?.status))
 
       switch (siteFilter) {
         case 'fail':
-          return hasFail
+          return hasAttn
         case 'ok':
           return hasOK
         case 'signin':
           return s.enabled && pol.signin
+        case 'login':
+          return s.enabled && pol.login
         case 'off':
           return !s.enabled || (!pol.signin && !pol.login)
         default:
@@ -1093,36 +1217,42 @@ export default function AutoSignInPanel({ pluginId = 'AutoSignIn', sdk }: Plugin
     return list.filter(h => (h.failed_count || 0) + (h.expired_count || 0) + (h.captcha_count || 0) > 0)
   }, [overview?.history, historyFilter])
 
-  const kpi = overview?.kpi || {
-    total_private_sites: 0,
-    targeted_sites: 0,
-    signin_enabled_sites: 0,
-    login_enabled_sites: 0,
-    today_ok: 0,
-    today_signin_ok: 0,
-    today_login_ok: 0,
-    today_fail: 0,
-    today_captcha: 0,
-  }
-
-  const todayCaptcha = kpi.today_captcha ?? 0
-  const todayOtherFail = Math.max(0, (kpi.today_fail || 0) - todayCaptcha)
-
   const tabOptions = useMemo(
     () => [
-      { value: 'board', label: '站点看板' },
+      { value: 'board', label: '签到看板' },
       { value: 'config', label: '策略与规则' },
       { value: 'history', label: '执行历史', badge: overview?.history?.length || 0 },
     ],
     [overview?.history?.length],
   )
 
-  const filterOptions: Array<{ value: SiteFilterKey; label: string; count: number }> = [
-    { value: 'all', label: '全部', count: siteMetrics.countAll },
-    { value: 'fail', label: '需关注', count: siteMetrics.countFail },
-    { value: 'ok', label: '今日正常', count: siteMetrics.countOK },
-    { value: 'signin', label: '已启签到', count: siteMetrics.signinEnabled },
-    { value: 'off', label: '未启用', count: siteMetrics.countOff },
+  const statPills: Array<{
+    value: SiteFilterKey
+    label: string
+    count: number
+    numTone: 'default' | 'ok' | 'info' | 'warn' | 'err'
+    title?: string
+  }> = [
+    { value: 'all', label: '全部', count: siteMetrics.countAll, numTone: 'default' },
+    {
+      value: 'fail',
+      label: '需关注',
+      count: siteMetrics.countFail,
+      numTone:
+        siteMetrics.countFail > 0
+          ? siteMetrics.countFail > siteMetrics.countCaptcha
+            ? 'err'
+            : 'warn'
+          : 'default',
+      title:
+        siteMetrics.countFail > 0 && siteMetrics.countCaptcha > 0
+          ? `含需验证码 ${siteMetrics.countCaptcha} 项（点击筛选）`
+          : '筛选失败、失效或需验证码的站点',
+    },
+    { value: 'ok', label: '今日正常', count: siteMetrics.countOK, numTone: 'ok' },
+    { value: 'signin', label: '签到', count: siteMetrics.signinEnabled, numTone: 'ok' },
+    { value: 'login', label: '模拟登录', count: siteMetrics.loginEnabled, numTone: 'info' },
+    { value: 'off', label: '未启用', count: siteMetrics.countOff, numTone: 'default' },
   ]
 
   const siteSelectOptions = useMemo(
@@ -1184,12 +1314,19 @@ export default function AutoSignInPanel({ pluginId = 'AutoSignIn', sdk }: Plugin
     return Clock ? <Clock className="h-3.5 w-3.5 shrink-0 text-[var(--fg-muted)]" /> : null
   }
 
+  const renderSiteDot = (dot: RowStatusPresentation['dot']) => {
+    if (dot === 'info') {
+      return <span className="inline-block h-1.5 w-1.5 rounded-full shrink-0 bg-[var(--status-info)]" />
+    }
+    return <StatusDot status={dot} />
+  }
+
   const batchRunMenuItems: ActionMenuItemSpec[] = [
     {
       key: 'signin',
       label: '仅执行全部签到',
       hint: `覆盖 ${siteMetrics.signinEnabled} 个已启用签到站点`,
-      icon: Check ? <Check className="h-3.5 w-3.5 text-[var(--accent-text)]" /> : null,
+      icon: Check ? <Check className="h-3.5 w-3.5 text-[var(--status-ok)]" /> : null,
       disabled: loading || anyBatchRunning,
       onSelect: () => void handleRunBatch('signin', false),
     },
@@ -1216,7 +1353,7 @@ export default function AutoSignInPanel({ pluginId = 'AutoSignIn', sdk }: Plugin
       key: 'select-signin',
       label: '当前筛选全选签到',
       hint: `对当前 ${filteredSites.filter(s => s.enabled).length} 个启用站开启自动签到`,
-      icon: Check ? <Check className="h-3.5 w-3.5 text-[var(--accent-text)]" /> : null,
+      icon: Check ? <Check className="h-3.5 w-3.5 text-[var(--status-ok)]" /> : null,
       disabled: filteredSites.length === 0,
       onSelect: () => applyBatchPolicy(filteredSites, cur => ({ ...cur, signin: true })),
     },
@@ -1231,7 +1368,7 @@ export default function AutoSignInPanel({ pluginId = 'AutoSignIn', sdk }: Plugin
     {
       key: 'clear-policy',
       label: '清空当前筛选策略',
-      hint: '关闭签到与模拟登录定时策略（可放弃修改恢复）',
+      hint: '关闭签到与模拟登录定时策略（可还原恢复）',
       icon: Trash2 ? <Trash2 className="h-3.5 w-3.5" /> : null,
       danger: true,
       disabled: filteredSites.length === 0,
@@ -1239,12 +1376,268 @@ export default function AutoSignInPanel({ pluginId = 'AutoSignIn', sdk }: Plugin
     },
   ]
 
+  const renderOperationsPanel = (rows: SiteRowView[], panelIndex: number) => (
+    <div
+      key={`ops-panel-${panelIndex}`}
+      className="rounded-[10px] bg-[var(--bg-surface)] border border-[var(--border-subtle)] overflow-hidden min-w-0"
+    >
+      {/* 紧凑 4 列表头：站点 | 策略 | 今日状态 | 操作 */}
+      <div
+        className="grid items-center gap-1.5 px-2.5 py-1.5 bg-[var(--surface-recessed)] border-b border-[var(--border-subtle)] text-[11px] font-medium text-[var(--fg-muted)]"
+        style={OPS_TABLE_GRID_STYLE}
+      >
+        <span>站点</span>
+        <span>策略</span>
+        <span className="text-right">今日状态</span>
+        <span className="sr-only">执行</span>
+      </div>
+
+      <div>
+        {rows.map((s, rowIdx) => {
+          const pol = resolveSitePolicyLocal(s.id, cfg)
+          const savedPol = resolveSitePolicyLocal(s.id, savedCfg)
+          const policyModified = pol.signin !== savedPol.signin || pol.login !== savedPol.login
+
+          const signRec = s.latest_signin
+          const loginRec = s.latest_login
+          const signIsToday = Boolean(signRec && signRec.signed_date === today)
+          const loginIsToday = Boolean(loginRec && loginRec.signed_date === today)
+
+          const rowStatus = buildRowStatusPresentation(s, today, pol, policyModified)
+          const shortHost = compactDomain(s.domain)
+
+          const signBusy = singleBusyKey === `${s.id}:signin`
+          const loginBusy = singleBusyKey === `${s.id}:login`
+          const rowBusy = signBusy || loginBusy
+          const otherSingleBusy = singleBusyKey !== null && !rowBusy
+
+          const defaultAction: ActionType = pol.signin ? 'signin' : pol.login ? 'login' : 'signin'
+          const defaultRec = defaultAction === 'login' ? loginRec : signRec
+          const defaultActionLabel = defaultAction === 'login' ? '模拟登录' : '签到'
+          const isExpanded = expandedSiteId === s.id
+
+          const statusToneClass =
+            rowStatus.tone === 'ok'
+              ? 'text-[var(--status-ok)]'
+              : rowStatus.tone === 'info'
+                ? 'text-[var(--status-info)]'
+                : rowStatus.tone === 'warn'
+                  ? 'text-[var(--status-warn)]'
+                  : rowStatus.tone === 'err'
+                    ? 'text-[var(--status-err)]'
+                    : 'text-[var(--fg-muted)]'
+
+          return (
+            <div
+              key={s.id}
+              className={rowIdx > 0 ? 'border-t border-[var(--border-subtle)]' : undefined}
+            >
+              {/* 单行主体：固定 ~36px 紧凑节奏，零折行 */}
+              <div
+                className={`group grid items-center gap-1.5 px-2.5 min-h-[36px] py-1 transition-colors hover:bg-[var(--tile-bg)] ${
+                  !s.enabled ? 'opacity-50' : ''
+                } ${policyModified ? 'bg-[var(--accent-soft)]' : ''}`}
+                style={OPS_TABLE_GRID_STYLE}
+              >
+                {/* 列 1：StatusDot + 站名 + 紧随紧凑域名 */}
+                <div className="flex items-center gap-1.5 min-w-0">
+                  {renderSiteDot(rowStatus.dot)}
+                  <div className="flex items-baseline gap-1.5 min-w-0 flex-1">
+                    <span
+                      className="text-[13px] font-medium text-[var(--fg-primary)] truncate mp-privacy shrink-0"
+                      style={{ maxWidth: '62%' }}
+                      title={s.name}
+                    >
+                      {s.name}
+                    </span>
+                    {shortHost && (
+                      <span
+                        className="font-mono text-[11px] text-[var(--fg-muted)] truncate mp-privacy min-w-0"
+                        title={s.domain}
+                      >
+                        {shortHost}
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                {/* 列 2：紧凑双切换微按钮 [签] [登] */}
+                <div className="inline-flex items-center gap-1 shrink-0">
+                  <button
+                    type="button"
+                    disabled={!s.enabled}
+                    aria-pressed={pol.signin}
+                    aria-label={`切换 ${s.name} 自动签到策略`}
+                    title={pol.signin ? '每日自动签到：已开启（点击关闭）' : '每日自动签到：未开启（点击开启）'}
+                    onClick={() => toggleSitePolicy(s.id, 'signin')}
+                    style={
+                      pol.signin
+                        ? { borderColor: 'color-mix(in srgb, var(--status-ok) 38%, transparent)' }
+                        : undefined
+                    }
+                    className={`h-6 px-2 rounded-md border text-[11px] leading-none transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
+                      pol.signin
+                        ? 'bg-[var(--status-ok-soft)] text-[var(--status-ok)] font-medium'
+                        : 'bg-transparent text-[var(--fg-muted)] border-[var(--border-hairline)] hover:text-[var(--fg-primary)] hover:border-[var(--border-strong)]'
+                    }`}
+                  >
+                    签
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!s.enabled}
+                    aria-pressed={pol.login}
+                    aria-label={`切换 ${s.name} 模拟登录策略`}
+                    title={pol.login ? '每日模拟登录：已开启（点击关闭）' : '每日模拟登录：未开启（点击开启）'}
+                    onClick={() => toggleSitePolicy(s.id, 'login')}
+                    style={
+                      pol.login
+                        ? { borderColor: 'color-mix(in srgb, var(--status-info) 38%, transparent)' }
+                        : undefined
+                    }
+                    className={`h-6 px-2 rounded-md border text-[11px] leading-none transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
+                      pol.login
+                        ? 'bg-[var(--status-info-soft)] text-[var(--status-info)] font-medium'
+                        : 'bg-transparent text-[var(--fg-muted)] border-[var(--border-hairline)] hover:text-[var(--fg-primary)] hover:border-[var(--border-strong)]'
+                    }`}
+                  >
+                    登
+                  </button>
+                </div>
+
+                {/* 列 3：今日状态（右对齐 tabular-nums；captcha 直接内联切保活微按钮；其余点击展开详情条） */}
+                <div className="flex items-center justify-end min-w-0">
+                  {rowStatus.mode === 'captcha_action' ? (
+                    <button
+                      type="button"
+                      disabled={!s.enabled}
+                      title={`${rowStatus.tooltip}\n点击切换为「仅模拟登录保活」草稿`}
+                      aria-label={`将 ${s.name} 从签到切换为模拟登录保活`}
+                      onClick={() => switchCaptchaSiteToLogin(s.id, s.name)}
+                      style={{ borderColor: 'color-mix(in srgb, var(--status-warn) 38%, transparent)' }}
+                      className="h-6 px-2 rounded-md border bg-[var(--status-warn-soft)] text-[var(--status-warn)] text-[11px] font-medium leading-none whitespace-nowrap transition-colors hover:bg-[var(--tile-hover-bg)] cursor-pointer disabled:opacity-40"
+                    >
+                      {rowStatus.text}
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      aria-expanded={isExpanded}
+                      title={`${rowStatus.tooltip}\n点击展开/收起详情与分项执行`}
+                      onClick={() => setExpandedSiteId(isExpanded ? null : s.id)}
+                      className={`max-w-full text-right text-[11px] leading-4 tabular-nums truncate rounded-md px-1 py-0.5 transition-colors hover:bg-[var(--tile-hover-bg)] cursor-pointer focus-visible:outline-none ${statusToneClass}`}
+                    >
+                      {rowStatus.text}
+                    </button>
+                  )}
+                </div>
+
+                {/* 列 4：右侧紧凑单站执行微按钮（默认低调，hover/focus 高亮） */}
+                <div className="flex items-center justify-end">
+                  <button
+                    type="button"
+                    disabled={!s.enabled || anyBatchRunning || otherSingleBusy || rowBusy}
+                    aria-label={`立即执行 ${s.name} ${defaultActionLabel}`}
+                    title={`立即执行 ${s.name}（${defaultActionLabel}）；点击状态文字可展开「仅签 / 仅登」`}
+                    onClick={() => void handleRunSingle(s.id, s.name, defaultAction)}
+                    className={`mp-touch-target w-6 h-6 rounded-md inline-flex items-center justify-center text-[var(--fg-muted)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
+                      rowBusy ? 'opacity-100' : 'opacity-40 group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100'
+                    }`}
+                  >
+                    {rowBusy
+                      ? RefreshCw && <RefreshCw className="h-3 w-3 animate-spin" />
+                      : isFailureStatus(defaultRec?.status)
+                        ? RotateCcw && <RotateCcw className="h-3 w-3" />
+                        : Play && <Play className="h-3 w-3" />}
+                  </button>
+                </div>
+              </div>
+
+              {/* 可选展开的柔和详情条（仅主动点击状态文字时展示，不破坏未展开行 36px 整齐节奏） */}
+              {isExpanded && (
+                <div className="bg-[var(--surface-recessed)] border-t border-[var(--border-subtle)] px-2.5 py-2 space-y-1.5">
+                  <div className="flex items-start gap-1.5 min-w-0 text-[11px] leading-4">
+                    <span className="mt-0.5 shrink-0">{renderTrackStatusIcon(signRec, signIsToday)}</span>
+                    <span className="text-[var(--fg-muted)] shrink-0">签到</span>
+                    <span className="text-[var(--fg-secondary)] break-words min-w-0 flex-1">
+                      {signRec ? signRec.message : pol.signin ? '待今日执行' : '未启用定时'}
+                    </span>
+                    {signRec?.updated_at && (
+                      <span className="font-mono tabular-nums text-[var(--fg-muted)] shrink-0">
+                        {formatTimeClock(signRec.updated_at)}
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="flex items-start gap-1.5 min-w-0 text-[11px] leading-4">
+                    <span className="mt-0.5 shrink-0">{renderTrackStatusIcon(loginRec, loginIsToday)}</span>
+                    <span className="text-[var(--fg-muted)] shrink-0">保活</span>
+                    <span className="text-[var(--fg-secondary)] break-words min-w-0 flex-1">
+                      {loginRec ? loginRec.message : pol.login ? '待今日执行' : '未启用定时'}
+                    </span>
+                    {loginRec?.updated_at && (
+                      <span className="font-mono tabular-nums text-[var(--fg-muted)] shrink-0">
+                        {formatTimeClock(loginRec.updated_at)}
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-[var(--border-subtle)]">
+                    <span className="text-[11px] font-mono text-[var(--fg-muted)] truncate mp-privacy">
+                      {s.domain}
+                    </span>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {signRec?.status === 'captcha_required' && (pol.signin || !pol.login) && (
+                        <button
+                          type="button"
+                          disabled={!s.enabled}
+                          onClick={() => switchCaptchaSiteToLogin(s.id, s.name)}
+                          className="h-6 px-2 rounded-md bg-[var(--status-warn-soft)] text-[var(--status-warn)] text-[11px] font-medium hover:bg-[var(--tile-hover-bg)] transition-colors cursor-pointer disabled:opacity-40"
+                        >
+                          切保活
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        disabled={!s.enabled || anyBatchRunning || otherSingleBusy || signBusy}
+                        aria-label={`立即执行 ${s.name} 单站签到`}
+                        onClick={() => void handleRunSingle(s.id, s.name, 'signin')}
+                        className="inline-flex items-center gap-1 h-6 px-2 rounded-md bg-[var(--tile-bg)] text-[var(--fg-secondary)] text-[11px] font-medium hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] transition-colors cursor-pointer disabled:opacity-40"
+                      >
+                        {Play && <Play className="h-3 w-3 shrink-0" />}
+                        <span>{signBusy ? '签到中...' : '仅签'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={!s.enabled || anyBatchRunning || otherSingleBusy || loginBusy}
+                        aria-label={`立即执行 ${s.name} 模拟登录`}
+                        onClick={() => void handleRunSingle(s.id, s.name, 'login')}
+                        className="inline-flex items-center gap-1 h-6 px-2 rounded-md bg-[var(--tile-bg)] text-[var(--fg-secondary)] text-[11px] font-medium hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] transition-colors cursor-pointer disabled:opacity-40"
+                      >
+                        {KeyRound && <KeyRound className="h-3 w-3 shrink-0" />}
+                        <span>{loginBusy ? '保活中...' : '仅登'}</span>
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+          )
+        })}
+      </div>
+    </div>
+  )
+
+  const midIndex = Math.ceil(filteredSites.length / 2)
+  const leftSites = filteredSites.slice(0, midIndex)
+  const rightSites = filteredSites.slice(midIndex)
+
   return (
-    <div className="space-y-4">
-      {/* 1. 单行顶部工作条：唯一 SegmentedControl 主导航 + 右侧恒定 2 键 */}
+    <div className="space-y-2.5">
+      {/* 1. 极简顶栏：SegmentedControl 主导航 + 右侧克制操作组（刷新 / 执行全部 / 分项下拉） */}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <SegmentedControl value={tab} onValueChange={setTab} options={tabOptions} size="sm" />
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex items-center gap-1.5 shrink-0">
           <Button variant="secondary" size="sm" onClick={() => void loadOverview()} disabled={loading || anyBatchRunning}>
             {RefreshCw && <RefreshCw className="h-3.5 w-3.5" />}
             刷新
@@ -1259,6 +1652,16 @@ export default function AutoSignInPanel({ pluginId = 'AutoSignIn', sdk }: Plugin
             {Play && <Play className="h-3.5 w-3.5" />}
             {runningKey === 'auto' ? '执行中...' : '执行全部'}
           </Button>
+          <CompactActionMenu
+            ui={ui}
+            label={runningKey && runningKey !== 'auto' ? '执行中...' : '分项'}
+            chevronIcon={ChevronDown ? <ChevronDown className="h-3.5 w-3.5 text-[var(--fg-muted)]" /> : null}
+            variant="secondary"
+            size="sm"
+            loading={runningKey !== null && runningKey !== 'auto'}
+            disabled={loading || anyBatchRunning}
+            items={batchRunMenuItems}
+          />
         </div>
       </div>
 
@@ -1269,418 +1672,143 @@ export default function AutoSignInPanel({ pluginId = 'AutoSignIn', sdk }: Plugin
         </InlineNote>
       )}
 
-      {/* 3. KPI 概览条（加载态显示 4 等高骨架消除假零闪烁；点击 KPI 砖直达对应筛选） */}
+      {/* 3. 签到看板：单行融合工具条 + 双栏紧凑操作表（方案 A） */}
       {tab === 'board' && (
-        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-          {loading ? (
-            Skeleton ? (
-              <>
-                <Skeleton className="h-24 w-full" />
-                <Skeleton className="h-24 w-full" />
-                <Skeleton className="h-24 w-full" />
-                <Skeleton className="h-24 w-full" />
-              </>
+        <div className="space-y-2.5">
+          {/* 单行融合工具条：左侧可点击统计筛选胶囊 + 右侧搜索框(/)与批量策略下拉 */}
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            {loading ? (
+              Skeleton ? (
+                <Skeleton className="h-7 w-full" />
+              ) : (
+                <div className="h-7 flex items-center text-xs text-[var(--fg-muted)]">加载概览中...</div>
+              )
             ) : (
-              <div className="col-span-2 lg:col-span-4 py-6 text-center text-xs text-[var(--fg-muted)]">加载概览中...</div>
-            )
-          ) : (
-            <>
-              <MetricTile
-                label="今日正常站点"
-                value={kpi.today_ok}
-                tone="ok"
-                hint={`签到 ${kpi.today_signin_ok ?? 0} · 模拟登录 ${kpi.today_login_ok ?? 0}`}
-                className="cursor-pointer transition-colors hover:bg-[var(--tile-bg)]"
-                onClick={() => setSiteFilter(siteFilter === 'ok' ? 'all' : 'ok')}
-              />
-              <MetricTile
-                label="今日异常 / 需关注"
-                value={kpi.today_fail}
-                tone={kpi.today_fail > 0 ? (todayOtherFail > 0 ? 'err' : 'warn') : 'neutral'}
-                hint={
-                  kpi.today_fail > 0
-                    ? todayCaptcha > 0
-                      ? `需验证码 ${todayCaptcha} · 失效/失败 ${todayOtherFail}`
-                      : '点击筛选异常站点排查 Cookie'
-                    : '当前无执行异常'
+              <>
+                <div className="flex flex-wrap items-center gap-1 min-w-0">
+                  {statPills.map(pill => {
+                    const active = siteFilter === pill.value
+                    const numColorClass =
+                      pill.numTone === 'ok'
+                        ? 'text-[var(--status-ok)]'
+                        : pill.numTone === 'info'
+                          ? 'text-[var(--status-info)]'
+                          : pill.numTone === 'warn'
+                            ? 'text-[var(--status-warn)]'
+                            : pill.numTone === 'err'
+                              ? 'text-[var(--status-err)]'
+                              : 'text-[var(--fg-primary)]'
+                    return (
+                      <button
+                        key={pill.value}
+                        type="button"
+                        title={pill.title}
+                        aria-pressed={active}
+                        onClick={() =>
+                          setSiteFilter(
+                            pill.value === 'all' ? 'all' : active ? 'all' : pill.value,
+                          )
+                        }
+                        className={`inline-flex items-center gap-1.5 h-7 px-2 rounded-md border text-[11px] whitespace-nowrap transition-colors cursor-pointer ${
+                          active
+                            ? 'bg-[var(--tile-hover-bg)] border-[var(--border-strong)] text-[var(--fg-primary)] font-medium'
+                            : 'bg-[var(--bg-surface)] border-transparent text-[var(--fg-secondary)] hover:bg-[var(--tile-bg)] hover:text-[var(--fg-primary)]'
+                        }`}
+                      >
+                        <span>{pill.label}</span>
+                        <span className={`font-semibold tabular-nums ${numColorClass}`}>{pill.count}</span>
+                      </button>
+                    )
+                  })}
+                </div>
+
+                <div className="flex items-center gap-1.5 shrink-0 w-full sm:w-auto justify-end">
+                  <div ref={searchWrapRef} className="flex-1 sm:w-60">
+                    {SearchInput ? (
+                      <SearchInput
+                        size="sm"
+                        value={siteQuery}
+                        onValueChange={setSiteQuery}
+                        placeholder="搜索站名或域名 (/)"
+                      />
+                    ) : (
+                      <Input
+                        value={siteQuery}
+                        onChange={(e: any) => setSiteQuery(e.target.value)}
+                        placeholder="搜索站名或域名 (/)"
+                      />
+                    )}
+                  </div>
+                  {filteredSites.length > 0 && (
+                    <CompactActionMenu
+                      ui={ui}
+                      label="批量策略"
+                      icon={Settings ? <Settings className="h-3.5 w-3.5" /> : null}
+                      chevronIcon={ChevronDown ? <ChevronDown className="h-3.5 w-3.5 text-[var(--fg-muted)]" /> : null}
+                      variant="secondary"
+                      size="sm"
+                      items={batchPolicyMenuItems}
+                    />
+                  )}
+                </div>
+              </>
+            )}
+          </div>
+
+          {/* 双栏紧凑操作表主体 */}
+          {loading ? (
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+              {[0, 1].map(colIdx => (
+                <div
+                  key={`skel-col-${colIdx}`}
+                  className="rounded-[10px] bg-[var(--bg-surface)] border border-[var(--border-subtle)] p-2.5 space-y-2"
+                >
+                  {Skeleton ? (
+                    <>
+                      <Skeleton className="h-6 w-full" />
+                      <Skeleton className="h-7 w-full" />
+                      <Skeleton className="h-7 w-full" />
+                      <Skeleton className="h-7 w-full" />
+                      <Skeleton className="h-7 w-full" />
+                      <Skeleton className="h-7 w-full" />
+                    </>
+                  ) : (
+                    <div className="py-6 text-center text-xs text-[var(--fg-muted)]">加载站点中...</div>
+                  )}
+                </div>
+              ))}
+            </div>
+          ) : filteredSites.length === 0 ? (
+            <Surface padding="md">
+              <EmptyState
+                title={allSites.length === 0 ? '暂无私站可管理' : '没有符合筛选条件的站点'}
+                description={
+                  allSites.length === 0
+                    ? '请先在「站点管理」中添加并启用 PT 站点，并确保为本插件授予 site:read 与 site:fetch 权限。'
+                    : '可清空搜索词或点击上方「全部」胶囊恢复完整列表。'
                 }
-                className="cursor-pointer transition-colors hover:bg-[var(--tile-bg)]"
-                onClick={() => setSiteFilter(siteFilter === 'fail' ? 'all' : 'fail')}
               />
-              <MetricTile
-                label="已启用签到"
-                value={`${siteMetrics.signinEnabled} / ${kpi.total_private_sites}`}
-                tone="accent"
-                hint={cfg.enabled ? `定时开启 · ${cfg.cron}` : '定时未启用'}
-                className="cursor-pointer transition-colors hover:bg-[var(--tile-bg)]"
-                onClick={() => setSiteFilter(siteFilter === 'signin' ? 'all' : 'signin')}
-              />
-              <MetricTile
-                label="已启用模拟登录"
-                value={`${siteMetrics.loginEnabled} / ${kpi.total_private_sites}`}
-                tone="info"
-                hint="仅访问首页保活 · 验证码站首选"
-                className="cursor-pointer transition-colors hover:bg-[var(--tile-bg)]"
-                onClick={() => setSiteFilter('all')}
-              />
-            </>
+            </Surface>
+          ) : filteredSites.length === 1 ? (
+            <div className="grid grid-cols-1 gap-3">
+              {renderOperationsPanel(filteredSites, 0)}
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-3 items-start">
+              {renderOperationsPanel(leftSites, 0)}
+              {rightSites.length > 0 && renderOperationsPanel(rightSites, 1)}
+            </div>
           )}
         </div>
       )}
 
-      {/* 4. 站点看板：双轨紧凑卡片网格 + 极简工具条 */}
-      {tab === 'board' && (
-        <Surface padding="md" className="space-y-4">
-          <SectionHeader
-            title={`站点看板（今日：${today || '—'}）`}
-            description="每条轨道左侧开关控制每日定时策略，右侧按钮立即单站触发；遇图形验证码自动中止并引导改用模拟登录"
-            actions={
-              <CompactActionMenu
-                ui={ui}
-                label={runningKey && runningKey !== 'auto' ? '执行中...' : '分项执行'}
-                icon={Play ? <Play className="h-3.5 w-3.5" /> : null}
-                chevronIcon={ChevronDown ? <ChevronDown className="h-3.5 w-3.5 text-[var(--fg-muted)]" /> : null}
-                variant="secondary"
-                size="sm"
-                loading={runningKey !== null && runningKey !== 'auto'}
-                disabled={loading || anyBatchRunning}
-                items={batchRunMenuItems}
-              />
-            }
-          />
-
-          {/* 搜索（支持 / 聚焦） + 5 项带计数筛选芯片 + 收纳式批量策略菜单 */}
-          <div className="flex flex-wrap items-center justify-between gap-2.5">
-            <div className="flex flex-wrap items-center gap-2 min-w-0 flex-1">
-              <div ref={searchWrapRef} className="w-full max-w-xs">
-                {SearchInput ? (
-                  <SearchInput
-                    size="sm"
-                    value={siteQuery}
-                    onValueChange={setSiteQuery}
-                    placeholder="搜索站名或域名（按 / 聚焦）"
-                  />
-                ) : (
-                  <Input
-                    value={siteQuery}
-                    onChange={(e: any) => setSiteQuery(e.target.value)}
-                    placeholder="搜索站名或域名（按 / 聚焦）"
-                  />
-                )}
-              </div>
-              <div className="flex flex-wrap items-center gap-1.5">
-                {filterOptions.map(opt => (
-                  <ChoiceChip
-                    key={opt.value}
-                    size="sm"
-                    selected={siteFilter === opt.value}
-                    onClick={() => setSiteFilter(opt.value)}
-                  >
-                    <span>{opt.label}</span>
-                    <span className="mp-text-ui tabular-nums opacity-80">{opt.count}</span>
-                  </ChoiceChip>
-                ))}
-              </div>
-            </div>
-
-            {filteredSites.length > 0 && (
-              <div className="shrink-0">
-                <CompactActionMenu
-                  ui={ui}
-                  label="批量策略"
-                  icon={Settings ? <Settings className="h-3.5 w-3.5" /> : null}
-                  chevronIcon={ChevronDown ? <ChevronDown className="h-3.5 w-3.5 text-[var(--fg-muted)]" /> : null}
-                  variant="ghost"
-                  size="sm"
-                  items={batchPolicyMenuItems}
-                />
-              </div>
-            )}
-          </div>
-
-          {loading ? (
-            <div
-              className="grid gap-3"
-              style={{ gridTemplateColumns: 'repeat(auto-fill, minmax(min(100%, 300px), 1fr))' }}
-            >
-              {Skeleton ? (
-                <>
-                  <Skeleton className="h-40 w-full" />
-                  <Skeleton className="h-40 w-full" />
-                  <Skeleton className="h-40 w-full" />
-                  <Skeleton className="h-40 w-full" />
-                  <Skeleton className="h-40 w-full" />
-                  <Skeleton className="h-40 w-full" />
-                </>
-              ) : (
-                <div className="py-8 text-center text-xs text-[var(--fg-muted)]">加载站点中...</div>
-              )}
-            </div>
-          ) : filteredSites.length === 0 ? (
-            <EmptyState
-              title={allSites.length === 0 ? '暂无私站可管理' : '没有符合筛选条件的站点'}
-              description={
-                allSites.length === 0
-                  ? '请先在「站点管理」中添加并启用 PT 站点，并确保为本插件授予 site:read 与 site:fetch 权限。'
-                  : '可清空搜索词或点击上方「全部」芯片恢复完整列表。'
-              }
-            />
-          ) : (
-            <div
-              className="grid gap-3"
-              style={{ gridTemplateColumns: 'repeat(auto-fill, minmax(min(100%, 300px), 1fr))' }}
-            >
-              {filteredSites.map(s => {
-                const pol = resolveSitePolicyLocal(s.id, cfg)
-                const savedPol = resolveSitePolicyLocal(s.id, savedCfg)
-                const policyModified = pol.signin !== savedPol.signin || pol.login !== savedPol.login
-
-                const signRec = s.latest_signin
-                const loginRec = s.latest_login
-                const signIsToday = Boolean(signRec && signRec.signed_date === today)
-                const loginIsToday = Boolean(loginRec && loginRec.signed_date === today)
-
-                const todayFailRec =
-                  (signIsToday && isFailureStatus(signRec?.status) && signRec) ||
-                  (loginIsToday && isFailureStatus(loginRec?.status) && loginRec) ||
-                  null
-                const todayOkRec =
-                  (signIsToday && isSuccessStatus(signRec?.status) && signRec) ||
-                  (loginIsToday && isSuccessStatus(loginRec?.status) && loginRec) ||
-                  null
-
-                const isCaptchaSite = signRec?.status === 'captcha_required'
-
-                const dotStatus: 'ok' | 'warn' | 'err' | 'idle' = !s.enabled
-                  ? 'idle'
-                  : todayFailRec
-                    ? todayFailRec.status === 'cloudflare' || todayFailRec.status === 'captcha_required'
-                      ? 'warn'
-                      : 'err'
-                    : todayOkRec
-                      ? 'ok'
-                      : 'idle'
-
-                // 右上角仅保留唯一高信号异常/停用徽标（正常态零冗余 Badge）
-                let alertBadge: { label: string; tone: 'warn' | 'err' | 'neutral' } | null = null
-                if (!s.enabled) {
-                  alertBadge = { label: '已禁用', tone: 'neutral' }
-                } else if (todayFailRec) {
-                  const meta = STATUS_META[todayFailRec.status] || { label: todayFailRec.status, tone: 'err' as const }
-                  alertBadge = {
-                    label: meta.label,
-                    tone: meta.tone === 'warn' ? 'warn' : meta.tone === 'err' ? 'err' : 'neutral',
-                  }
-                } else if (isCaptchaSite && pol.signin) {
-                  alertBadge = { label: '需验证码', tone: 'warn' }
-                }
-
-                const signBusy = singleBusyKey === `${s.id}:signin`
-                const loginBusy = singleBusyKey === `${s.id}:login`
-                const otherSingleBusy = singleBusyKey !== null && !signBusy && !loginBusy
-
-                const signMsgKey = `${s.id}:signin`
-                const loginMsgKey = `${s.id}:login`
-                const signMsgExpanded = expandedMsgKey === signMsgKey
-                const loginMsgExpanded = expandedMsgKey === loginMsgKey
-                const signText = signRec ? signRec.message : pol.signin ? '待今日执行' : '未启用定时'
-                const loginText = loginRec ? loginRec.message : pol.login ? '待今日执行' : '未启用定时'
-
-                return (
-                  <Well
-                    key={s.id}
-                    padding="sm"
-                    selected={policyModified}
-                    className={`flex flex-col justify-between gap-2.5 h-full transition-colors ${!s.enabled ? 'opacity-60' : ''}`}
-                  >
-                    {/* 顶部身份行：StatusDot + 站名/域名(.mp-privacy) + 唯一高信号异常徽标 */}
-                    <div className="flex items-start justify-between gap-2 min-w-0">
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-1.5 min-w-0">
-                          <StatusDot status={dotStatus} />
-                          <span
-                            className="text-[13px] font-medium text-[var(--fg-primary)] truncate mp-privacy"
-                            title={s.name}
-                          >
-                            {s.name}
-                          </span>
-                        </div>
-                        <div className="mt-0.5 flex items-center gap-2 min-w-0">
-                          <span
-                            className="text-[11px] font-mono text-[var(--fg-muted)] truncate mp-privacy"
-                            title={s.domain}
-                          >
-                            {s.domain}
-                          </span>
-                          {signRec?.streak_days && signRec.streak_days > 0 ? (
-                            <span className="text-[11px] text-[var(--fg-muted)] tabular-nums shrink-0">
-                              连签 {signRec.streak_days} 天
-                            </span>
-                          ) : null}
-                        </div>
-                      </div>
-                      <div className="flex items-center gap-1 shrink-0">
-                        {policyModified && <Badge tone="accent">待保存</Badge>}
-                        {alertBadge && <Badge tone={alertBadge.tone}>{alertBadge.label}</Badge>}
-                      </div>
-                    </div>
-
-                    {/* 中部双轨动作行：左策略开关 + 摘要 + 时间 + 右克制单站触发 */}
-                    <div className="border-t border-[var(--border-subtle)] pt-2 space-y-2">
-                      {/* 轨道 1：签到 */}
-                      <div className="space-y-1">
-                        <div className="flex items-center justify-between gap-2 min-w-0">
-                          <div className="flex items-center gap-2 min-w-0">
-                            <Switch
-                              checked={pol.signin}
-                              disabled={!s.enabled}
-                              aria-label={`启用 ${s.name} 自动签到`}
-                              onCheckedChange={() => toggleSitePolicy(s.id, 'signin')}
-                            />
-                            <span className="text-xs font-medium text-[var(--fg-primary)]">签到</span>
-                          </div>
-                          <div className="flex items-center gap-1.5 shrink-0">
-                            {signRec?.updated_at && (
-                              <span className="text-[11px] font-mono tabular-nums text-[var(--fg-muted)]">
-                                {formatTimeClock(signRec.updated_at)}
-                              </span>
-                            )}
-                            <Button
-                              variant="ghost"
-                              size="icon-xs"
-                              className="mp-touch-target"
-                              loading={signBusy}
-                              disabled={anyBatchRunning || otherSingleBusy}
-                              aria-label={`立即执行 ${s.name} 单站签到`}
-                              title="立即签到"
-                              onClick={() => void handleRunSingle(s.id, s.name, 'signin')}
-                            >
-                              {isFailureStatus(signRec?.status)
-                                ? RotateCcw && <RotateCcw className="h-3.5 w-3.5" />
-                                : Play && <Play className="h-3.5 w-3.5" />}
-                            </Button>
-                          </div>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => setExpandedMsgKey(signMsgExpanded ? null : signMsgKey)}
-                          className="w-full flex items-start gap-1.5 text-left min-w-0 rounded-md focus-visible:outline-none cursor-pointer"
-                          title={signText}
-                        >
-                          <span className="mt-0.5 shrink-0">{renderTrackStatusIcon(signRec, signIsToday)}</span>
-                          <span
-                            className={`text-xs leading-4 min-w-0 flex-1 ${signMsgExpanded ? 'break-words' : 'truncate'} ${
-                              signRec?.status === 'captcha_required' || signRec?.status === 'cloudflare'
-                                ? 'text-[var(--status-warn)]'
-                                : signIsToday && isFailureStatus(signRec?.status)
-                                  ? 'text-[var(--status-err)]'
-                                  : signIsToday && isSuccessStatus(signRec?.status)
-                                    ? 'text-[var(--fg-secondary)]'
-                                    : 'text-[var(--fg-muted)]'
-                            }`}
-                          >
-                            {signText}
-                          </span>
-                        </button>
-                      </div>
-
-                      {/* 轨道 2：模拟登录 */}
-                      <div className="border-t border-[var(--border-subtle)] pt-2 space-y-1">
-                        <div className="flex items-center justify-between gap-2 min-w-0">
-                          <div className="flex items-center gap-2 min-w-0">
-                            <Switch
-                              checked={pol.login}
-                              disabled={!s.enabled}
-                              aria-label={`启用 ${s.name} 自动模拟登录`}
-                              onCheckedChange={() => toggleSitePolicy(s.id, 'login')}
-                            />
-                            <span className="text-xs font-medium text-[var(--fg-primary)]">模拟登录</span>
-                          </div>
-                          <div className="flex items-center gap-1.5 shrink-0">
-                            {loginRec?.updated_at && (
-                              <span className="text-[11px] font-mono tabular-nums text-[var(--fg-muted)]">
-                                {formatTimeClock(loginRec.updated_at)}
-                              </span>
-                            )}
-                            <Button
-                              variant="ghost"
-                              size="icon-xs"
-                              className="mp-touch-target"
-                              loading={loginBusy}
-                              disabled={anyBatchRunning || otherSingleBusy}
-                              aria-label={`立即执行 ${s.name} 模拟登录`}
-                              title="立即模拟登录"
-                              onClick={() => void handleRunSingle(s.id, s.name, 'login')}
-                            >
-                              {isFailureStatus(loginRec?.status)
-                                ? RotateCcw && <RotateCcw className="h-3.5 w-3.5" />
-                                : Play && <Play className="h-3.5 w-3.5" />}
-                            </Button>
-                          </div>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => setExpandedMsgKey(loginMsgExpanded ? null : loginMsgKey)}
-                          className="w-full flex items-start gap-1.5 text-left min-w-0 rounded-md focus-visible:outline-none cursor-pointer"
-                          title={loginText}
-                        >
-                          <span className="mt-0.5 shrink-0">{renderTrackStatusIcon(loginRec, loginIsToday)}</span>
-                          <span
-                            className={`text-xs leading-4 min-w-0 flex-1 ${loginMsgExpanded ? 'break-words' : 'truncate'} ${
-                              loginRec?.status === 'cloudflare'
-                                ? 'text-[var(--status-warn)]'
-                                : loginIsToday && isFailureStatus(loginRec?.status)
-                                  ? 'text-[var(--status-err)]'
-                                  : loginIsToday && isSuccessStatus(loginRec?.status)
-                                    ? 'text-[var(--fg-secondary)]'
-                                    : 'text-[var(--fg-muted)]'
-                            }`}
-                          >
-                            {loginText}
-                          </span>
-                        </button>
-                      </div>
-                    </div>
-
-                    {/* 条件验证码提示带（仅 captcha_required 渲染，柔和无框底，严禁单侧彩条） */}
-                    {isCaptchaSite && (
-                      <div className="mt-auto rounded-lg bg-[var(--status-warn-soft)] px-2.5 py-2 flex items-center justify-between gap-2">
-                        <div className="flex items-center gap-1.5 min-w-0">
-                          {ShieldAlert && <ShieldAlert className="h-3.5 w-3.5 shrink-0 text-[var(--status-warn)]" />}
-                          <span className="text-xs text-[var(--fg-primary)] truncate">
-                            签到需图形验证码，已中止提交
-                          </span>
-                        </div>
-                        {pol.signin || !pol.login ? (
-                          <Button
-                            variant="secondary"
-                            size="xs"
-                            className="shrink-0"
-                            disabled={!s.enabled}
-                            onClick={() => switchCaptchaSiteToLogin(s.id, s.name)}
-                          >
-                            改用模拟登录
-                          </Button>
-                        ) : (
-                          <span className="text-[11px] font-medium text-[var(--status-ok)] shrink-0">已切保活</span>
-                        )}
-                      </div>
-                    )}
-                  </Well>
-                )
-              })}
-            </div>
-          )}
-        </Surface>
-      )}
-
-      {/* 5. 策略与规则页签 */}
+      {/* 4. 策略与规则页签（保持高密度紧凑风格） */}
       {tab === 'config' && (
-        <div className="space-y-4">
-          <Surface padding="md" className="space-y-4">
+        <div className="space-y-2.5">
+          <Surface padding="none" className="p-3 space-y-3">
             <SectionHeader
               title="调度与执行策略"
-              description="配置每日定时调度、通知告警与请求参数；单站「签到 / 模拟登录」开关请在「站点看板」切换"
+              description="配置每日定时、通知与请求参数；单站「签 / 登」策略可在「签到看板」直接切换"
               actions={
                 <Badge tone={cfg.enabled ? 'ok' : 'neutral'}>
                   {cfg.enabled ? `定时开启 · ${cfg.cron}` : '定时未启用'}
@@ -1688,10 +1816,10 @@ export default function AutoSignInPanel({ pluginId = 'AutoSignIn', sdk }: Plugin
               }
             />
 
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
               <SettingRow
                 title="启用每日定时任务"
-                description="按下方 5 段 Cron 表达式由宿主自动执行已勾选的签到与模拟登录"
+                description="按下方 5 段 Cron 自动执行已勾选的签到与模拟登录"
                 control={
                   <Switch
                     checked={cfg.enabled}
@@ -1701,7 +1829,7 @@ export default function AutoSignInPanel({ pluginId = 'AutoSignIn', sdk }: Plugin
               />
               <SettingRow
                 title="跳过今日已完成动作"
-                description="同一天内已成功签到或已模拟登录的对应动作自动跳过，互不干扰"
+                description="同一天内已成功签到或已模拟登录的对应动作自动跳过"
                 control={
                   <Switch
                     checked={cfg.skip_signed_today}
@@ -1711,7 +1839,7 @@ export default function AutoSignInPanel({ pluginId = 'AutoSignIn', sdk }: Plugin
               />
               <SettingRow
                 title="推送执行汇总通知"
-                description="批量任务完成后通过宿主通知渠道推送签到、验证码提醒与模拟登录汇总"
+                description="批量任务完成后推送签到、验证码提醒与模拟登录汇总"
                 control={
                   <Switch
                     checked={cfg.notify}
@@ -1721,7 +1849,7 @@ export default function AutoSignInPanel({ pluginId = 'AutoSignIn', sdk }: Plugin
               />
               <SettingRow
                 title="仅异常/失效时通知"
-                description="全部站点正常时静默，仅失败、Cookie 失效或需验证码时告警"
+                description="全部正常时静默，仅失败、Cookie 失效或需验证码时告警"
                 control={
                   <Switch
                     checked={cfg.notify_on_failure_only}
@@ -1731,8 +1859,8 @@ export default function AutoSignInPanel({ pluginId = 'AutoSignIn', sdk }: Plugin
               />
             </div>
 
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-              <div className="space-y-2">
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+              <div className="space-y-1.5">
                 <div>
                   <Label>定时 Cron（5 段）</Label>
                   <Input
@@ -1742,7 +1870,7 @@ export default function AutoSignInPanel({ pluginId = 'AutoSignIn', sdk }: Plugin
                     className="font-mono"
                   />
                 </div>
-                <div className="flex flex-wrap gap-1.5">
+                <div className="flex flex-wrap gap-1">
                   {CRON_PRESETS.map(p => (
                     <ChoiceChip
                       key={p.value}
@@ -1811,16 +1939,16 @@ export default function AutoSignInPanel({ pluginId = 'AutoSignIn', sdk }: Plugin
             </div>
 
             {cfg.site_mode !== 'all' && (
-              <Well padding="sm" className="space-y-2">
+              <Well padding="xs" className="space-y-1.5">
                 <Label className="mb-0">
                   {cfg.site_mode === 'include' ? '默认参与签到的站点' : '默认排除签到的站点'}（已选{' '}
                   <span className="tabular-nums">{cfg.selected_sites.length}</span> 个；看板中单独切换的策略优先）
                 </Label>
-                <div className="flex flex-wrap gap-2">
+                <div className="flex flex-wrap gap-1.5">
                   {allSites.map(s => {
                     const active = cfg.selected_sites.includes(s.id)
                     return (
-                      <ChoiceChip key={s.id} selected={active} onClick={() => toggleSiteSelected(s.id)}>
+                      <ChoiceChip key={s.id} size="sm" selected={active} onClick={() => toggleSiteSelected(s.id)}>
                         <span className="mp-privacy">{s.name}</span>
                       </ChoiceChip>
                     )
@@ -1830,10 +1958,10 @@ export default function AutoSignInPanel({ pluginId = 'AutoSignIn', sdk }: Plugin
             )}
           </Surface>
 
-          <Surface padding="md" className="space-y-4">
+          <Surface padding="none" className="p-3 space-y-3">
             <SectionHeader
               title="自定义站点签到规则（可选）"
-              description="默认自动适配标准直签、两步表单、首页发现与 JSON 响应；非标准端点或需特定 POST Body/Header 时可按站配置"
+              description="默认自动适配标准直签、两步表单、首页发现、JSON 响应与 GBK/Big5 编码；非标准端点按站补充"
               actions={
                 <Button variant="secondary" size="sm" onClick={addCustomRule}>
                   {Plus && <Plus className="h-3.5 w-3.5" />}
@@ -1844,12 +1972,12 @@ export default function AutoSignInPanel({ pluginId = 'AutoSignIn', sdk }: Plugin
 
             {ruleDrafts.length === 0 ? (
               <InlineNote tone="neutral">
-                当前未配置自定义规则；带图形验证码或无签到入口的站点可在「站点看板」关闭「签到」并开启「模拟登录」保活。
+                当前未配置自定义规则；带图形验证码或无签到入口的站点可在「签到看板」关闭「签」并开启「登」保活。
               </InlineNote>
             ) : (
-              <div className="space-y-3">
+              <div className="space-y-2">
                 {ruleDrafts.map((r, idx) => (
-                  <Well key={r.uid} padding="sm" className="space-y-3">
+                  <Well key={r.uid} padding="xs" className="space-y-2">
                     <div className="flex items-center justify-between gap-2">
                       <span className="text-xs font-medium text-[var(--fg-secondary)] tabular-nums">
                         规则 #{idx + 1}
@@ -1865,7 +1993,7 @@ export default function AutoSignInPanel({ pluginId = 'AutoSignIn', sdk }: Plugin
                       </Button>
                     </div>
 
-                    <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
+                    <div className="grid grid-cols-1 md:grid-cols-4 gap-2">
                       <div>
                         <Label>绑定站点</Label>
                         <Select
@@ -1920,7 +2048,7 @@ export default function AutoSignInPanel({ pluginId = 'AutoSignIn', sdk }: Plugin
                       </div>
                     </div>
 
-                    <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                    <div className="grid grid-cols-1 md:grid-cols-3 gap-2">
                       <div>
                         <Label>相对签到路径（须以 / 开头）</Label>
                         <Input
@@ -1949,7 +2077,7 @@ export default function AutoSignInPanel({ pluginId = 'AutoSignIn', sdk }: Plugin
                       </div>
                     </div>
 
-                    <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                    <div className="grid grid-cols-1 md:grid-cols-3 gap-2">
                       <div>
                         <Label>成功关键字（逗号分隔）</Label>
                         <Input
@@ -2003,15 +2131,15 @@ export default function AutoSignInPanel({ pluginId = 'AutoSignIn', sdk }: Plugin
         </div>
       )}
 
-      {/* 6. 执行历史页签 */}
+      {/* 5. 执行历史页签（高密度紧凑风格） */}
       {tab === 'history' && (
-        <Surface padding="md" className="space-y-4">
+        <Surface padding="none" className="p-3 space-y-2.5">
           <SectionHeader
             title="最近执行记录"
             description="区分展示「签到」「模拟登录」与「需验证码」状态及单站耗时明细"
             actions={
-              <div className="flex flex-wrap items-center gap-2">
-                <div className="flex items-center gap-1.5">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <div className="flex items-center gap-1">
                   <ChoiceChip
                     size="sm"
                     selected={historyFilter === 'all'}
@@ -2056,7 +2184,7 @@ export default function AutoSignInPanel({ pluginId = 'AutoSignIn', sdk }: Plugin
               }
             />
           ) : (
-            <div className="space-y-2">
+            <div className="space-y-1.5">
               {filteredHistory.map((h, idx) => {
                 const isExpanded = expandedRunId ? expandedRunId === h.run_id : idx === 0
                 const items = h.results || []
@@ -2064,9 +2192,9 @@ export default function AutoSignInPanel({ pluginId = 'AutoSignIn', sdk }: Plugin
                 const captchaCount = h.captcha_count || 0
                 const hasAttention = (h.failed_count || 0) + (h.expired_count || 0) + captchaCount > 0
                 return (
-                  <Well key={h.run_id} padding="sm" className="space-y-2">
+                  <Well key={h.run_id} padding="xs" className="space-y-1.5">
                     <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex flex-wrap items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-1.5">
                         {items.length > 0 && (
                           <Button
                             variant="ghost"
@@ -2089,7 +2217,7 @@ export default function AutoSignInPanel({ pluginId = 'AutoSignIn', sdk }: Plugin
                         <span className="text-xs font-mono text-[var(--fg-muted)] tabular-nums">
                           {formatTimeShort(h.started_at)}
                         </span>
-                        <span className="text-xs text-[var(--fg-muted)] tabular-nums">耗时 {h.duration_ms}ms</span>
+                        <span className="text-[11px] text-[var(--fg-muted)] tabular-nums">耗时 {h.duration_ms}ms</span>
                       </div>
                       <div className="text-xs text-[var(--fg-secondary)] tabular-nums">
                         {h.total_sites} 站 · 新签 {h.signed_count} · 已签 {h.already_count} · 保活 {loginOkCount}
@@ -2099,14 +2227,14 @@ export default function AutoSignInPanel({ pluginId = 'AutoSignIn', sdk }: Plugin
                     </div>
 
                     {isExpanded && items.length > 0 && (
-                      <div className="border-t border-[var(--border-subtle)] pt-2 space-y-1.5">
+                      <div className="border-t border-[var(--border-subtle)] pt-1.5 space-y-1">
                         {items.map((r, rIdx) => {
                           const act = inferAction(r)
                           const meta = STATUS_META[r.status] || { label: r.status, tone: 'neutral' as const }
                           return (
                             <div
                               key={`${h.run_id}-${r.site_id}-${act}-${rIdx}`}
-                              className="flex flex-wrap items-center justify-between gap-2 text-xs py-1"
+                              className="flex flex-wrap items-center justify-between gap-2 text-xs py-0.5"
                             >
                               <div className="flex flex-wrap items-center gap-1.5 min-w-0 flex-1">
                                 <Badge tone={act === 'login' ? 'info' : 'accent'}>
@@ -2134,13 +2262,13 @@ export default function AutoSignInPanel({ pluginId = 'AutoSignIn', sdk }: Plugin
         </Surface>
       )}
 
-      {/* 7. 统一未保存吸底栏（带具体修改项计数） */}
+      {/* 6. 统一未保存吸底栏（带具体修改项计数） */}
       <UnsavedChangesBar
         visible={isDirty}
         count={dirtyCount}
         saving={saving}
         saveText="保存配置"
-        discardText="放弃修改"
+        discardText="还原"
         onSave={handleSaveConfig}
         onDiscard={handleResetConfig}
       />

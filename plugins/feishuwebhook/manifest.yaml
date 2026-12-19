@@ -3,7 +3,7 @@ runtime: binary
 id: FeishuWebhook
 storage_namespace: FeishuWebhook
 name: 飞书 Webhook 机器人
-version: 1.0.0
+version: 1.0.1
 min_core_version: "1.0.0"
 description: 飞书自定义群机器人 Webhook 插件：对齐内置通知场景开关矩阵与免打扰时段，支持多群分流、HMAC-SHA256 加签验签、飞书交互卡片/富文本/纯文本、@提醒、正则过滤、Web 端普通用户求片审批提醒、规则推演测试、工作流节点与 MCP 工具。
 author: gideonsenku

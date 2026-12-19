@@ -14,7 +14,7 @@ import (
 const (
 	pluginID           = "FeishuWebhook"
 	pluginName         = "飞书 Webhook 机器人"
-	pluginVersion      = "1.0.0"
+	pluginVersion      = "1.0.1"
 	maxHistoryRecords  = 100
 	maxRequestRecords  = 200
 	secretMaskSentinel = "******"

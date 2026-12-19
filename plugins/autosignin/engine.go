@@ -91,10 +91,12 @@ var (
 	reHTMLTag         = regexp.MustCompile(`(?s)<[^>]+>`)
 	reSpaces          = regexp.MustCompile(`\s+`)
 
-	reStreakDays = regexp.MustCompile(`(?:连续(?:已)?签到|已连续签到|第)\s*(\d+)\s*天`)
-	reBonusGain  = regexp.MustCompile(`(?:获得|奖励|赠送|本次签到获得|魔力值\s*\+?)\s*([0-9]+(?:\.[0-9]+)?)\s*(?:点|个)?\s*(?:魔力值|魔力|积分|象草|星火|猫粮|爆米花|上传量|bonus|karma)`)
-	reTTGTs      = regexp.MustCompile(`signed_timestamp\s*[:=]\s*["']?(\d+)["']?`)
-	reTTGToken   = regexp.MustCompile(`signed_token\s*[:=]\s*["']([a-zA-Z0-9_-]+)["']`)
+	reStreakDays   = regexp.MustCompile(`(?:连续(?:已)?签到|連續(?:已)?簽到|已连续签到|已連續簽到|第)\s*(\d+)\s*天`)
+	reStreakDaysEN = regexp.MustCompile(`(?i)continuous\s+(\d+)\s+days?`)
+	reBonusGain    = regexp.MustCompile(`(?:获得|獲得|奖励|獎勵|赠送|贈送|本次签到获得|本次簽到獲得|魔力值\s*\+?)\s*([0-9]+(?:\.[0-9]+)?)\s*(?:点|點|个|個)?\s*(?:魔力值|魔力|积分|積分|象草|星火|猫粮|貓糧|爆米花|上传量|上傳量|bonus|karma)`)
+	reBonusGainEN  = regexp.MustCompile(`(?i)(?:get|got|earned|awarded)\s+([0-9]+(?:\.[0-9]+)?)\s*(?:bonus|points?|karma)`)
+	reTTGTs        = regexp.MustCompile(`signed_timestamp\s*[:=]\s*["']?(\d+)["']?`)
+	reTTGToken     = regexp.MustCompile(`signed_token\s*[:=]\s*["']([a-zA-Z0-9_-]+)["']`)
 
 	defaultStaticSignPaths = []string{
 		"/attendance.php",
@@ -107,23 +109,34 @@ var (
 
 	defaultAlreadyKeywords = []string{
 		"今日已签到", "今天已经签到", "您今天已经签到", "已经签到", "已签到",
-		"今日已打卡", "已经打卡", "已经打过卡", "请勿重复签到", "重复签到",
+		"今日已簽到", "今天已經簽到", "您今天已經簽到", "已經簽到", "已簽到",
+		"今日已打卡", "已经打卡", "已經打卡", "已经打过卡", "请勿重复签到", "請勿重複簽到", "重复签到", "重複簽到",
 		"already signed", "already checked in", "you have already signed",
+		"you have already attend,", "you have already attend.", "no refresh please",
+		"already checkin", "already check-in", "checked in today",
 	}
 	defaultSignedKeywords = []string{
-		"签到成功", "打卡成功", "本次签到获得", "签到已得", "这是您的第",
-		"连续签到", "已连续签到", "获得魔力", "签到奖励",
+		"签到成功", "簽到成功", "打卡成功", "本次签到获得", "本次簽到獲得", "签到已得", "簽到已得",
+		"今天签到您获得", "今日签到您获得", "今天簽到您獲得", "今日簽到您獲得",
+		"这是您的第", "這是您的第", "连续签到", "連續簽到", "已连续签到", "已連續簽到",
+		"获得魔力", "獲得魔力", "签到奖励", "簽到獎勵",
 		"signed in successfully", "check-in successful", "checkin success",
+		"attendance successful", "this time you will get", "you have already attended",
+	}
+	defaultNegativeSignKeywords = []string{
+		"签到失败", "簽到失敗", "签到未成功", "簽到未成功", "未签到成功", "未簽到成功",
+		"没有签到成功", "沒有簽到成功", "尚未签到", "尚未簽到", "还未签到", "還未簽到",
+		"今日未签到", "今日未簽到", "check-in failed", "checkin failed", "sign in failed", "not signed in yet",
 	}
 	defaultLoginKeywords = []string{
-		"用户登录", "请先登录", "请登录", "您还没有登录", "未登录",
+		"用户登录", "用戶登錄", "请先登录", "請先登錄", "请登录", "請登錄", "您还没有登录", "您還沒有登錄", "未登录", "未登錄",
 		"takelogin.php", "name=\"password\"", "type=\"password\"",
 		"not logged in", "please log in", "login required",
 	}
 	defaultLoggedInMarkers = []string{
 		"logout.php", "usercp.php", "userdetails.php", "mybonus.php",
 		"torrents.php", "messages.php", "/logout", "/profile",
-		"退出", "登出", "控制面板", "个人中心", "魔力值", "分享率", "做种",
+		"退出", "登出", "退出登錄", "控制面板", "个人中心", "個人中心", "魔力值", "分享率", "做种", "做種",
 	}
 	defaultCFKeywords = []string{
 		"just a moment...", "checking your browser", "attention required! | cloudflare",
@@ -536,7 +549,8 @@ func classifyLoginResponse(base SiteSignResult, strategy string, resp *pluginsdk
 	res.Strategy = strategy
 	res.HTTPStatus = resp.StatusCode
 
-	rawLower := strings.ToLower(resp.Body)
+	body := decodeResponseBody(resp.Body, resp.ContentType)
+	rawLower := strings.ToLower(body)
 
 	// 1. Cloudflare 质询
 	if (resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusServiceUnavailable) &&
@@ -553,15 +567,17 @@ func classifyLoginResponse(base SiteSignResult, strategy string, resp *pluginsdk
 		return res, true
 	}
 
-	// 3. 明确存在已登录标识（2xx）
-	if resp.StatusCode >= 200 && resp.StatusCode < 300 && hasLoggedInMarker(resp.Body) {
+	// 3. 明确存在已登录标识且无可见密码登录表单（2xx）
+	loggedIn := hasLoggedInMarker(body)
+	hasPwdForm := hasVisiblePasswordInput(body)
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 && loggedIn && !hasPwdForm {
 		res.Status = StatusLoggedIn
 		res.Message = "模拟登录成功，登录态有效"
 		return res, true
 	}
 
-	// 4. 页面明确展示登录表单且无已登录标识
-	if containsAny(rawLower, defaultLoginKeywords) && !hasLoggedInMarker(resp.Body) {
+	// 4. 页面明确展示可见登录表单或登录提示且无已登录标识
+	if (hasPwdForm || containsAny(rawLower, defaultLoginKeywords)) && !loggedIn {
 		res.Status = StatusCookieExpired
 		res.Message = "Cookie 已失效（站点返回登录页，请更新站点 Cookie）"
 		return res, true
@@ -800,8 +816,9 @@ func (e *SignEngine) handleSignEndpointResponse(
 		return r, false
 	}
 
-	doc := parseHTMLDocument(resp.Body)
-	plainText := stripHTMLToText(resp.Body)
+	body := decodeResponseBody(resp.Body, resp.ContentType)
+	doc := parseHTMLDocument(body)
+	plainText := extractVisibleHTMLText(body)
 	targetForm := selectSignForm(doc.Forms, pagePath)
 
 	// 强制验证码前置闸门（严禁提交任何含图形/人机验证码的表单）
@@ -945,39 +962,47 @@ func classifySignResponse(base SiteSignResult, strategy string, resp *pluginsdk.
 	res.Strategy = strategy
 	res.HTTPStatus = resp.StatusCode
 
-	rawLower := strings.ToLower(resp.Body)
-	plainText := stripHTMLToText(resp.Body)
+	body := decodeResponseBody(resp.Body, resp.ContentType)
+	decodedResp := resp
+	if body != resp.Body {
+		cp := *resp
+		cp.Body = body
+		decodedResp = &cp
+	}
+
+	rawLower := strings.ToLower(body)
+	plainText := extractVisibleHTMLText(body)
 	plainLower := strings.ToLower(plainText)
 
 	// 1. 检测 Cloudflare 质询
-	if (resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusServiceUnavailable) &&
+	if (decodedResp.StatusCode == http.StatusForbidden || decodedResp.StatusCode == http.StatusServiceUnavailable) &&
 		containsAny(rawLower, defaultCFKeywords) {
 		res.Status = StatusCloudflare
-		res.Message = fmt.Sprintf("命中 Cloudflare 人机质询（HTTP %d）", resp.StatusCode)
+		res.Message = fmt.Sprintf("命中 Cloudflare 人机质询（HTTP %d）", decodedResp.StatusCode)
 		return res
 	}
 
 	// 2. 检测重定向至登录页或 401 未授权
-	if resp.StatusCode == http.StatusUnauthorized || isLoginRedirectURL(resp.FinalURL) {
+	if decodedResp.StatusCode == http.StatusUnauthorized || isLoginRedirectURL(decodedResp.FinalURL) {
 		res.Status = StatusCookieExpired
 		res.Message = "Cookie 已失效（站点重定向至登录页或返回未授权）"
 		return res
 	}
 
 	// 3. 优先识别现代/API 站点的 JSON 语义响应
-	if jsonRes, ok := classifyJSONSignResponse(base, strategy, resp, custom); ok {
+	if jsonRes, ok := classifyJSONSignResponse(base, strategy, decodedResp, custom); ok {
 		return jsonRes
 	}
 
 	// 4. 自定义失败关键词优先判定
-	if custom != nil && len(custom.FailKeywords) > 0 && containsAnyCaseInsensitive(plainText, resp.Body, custom.FailKeywords) {
+	if custom != nil && len(custom.FailKeywords) > 0 && containsAnyCaseInsensitive(plainText, body, custom.FailKeywords) {
 		res.Status = StatusFailed
 		res.Message = "响应命中自定义失败关键字"
 		return res
 	}
 
 	// 5. 判定今日已签到（先于首次签到判断，避免重复签到页面含“签到”二字误判）
-	if custom != nil && len(custom.AlreadyKeywords) > 0 && containsAnyCaseInsensitive(plainText, resp.Body, custom.AlreadyKeywords) {
+	if custom != nil && len(custom.AlreadyKeywords) > 0 && containsAnyCaseInsensitive(plainText, body, custom.AlreadyKeywords) {
 		res.Status = StatusAlready
 		res.StreakDays, res.BonusText = extractSignRewards(plainText)
 		res.Message = formatSignDetail("今日已签到", res.StreakDays, res.BonusText)
@@ -991,23 +1016,28 @@ func classifySignResponse(base SiteSignResult, strategy string, resp *pluginsdk.
 	}
 
 	// 6. 检测图形/人机验证码（严禁自动求解，命中即安全中止）
-	if resp.StatusCode >= 200 && resp.StatusCode < 500 {
-		doc := parseHTMLDocument(resp.Body)
-		if isCaptcha, _ := detectCaptchaChallenge(resp, doc, nil, plainText); isCaptcha {
+	if decodedResp.StatusCode >= 200 && decodedResp.StatusCode < 500 {
+		doc := parseHTMLDocument(body)
+		if isCaptcha, _ := detectCaptchaChallenge(decodedResp, doc, nil, plainText); isCaptcha {
 			res.Status = StatusCaptchaRequired
 			res.Message = captchaRequiredMessage()
 			return res
 		}
 	}
 
-	// 7. 判定首次签到成功
-	if custom != nil && len(custom.SuccessKeywords) > 0 && containsAnyCaseInsensitive(plainText, resp.Body, custom.SuccessKeywords) {
+	// 7. 判定首次签到成功（自定义关键字优先；默认关键字前先拦截可见明确否定文案防止假阳性）
+	if custom != nil && len(custom.SuccessKeywords) > 0 && containsAnyCaseInsensitive(plainText, body, custom.SuccessKeywords) {
 		res.Status = StatusSigned
 		res.StreakDays, res.BonusText = extractSignRewards(plainText)
 		res.Message = formatSignDetail("签到成功", res.StreakDays, res.BonusText)
 		return res
 	}
-	if resp.StatusCode >= 200 && resp.StatusCode < 300 && containsAny(plainLower, defaultSignedKeywords) {
+	if containsAny(plainLower, defaultNegativeSignKeywords) {
+		res.Status = StatusFailed
+		res.Message = "站点页面提示签到失败或尚未完成签到"
+		return res
+	}
+	if decodedResp.StatusCode >= 200 && decodedResp.StatusCode < 300 && containsAny(plainLower, defaultSignedKeywords) {
 		res.Status = StatusSigned
 		res.StreakDays, res.BonusText = extractSignRewards(plainText)
 		res.Message = formatSignDetail("签到成功", res.StreakDays, res.BonusText)
@@ -1015,15 +1045,15 @@ func classifySignResponse(base SiteSignResult, strategy string, resp *pluginsdk.
 	}
 
 	// 8. 页面明确展示登录表单且不含已登录标识 -> 判定 Cookie 失效
-	if containsAny(rawLower, defaultLoginKeywords) && !hasLoggedInMarker(resp.Body) {
+	if (hasVisiblePasswordInput(body) || containsAny(rawLower, defaultLoginKeywords)) && !hasLoggedInMarker(body) {
 		res.Status = StatusCookieExpired
 		res.Message = "Cookie 已失效（站点返回登录页，请更新站点 Cookie）"
 		return res
 	}
 
-	if resp.StatusCode >= 400 {
+	if decodedResp.StatusCode >= 400 {
 		res.Status = StatusFailed
-		res.Message = fmt.Sprintf("站点返回 HTTP %d", resp.StatusCode)
+		res.Message = fmt.Sprintf("站点返回 HTTP %d", decodedResp.StatusCode)
 		return res
 	}
 
@@ -1045,12 +1075,18 @@ func extractSignRewards(plain string) (streak int, bonus string) {
 		if v, err := strconv.Atoi(m[1]); err == nil && v > 0 && v < 100000 {
 			streak = v
 		}
+	} else if m := reStreakDaysEN.FindStringSubmatch(plain); len(m) == 2 {
+		if v, err := strconv.Atoi(m[1]); err == nil && v > 0 && v < 100000 {
+			streak = v
+		}
 	}
 	if m := reBonusGain.FindStringSubmatch(plain); len(m) >= 2 {
 		bonus = strings.TrimSpace(m[0])
 		if len(bonus) > 48 {
 			bonus = "+" + m[1]
 		}
+	} else if m := reBonusGainEN.FindStringSubmatch(plain); len(m) >= 2 {
+		bonus = fmt.Sprintf("+%s bonus", m[1])
 	}
 	return streak, bonus
 }
@@ -1082,7 +1118,10 @@ func isLoginRedirectURL(rawURL string) bool {
 
 func hasLoggedInMarker(raw string) bool {
 	lower := strings.ToLower(raw)
-	return containsAny(lower, defaultLoggedInMarkers)
+	if containsAny(lower, defaultLoggedInMarkers) {
+		return true
+	}
+	return hasVisibleLogoutControl(raw)
 }
 
 func containsAny(haystackLower string, needles []string) bool {

@@ -1,8 +1,10 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"strings"
 	"sync"
@@ -10,6 +12,8 @@ import (
 	"time"
 
 	"github.com/4Nest/moviepilot-neo-go/pkg/pluginsdk"
+	"golang.org/x/text/encoding/simplifiedchinese"
+	"golang.org/x/text/transform"
 )
 
 type fakeSiteFetcher struct {
@@ -997,5 +1001,88 @@ func TestV120HomeDiscoveryCSRFJSONAndCustomFormRule(t *testing.T) {
 	_, notifyBody := buildNotifyText(sum)
 	if !strings.Contains(notifyBody, "需验证码 1") || !strings.Contains(notifyBody, "[需验证码]") {
 		t.Fatalf("汇总通知未包含需验证码统计与分组: %q", notifyBody)
+	}
+}
+
+func TestVisibleHTMLSanitizationMultilingualAndGBKDecode(t *testing.T) {
+	// 1. 隐藏模板 / display:none / 注释中的成功文案严禁造成假阳性签到成功
+	hiddenSuccessHTML := `<html><head><title>签到成功</title></head><body>
+		<!-- 今日已签到 -->
+		<template><div>签到成功，连续签到 99 天</div></template>
+		<div style="display:none">本次签到获得 50 魔力值</div>
+		<div aria-hidden="true">打卡成功</div>
+		<p>欢迎访问站点，暂未执行签到</p>
+	</body></html>`
+	resHidden := classifySignResponse(SiteSignResult{SiteID: 401, SiteName: "HiddenMock", Domain: "hidden.example.com"}, "probe:/attendance.php", &pluginsdk.SiteFetchResponse{
+		StatusCode: http.StatusOK,
+		Body:       hiddenSuccessHTML,
+	}, nil)
+	if resHidden.Status != StatusFailed {
+		t.Fatalf("隐藏模板/注释中的成功文案不应被误判为成功: %+v", resHidden)
+	}
+
+	// 2. 显式否定提示拦截：避免“签到失败，未获得签到奖励”误命中“签到奖励”
+	negHTML := `<html><body><div class="alert">签到失败，今日未获得签到奖励</div></body></html>`
+	resNeg := classifySignResponse(SiteSignResult{SiteID: 402, SiteName: "NegMock", Domain: "neg.example.com"}, "probe:/attendance.php", &pluginsdk.SiteFetchResponse{
+		StatusCode: http.StatusOK,
+		Body:       negHTML,
+	}, nil)
+	if resNeg.Status != StatusFailed {
+		t.Fatalf("显式否定提示必须判为失败而非误判成功: %+v", resNeg)
+	}
+
+	// 3. 英文 NexusPHP 首次签到与已签区分 + 连续天数/魔力提取
+	enFirst := classifySignResponse(SiteSignResult{SiteID: 403, SiteName: "EnFirst", Domain: "en1.example.com"}, "probe:/attendance.php", &pluginsdk.SiteFetchResponse{
+		StatusCode: http.StatusOK,
+		Body:       `<html><body><p>You have already attended 12 days, Continuous 5 days, this time you will get 50 bonus.</p></body></html>`,
+	}, nil)
+	if enFirst.Status != StatusSigned || enFirst.StreakDays != 5 || !strings.Contains(enFirst.BonusText, "50") {
+		t.Fatalf("英文首次签到及奖励提取失败: %+v", enFirst)
+	}
+
+	enAlready := classifySignResponse(SiteSignResult{SiteID: 404, SiteName: "EnAlready", Domain: "en2.example.com"}, "probe:/attendance.php", &pluginsdk.SiteFetchResponse{
+		StatusCode: http.StatusOK,
+		Body:       `<html><body><p>You have already attend, no refresh please.</p></body></html>`,
+	}, nil)
+	if enAlready.Status != StatusAlready {
+		t.Fatalf("英文今日已签识别失败: %+v", enAlready)
+	}
+
+	// 4. 繁体中文签到成功与连续天数/魔力提取
+	tcSigned := classifySignResponse(SiteSignResult{SiteID: 405, SiteName: "TcMock", Domain: "tc.example.com"}, "probe:/attendance.php", &pluginsdk.SiteFetchResponse{
+		StatusCode: http.StatusOK,
+		Body:       `<html><body><div>簽到成功！連續簽到 18 天，本次簽到獲得 30 點魔力值</div></body></html>`,
+	}, nil)
+	if tcSigned.Status != StatusSigned || tcSigned.StreakDays != 18 || !strings.Contains(tcSigned.BonusText, "30") {
+		t.Fatalf("繁体签到及奖励提取失败: %+v", tcSigned)
+	}
+
+	// 5. GBK 编码响应自动转码解码
+	gbkRaw, err := io.ReadAll(transform.NewReader(
+		bytes.NewReader([]byte(`<html><head><meta charset="gbk"></head><body><div>签到成功，连续签到 9 天，获得 20 魔力值</div></body></html>`)),
+		simplifiedchinese.GBK.NewEncoder(),
+	))
+	if err != nil {
+		t.Fatalf("构造 GBK 样本失败: %v", err)
+	}
+	resGBK := classifySignResponse(SiteSignResult{SiteID: 406, SiteName: "GBKMock", Domain: "gbk.example.com"}, "probe:/attendance.php", &pluginsdk.SiteFetchResponse{
+		StatusCode:  http.StatusOK,
+		ContentType: "text/html; charset=gbk",
+		Body:        string(gbkRaw),
+	}, nil)
+	if resGBK.Status != StatusSigned || resGBK.StreakDays != 9 || !strings.Contains(resGBK.BonusText, "20") {
+		t.Fatalf("GBK 编码响应自动解码并识别失败: %+v", resGBK)
+	}
+
+	// 6. 模拟登录可见退出控件识别 & 隐藏密码框防误判
+	loginWithHiddenPwd, _ := classifyLoginResponse(SiteSignResult{SiteID: 407, SiteName: "SpaMock", Domain: "spa.example.com"}, "login:/", &pluginsdk.SiteFetchResponse{
+		StatusCode: http.StatusOK,
+		Body: `<html><body>
+			<nav><button type="button" onclick="doSignout()">退出登錄</button></nav>
+			<template><form><input type="password" name="pwd"/></form></template>
+		</body></html>`,
+	})
+	if loginWithHiddenPwd.Status != StatusLoggedIn {
+		t.Fatalf("含可见退出按钮且密码框在隐藏 template 内应判为已登录: %+v", loginWithHiddenPwd)
 	}
 }

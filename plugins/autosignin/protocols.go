@@ -1,16 +1,23 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/4Nest/moviepilot-neo-go/pkg/pluginsdk"
 	xhtml "golang.org/x/net/html"
+	"golang.org/x/text/encoding/simplifiedchinese"
+	"golang.org/x/text/encoding/traditionalchinese"
+	"golang.org/x/text/transform"
 )
 
 type htmlFormInput struct {
@@ -115,7 +122,190 @@ var (
 		"login", "takelogin", "logout", "register", "signup", "faq", "rules",
 		"forum", "torrents", "details", "download", "recover", "reset", "rss",
 	}
+	reHiddenStyle = regexp.MustCompile(`(?i)(?:display\s*:\s*none|visibility\s*:\s*hidden)`)
+	reCharsetHint = regexp.MustCompile(`(?i)charset\s*=\s*["']?([a-z0-9_-]+)`)
+	reLogoutAttr  = regexp.MustCompile(`(?i)\b(?:logout|logoff|signout)\b`)
 )
+
+// decodeResponseBody 对非 UTF-8 的老旧站点页面（如 GBK / GB2312 / GB18030 / Big5）执行安全转码。
+// 若响应本身已是合法 UTF-8，直接原样返回，避免二次误解码。
+func decodeResponseBody(body, contentType string) string {
+	if body == "" || utf8.ValidString(body) {
+		return body
+	}
+	charset := detectCharsetHint(contentType, body)
+	var decoder transform.Transformer
+	switch charset {
+	case "big5", "big5-hkscs", "csbig5":
+		decoder = traditionalchinese.Big5.NewDecoder()
+	default:
+		// 默认回退 GB18030（超集兼容 GBK / GB2312）
+		decoder = simplifiedchinese.GB18030.NewDecoder()
+	}
+	out, err := io.ReadAll(transform.NewReader(bytes.NewReader([]byte(body)), decoder))
+	if err == nil && len(out) > 0 && utf8.Valid(out) {
+		return string(out)
+	}
+	return body
+}
+
+func detectCharsetHint(contentType, body string) string {
+	if m := reCharsetHint.FindStringSubmatch(contentType); len(m) == 2 {
+		return strings.ToLower(strings.TrimSpace(m[1]))
+	}
+	head := body
+	if len(head) > 2048 {
+		head = head[:2048]
+	}
+	if m := reCharsetHint.FindStringSubmatch(head); len(m) == 2 {
+		return strings.ToLower(strings.TrimSpace(m[1]))
+	}
+	return ""
+}
+
+func isHiddenElement(n *xhtml.Node) bool {
+	if n == nil || n.Type != xhtml.ElementNode {
+		return false
+	}
+	tag := strings.ToLower(n.Data)
+	if tag == "head" || tag == "script" || tag == "style" || tag == "template" || tag == "noscript" || tag == "textarea" {
+		return true
+	}
+	if hasAttr(n, "hidden") {
+		return true
+	}
+	if strings.EqualFold(strings.TrimSpace(getAttr(n, "aria-hidden")), "true") {
+		return true
+	}
+	if tag == "input" && strings.EqualFold(strings.TrimSpace(getAttr(n, "type")), "hidden") {
+		return true
+	}
+	if style := getAttr(n, "style"); style != "" && reHiddenStyle.MatchString(style) {
+		return true
+	}
+	return false
+}
+
+// extractVisibleHTMLText 仅提取可见 DOM 文本（剥离 head/script/style/template/noscript/textarea、注释与 hidden/display:none 子树），
+// 防止页面隐藏模板或注释中的成功文案造成假阳性签到误判。
+func extractVisibleHTMLText(raw string) string {
+	if strings.TrimSpace(raw) == "" {
+		return ""
+	}
+	root, err := xhtml.Parse(strings.NewReader(raw))
+	if err != nil || root == nil {
+		return stripHTMLToText(raw)
+	}
+	var b strings.Builder
+	var visit func(*xhtml.Node)
+	visit = func(cur *xhtml.Node) {
+		switch cur.Type {
+		case xhtml.CommentNode:
+			return
+		case xhtml.TextNode:
+			b.WriteString(cur.Data)
+			b.WriteByte(' ')
+			return
+		case xhtml.ElementNode:
+			if isHiddenElement(cur) {
+				return
+			}
+			tag := strings.ToLower(cur.Data)
+			if tag == "input" {
+				typ := strings.ToLower(strings.TrimSpace(getAttr(cur, "type")))
+				if typ == "button" || typ == "submit" {
+					if val := strings.TrimSpace(getAttr(cur, "value")); val != "" {
+						b.WriteString(val)
+						b.WriteByte(' ')
+					}
+				}
+			}
+		}
+		for c := cur.FirstChild; c != nil; c = c.NextSibling {
+			visit(c)
+		}
+	}
+	visit(root)
+	return collapseSpaces(b.String())
+}
+
+// hasVisiblePasswordInput 判断可见页面中是否实际渲染了密码输入框（排除隐藏登录弹层模板）。
+func hasVisiblePasswordInput(raw string) bool {
+	if strings.TrimSpace(raw) == "" {
+		return false
+	}
+	root, err := xhtml.Parse(strings.NewReader(raw))
+	if err != nil || root == nil {
+		return false
+	}
+	found := false
+	var visit func(*xhtml.Node)
+	visit = func(cur *xhtml.Node) {
+		if found {
+			return
+		}
+		if cur.Type == xhtml.ElementNode {
+			if isHiddenElement(cur) {
+				return
+			}
+			if strings.EqualFold(cur.Data, "input") &&
+				strings.EqualFold(strings.TrimSpace(getAttr(cur, "type")), "password") {
+				found = true
+				return
+			}
+		}
+		for c := cur.FirstChild; c != nil; c = c.NextSibling {
+			visit(c)
+		}
+	}
+	visit(root)
+	return found
+}
+
+// hasVisibleLogoutControl 检查可见页面中是否存在退出登录导航或按钮控件（纯通用特征）。
+func hasVisibleLogoutControl(raw string) bool {
+	if strings.TrimSpace(raw) == "" {
+		return false
+	}
+	root, err := xhtml.Parse(strings.NewReader(raw))
+	if err != nil || root == nil {
+		return false
+	}
+	found := false
+	var visit func(*xhtml.Node)
+	visit = func(cur *xhtml.Node) {
+		if found {
+			return
+		}
+		if cur.Type == xhtml.ElementNode {
+			if isHiddenElement(cur) {
+				return
+			}
+			tag := strings.ToLower(cur.Data)
+			if tag == "a" || tag == "button" || tag == "form" || strings.EqualFold(getAttr(cur, "role"), "button") {
+				for _, attr := range []string{"href", "action", "formaction", "data-url", "onclick"} {
+					if v := getAttr(cur, attr); v != "" && reLogoutAttr.MatchString(v) {
+						found = true
+						return
+					}
+				}
+				if tag != "form" {
+					label := strings.ToLower(strings.ReplaceAll(extractNodeText(cur), " ", ""))
+					switch label {
+					case "退出登录", "退出登錄", "登出", "logout", "signout":
+						found = true
+						return
+					}
+				}
+			}
+		}
+		for c := cur.FirstChild; c != nil; c = c.NextSibling {
+			visit(c)
+		}
+	}
+	visit(root)
+	return found
+}
 
 // parseHTMLDocument 使用标准 golang.org/x/net/html 一次性解析表单、链接、CSRF Meta 与验证码元素特征。
 func parseHTMLDocument(raw string) *parsedHTMLDoc {

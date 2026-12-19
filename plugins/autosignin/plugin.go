@@ -13,7 +13,7 @@ import (
 )
 
 const (
-	pluginVersion = "1.2.0"
+	pluginVersion = "1.2.1"
 
 	kvLatestResults       = "latest_results"
 	kvLatestActionResults = "latest_action_results"

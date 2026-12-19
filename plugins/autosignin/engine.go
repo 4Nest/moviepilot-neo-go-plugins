@@ -18,14 +18,15 @@ import (
 )
 
 const (
-	StatusSigned        = "signed"         // 首次签到成功
-	StatusAlready       = "already"        // 今日已签到
-	StatusLoggedIn      = "logged_in"      // 模拟登录成功（刷新活跃度且登录态有效）
-	StatusVisited       = "visited"        // 兼容旧版状态：首页访问保活成功
-	StatusCookieExpired = "cookie_expired" // Cookie 失效或跳回登录页
-	StatusCloudflare    = "cloudflare"     // 命中 Cloudflare 人机质询
-	StatusFailed        = "failed"         // 网络/服务端错误或无法识别
-	StatusSkipped       = "skipped"        // 已排除或今日已完成跳过
+	StatusSigned          = "signed"           // 首次签到成功
+	StatusAlready         = "already"          // 今日已签到
+	StatusLoggedIn        = "logged_in"        // 模拟登录成功（刷新活跃度且登录态有效）
+	StatusVisited         = "visited"          // 兼容旧版状态：首页访问保活成功
+	StatusCookieExpired   = "cookie_expired"   // Cookie 失效或跳回登录页
+	StatusCloudflare      = "cloudflare"       // 命中 Cloudflare 人机质询
+	StatusCaptchaRequired = "captcha_required" // 检测到图形/人机验证码，已安全中止（严禁自动求解）
+	StatusFailed          = "failed"           // 网络/服务端错误或无法识别
+	StatusSkipped         = "skipped"          // 已排除或今日已完成跳过
 )
 
 // SiteSignResult 记录单个站点一次签到或模拟登录的结果快照。
@@ -66,6 +67,7 @@ type SignRunSummary struct {
 	AlreadyCount  int              `json:"already_count"`
 	LoggedInCount int              `json:"logged_in_count,omitempty"`
 	VisitedCount  int              `json:"visited_count"`
+	CaptchaCount  int              `json:"captcha_count,omitempty"`
 	FailedCount   int              `json:"failed_count"`
 	ExpiredCount  int              `json:"expired_count"`
 	SkippedCount  int              `json:"skipped_count"`
@@ -94,9 +96,18 @@ var (
 	reTTGTs      = regexp.MustCompile(`signed_timestamp\s*[:=]\s*["']?(\d+)["']?`)
 	reTTGToken   = regexp.MustCompile(`signed_token\s*[:=]\s*["']([a-zA-Z0-9_-]+)["']`)
 
+	defaultStaticSignPaths = []string{
+		"/attendance.php",
+		"/showup.php",
+		"/signin.php",
+		"/sign_in.php",
+		"/signin",
+		"/attendance",
+	}
+
 	defaultAlreadyKeywords = []string{
 		"今日已签到", "今天已经签到", "您今天已经签到", "已经签到", "已签到",
-		"今日已打卡", "已经打卡", "请勿重复签到", "重复签到",
+		"今日已打卡", "已经打卡", "已经打过卡", "请勿重复签到", "重复签到",
 		"already signed", "already checked in", "you have already signed",
 	}
 	defaultSignedKeywords = []string{
@@ -111,7 +122,7 @@ var (
 	}
 	defaultLoggedInMarkers = []string{
 		"logout.php", "usercp.php", "userdetails.php", "mybonus.php",
-		"torrents.php", "messages.php",
+		"torrents.php", "messages.php", "/logout", "/profile",
 		"退出", "登出", "控制面板", "个人中心", "魔力值", "分享率", "做种",
 	}
 	defaultCFKeywords = []string{
@@ -389,6 +400,7 @@ func tallySummaryCounts(summary *SignRunSummary) {
 	summary.AlreadyCount = 0
 	summary.LoggedInCount = 0
 	summary.VisitedCount = 0
+	summary.CaptchaCount = 0
 	summary.FailedCount = 0
 	summary.ExpiredCount = 0
 	summary.SkippedCount = 0
@@ -402,6 +414,8 @@ func tallySummaryCounts(summary *SignRunSummary) {
 			summary.LoggedInCount++
 		case StatusVisited:
 			summary.VisitedCount++
+		case StatusCaptchaRequired:
+			summary.CaptchaCount++
 		case StatusCookieExpired:
 			summary.ExpiredCount++
 		case StatusSkipped:
@@ -424,8 +438,10 @@ func (e *SignEngine) SignOne(ctx context.Context, site pluginsdk.SiteSummary, cf
 			_ = e.sleepFn(ctx, time.Duration(attempt)*2*time.Second)
 		}
 		last = e.signOnce(ctx, site, cfg)
-		// 成功、已签、Cookie 失效、Cloudflare 质询、明确无签到入口均无需盲目重试
-		if last.Status != StatusFailed || last.Strategy == "signin:unsupported" {
+		// 成功、已签、Cookie 失效、Cloudflare 质询、图形验证码、无签到入口或高风险问答拦截均不重试
+		if last.Status != StatusFailed ||
+			last.Strategy == "signin:unsupported" ||
+			last.Strategy == "signin:quiz_blocked" {
 			return last
 		}
 	}
@@ -581,67 +597,49 @@ func (e *SignEngine) signOnce(ctx context.Context, site pluginsdk.SiteSummary, c
 		return res
 	}
 
-	// 1. 优先命中用户自定义站点规则
+	// 1. Layer 0：优先命中用户自定义站点规则（支持 direct 直接请求与 form 两步表单提交）
 	if rule := findCustomRule(site, cfg.CustomRules); rule != nil {
-		headers := buildSiteHeaders(site, rule.ContentType)
+		return finish(e.runCustomRule(ctx, site, cfg, baseRes, rule))
+	}
+
+	// 2. Layer 1：静态高通用端点探测（覆盖标准直签、两步式表单签到与常见独立签到路径）
+	visited := make(map[string]struct{}, len(defaultStaticSignPaths)+4)
+	for idx, path := range defaultStaticSignPaths {
+		visited[strings.ToLower(path)] = struct{}{}
+		strategy := "probe:" + path
+		if path == "/attendance.php" {
+			strategy = "nexusphp:/attendance.php"
+		} else if path == "/signin.php" || path == "/sign_in.php" {
+			strategy = "fallback:" + path
+		}
+
 		resp, err := e.fetcher.SiteFetch(ctx, pluginsdk.SiteFetchRequest{
 			SiteID:         site.ID,
-			Method:         rule.Method,
-			URL:            rule.Path,
-			Headers:        headers,
-			Body:           rule.Body,
-			TimeoutSeconds: cfg.TimeoutSec,
-		})
-		if err != nil {
-			baseRes.Status = StatusFailed
-			baseRes.Strategy = "custom:" + rule.Path
-			baseRes.Message = fmt.Sprintf("自定义签到请求失败: %v", err)
-			return finish(baseRes)
-		}
-		return finish(classifySignResponse(baseRes, "custom:"+rule.Path, resp, rule))
-	}
-
-	// 2. 尝试标准 NexusPHP 签到入口 /attendance.php
-	resp, err := e.fetcher.SiteFetch(ctx, pluginsdk.SiteFetchRequest{
-		SiteID:         site.ID,
-		Method:         http.MethodGet,
-		URL:            "/attendance.php",
-		Headers:        buildSiteHeaders(site, ""),
-		TimeoutSeconds: cfg.TimeoutSec,
-	})
-	if err != nil {
-		baseRes.Status = StatusFailed
-		baseRes.Strategy = "nexusphp:/attendance.php"
-		baseRes.Message = fmt.Sprintf("请求 /attendance.php 失败: %v", err)
-		return finish(baseRes)
-	}
-	if resp.StatusCode != http.StatusNotFound {
-		r := classifySignResponse(baseRes, "nexusphp:/attendance.php", resp, nil)
-		// 若 /attendance.php 200 但未命中明确签到文案，尝试 TTG/首页检测
-		if r.Status != StatusFailed {
-			return finish(r)
-		}
-	}
-
-	// 3. 回退常见独立签到路径 /signin.php -> /sign_in.php
-	for _, fallbackPath := range []string{"/signin.php", "/sign_in.php"} {
-		fbResp, fbErr := e.fetcher.SiteFetch(ctx, pluginsdk.SiteFetchRequest{
-			SiteID:         site.ID,
 			Method:         http.MethodGet,
-			URL:            fallbackPath,
+			URL:            path,
 			Headers:        buildSiteHeaders(site, ""),
 			TimeoutSeconds: cfg.TimeoutSec,
 		})
-		if fbErr != nil || fbResp == nil || fbResp.StatusCode == http.StatusNotFound {
+		if err != nil {
+			if idx == 0 {
+				// 首个默认入口遇网络错误直接交由外层退避重试
+				baseRes.Status = StatusFailed
+				baseRes.Strategy = strategy
+				baseRes.Message = fmt.Sprintf("请求 %s 失败: %v", path, err)
+				return finish(baseRes)
+			}
 			continue
 		}
-		r := classifySignResponse(baseRes, "fallback:"+fallbackPath, fbResp, nil)
-		if r.Status != StatusFailed {
-			return finish(r)
+		if resp == nil || resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusMethodNotAllowed {
+			continue
+		}
+
+		if res, handled := e.handleSignEndpointResponse(ctx, site, cfg, baseRes, path, resp, strategy, "", nil); handled {
+			return finish(res)
 		}
 	}
 
-	// 4. 探测首页：支持 TTG signed_timestamp/signed_token 自动 POST，或首页直接展示签到结果
+	// 3. Layer 2：复用 GET / 首页解析（TTG 隐藏表单 / 首页导航签到链接自动发现 / CSRF 缓存 / 已登录检测）
 	homeResp, homeErr := e.fetcher.SiteFetch(ctx, pluginsdk.SiteFetchRequest{
 		SiteID:         site.ID,
 		Method:         http.MethodGet,
@@ -681,6 +679,30 @@ func (e *SignEngine) signOnce(ctx context.Context, site pluginsdk.SiteSummary, c
 		homeRes.Status == StatusSigned || homeRes.Status == StatusAlready {
 		return finish(homeRes)
 	}
+
+	// 解析首页 DOM：缓存 CSRF Token 并发现同源签到入口（最多跟进 2 个未探高/中置信入口）
+	homeDoc := parseHTMLDocument(homeResp.Body)
+	discovered := discoverHomeSignEntries(homeResp.FinalURL, homeDoc, visited, 2)
+	for _, entryPath := range discovered {
+		visited[strings.ToLower(entryPath)] = struct{}{}
+		entryResp, entryErr := e.fetcher.SiteFetch(ctx, pluginsdk.SiteFetchRequest{
+			SiteID:         site.ID,
+			Method:         http.MethodGet,
+			URL:            entryPath,
+			Headers:        buildSiteHeaders(site, ""),
+			TimeoutSeconds: cfg.TimeoutSec,
+		})
+		if entryErr != nil || entryResp == nil || entryResp.StatusCode == http.StatusNotFound {
+			continue
+		}
+		if res, handled := e.handleSignEndpointResponse(
+			ctx, site, cfg, baseRes, entryPath, entryResp,
+			"discover:"+entryPath, homeDoc.CSRFToken, nil,
+		); handled {
+			return finish(res)
+		}
+	}
+
 	if homeResp.StatusCode >= 200 && homeResp.StatusCode < 300 && hasLoggedInMarker(homeResp.Body) {
 		homeRes.Status = StatusFailed
 		homeRes.Strategy = "signin:unsupported"
@@ -695,17 +717,221 @@ func (e *SignEngine) signOnce(ctx context.Context, site pluginsdk.SiteSummary, c
 	return finish(homeRes)
 }
 
+func (e *SignEngine) runCustomRule(
+	ctx context.Context,
+	site pluginsdk.SiteSummary,
+	cfg AutoSignInConfig,
+	baseRes SiteSignResult,
+	rule *CustomSiteRule,
+) SiteSignResult {
+	stepMode := strings.ToLower(strings.TrimSpace(rule.StepMode))
+	if stepMode == "" {
+		stepMode = StepModeDirect
+	}
+
+	if stepMode == StepModeForm {
+		headers := buildSiteHeadersWithExtras(site, "", "", rule.Headers)
+		pageResp, err := e.fetcher.SiteFetch(ctx, pluginsdk.SiteFetchRequest{
+			SiteID:         site.ID,
+			Method:         http.MethodGet,
+			URL:            rule.Path,
+			Headers:        headers,
+			TimeoutSeconds: cfg.TimeoutSec,
+		})
+		if err != nil {
+			baseRes.Status = StatusFailed
+			baseRes.Strategy = "custom:form:" + rule.Path
+			baseRes.Message = fmt.Sprintf("自定义表单签到访问 %s 失败: %v", rule.Path, err)
+			return baseRes
+		}
+		if res, handled := e.handleSignEndpointResponse(ctx, site, cfg, baseRes, rule.Path, pageResp, "custom:"+rule.Path, "", rule); handled {
+			return res
+		}
+		res := classifySignResponse(baseRes, "custom:form:"+rule.Path, pageResp, rule)
+		if res.Status == StatusFailed && res.Message == "未匹配到明确的签到成功或已签反馈" {
+			res.Message = fmt.Sprintf("自定义表单路径 %s 未发现可安全提交的签到表单", rule.Path)
+		}
+		return res
+	}
+
+	headers := buildSiteHeadersWithExtras(site, rule.ContentType, "", rule.Headers)
+	resp, err := e.fetcher.SiteFetch(ctx, pluginsdk.SiteFetchRequest{
+		SiteID:         site.ID,
+		Method:         rule.Method,
+		URL:            rule.Path,
+		Headers:        headers,
+		Body:           rule.Body,
+		TimeoutSeconds: cfg.TimeoutSec,
+	})
+	if err != nil {
+		baseRes.Status = StatusFailed
+		baseRes.Strategy = "custom:" + rule.Path
+		baseRes.Message = fmt.Sprintf("自定义签到请求失败: %v", err)
+		return baseRes
+	}
+	return classifySignResponse(baseRes, "custom:"+rule.Path, resp, rule)
+}
+
+// handleSignEndpointResponse 统一处理单个签到端点响应：
+// 1) 直判终态（含 JSON、CF、Cookie 失效、已签、首次签、验证码）；
+// 2) 若为 2xx HTML 且未判终态，解析 DOM 执行验证码前置闸门与两步式安全表单提交。
+func (e *SignEngine) handleSignEndpointResponse(
+	ctx context.Context,
+	site pluginsdk.SiteSummary,
+	cfg AutoSignInConfig,
+	baseRes SiteSignResult,
+	pagePath string,
+	resp *pluginsdk.SiteFetchResponse,
+	strategy string,
+	fallbackCSRF string,
+	customRule *CustomSiteRule,
+) (SiteSignResult, bool) {
+	if resp == nil {
+		return baseRes, false
+	}
+
+	r := classifySignResponse(baseRes, strategy, resp, customRule)
+	if isTerminalSignStatus(r.Status) {
+		return r, true
+	}
+
+	// 仅在 2xx 非 JSON 响应上尝试 HTML 表单解析与验证码深度检测
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 || isLikelyJSONResponse(resp) {
+		return r, false
+	}
+
+	doc := parseHTMLDocument(resp.Body)
+	plainText := stripHTMLToText(resp.Body)
+	targetForm := selectSignForm(doc.Forms, pagePath)
+
+	// 强制验证码前置闸门（严禁提交任何含图形/人机验证码的表单）
+	if isCaptcha, _ := detectCaptchaChallenge(resp, doc, targetForm, plainText); isCaptcha {
+		capRes := baseRes
+		capRes.Action = ActionSignIn
+		capRes.Status = StatusCaptchaRequired
+		capRes.Strategy = "captcha:" + pagePath
+		capRes.HTTPStatus = resp.StatusCode
+		capRes.Message = captchaRequiredMessage()
+		return capRes, true
+	}
+
+	if targetForm == nil {
+		return r, false
+	}
+
+	formValues, blockReason, ok := buildSafeFormSubmission(targetForm, plainText)
+	if !ok {
+		blocked := baseRes
+		blocked.Action = ActionSignIn
+		blocked.Status = StatusFailed
+		blocked.Strategy = "signin:quiz_blocked"
+		blocked.HTTPStatus = resp.StatusCode
+		blocked.Message = blockReason
+		return blocked, true
+	}
+
+	submitPath, sameOrigin := resolveSameOriginFormAction(resp.FinalURL, pagePath, targetForm.Action)
+	if !sameOrigin {
+		return r, false
+	}
+
+	csrfToken := doc.CSRFToken
+	if csrfToken == "" {
+		csrfToken = fallbackCSRF
+	}
+
+	var extraHeaders map[string]string
+	if customRule != nil && len(customRule.Headers) > 0 {
+		extraHeaders = make(map[string]string, len(customRule.Headers)+1)
+		for k, v := range customRule.Headers {
+			extraHeaders[k] = v
+		}
+	}
+	if csrfToken != "" {
+		if extraHeaders == nil {
+			extraHeaders = map[string]string{}
+		}
+		if _, exists := extraHeaders["X-CSRF-TOKEN"]; !exists {
+			extraHeaders["X-CSRF-TOKEN"] = csrfToken
+		}
+	}
+
+	method := targetForm.Method
+	reqURL := submitPath
+	reqBody := ""
+	contentType := ""
+	if method == http.MethodPost {
+		contentType = "application/x-www-form-urlencoded"
+		reqBody = formValues.Encode()
+	} else {
+		method = http.MethodGet
+		if encoded := formValues.Encode(); encoded != "" {
+			if strings.Contains(reqURL, "?") {
+				reqURL += "&" + encoded
+			} else {
+				reqURL += "?" + encoded
+			}
+		}
+	}
+
+	submitHeaders := buildSiteHeadersWithExtras(site, contentType, pagePath, extraHeaders)
+	submitResp, submitErr := e.fetcher.SiteFetch(ctx, pluginsdk.SiteFetchRequest{
+		SiteID:         site.ID,
+		Method:         method,
+		URL:            reqURL,
+		Headers:        submitHeaders,
+		Body:           reqBody,
+		TimeoutSeconds: cfg.TimeoutSec,
+	})
+	if submitErr != nil {
+		failRes := baseRes
+		failRes.Status = StatusFailed
+		failRes.Strategy = "form:" + submitPath
+		failRes.Message = fmt.Sprintf("提交签到表单 %s 失败: %v", submitPath, submitErr)
+		return failRes, true
+	}
+	return classifySignResponse(baseRes, "form:"+submitPath, submitResp, customRule), true
+}
+
+func isTerminalSignStatus(st string) bool {
+	return st == StatusSigned || st == StatusAlready ||
+		st == StatusCookieExpired || st == StatusCloudflare ||
+		st == StatusCaptchaRequired
+}
+
+func isLikelyJSONResponse(resp *pluginsdk.SiteFetchResponse) bool {
+	if resp == nil {
+		return false
+	}
+	if strings.Contains(strings.ToLower(resp.ContentType), "application/json") {
+		return true
+	}
+	return strings.HasPrefix(strings.TrimSpace(resp.Body), "{")
+}
+
 func buildSiteHeaders(site pluginsdk.SiteSummary, contentType string) map[string]string {
+	return buildSiteHeadersWithExtras(site, contentType, "", nil)
+}
+
+func buildSiteHeadersWithExtras(site pluginsdk.SiteSummary, contentType string, refererPath string, extras map[string]string) map[string]string {
 	h := map[string]string{
 		"Accept":          "text/html,application/xhtml+xml,application/xml;q=0.9,application/json;q=0.8,*/*;q=0.7",
 		"Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
 	}
 	if d := strings.TrimSpace(site.Domain); d != "" {
-		if strings.Contains(d, "://") {
-			h["Referer"] = strings.TrimRight(d, "/") + "/"
-		} else {
-			h["Referer"] = "https://" + strings.TrimRight(d, "/") + "/"
+		base := d
+		if !strings.Contains(base, "://") {
+			base = "https://" + base
 		}
+		base = strings.TrimRight(base, "/")
+		if strings.HasPrefix(refererPath, "/") {
+			h["Referer"] = base + refererPath
+		} else {
+			h["Referer"] = base + "/"
+		}
+	}
+	for k, v := range sanitizeCustomRuleHeaders(extras) {
+		h[k] = v
 	}
 	if contentType != "" {
 		h["Content-Type"] = contentType
@@ -738,14 +964,19 @@ func classifySignResponse(base SiteSignResult, strategy string, resp *pluginsdk.
 		return res
 	}
 
-	// 3. 自定义失败关键词优先判定
+	// 3. 优先识别现代/API 站点的 JSON 语义响应
+	if jsonRes, ok := classifyJSONSignResponse(base, strategy, resp, custom); ok {
+		return jsonRes
+	}
+
+	// 4. 自定义失败关键词优先判定
 	if custom != nil && len(custom.FailKeywords) > 0 && containsAnyCaseInsensitive(plainText, resp.Body, custom.FailKeywords) {
 		res.Status = StatusFailed
 		res.Message = "响应命中自定义失败关键字"
 		return res
 	}
 
-	// 4. 判定今日已签到（先于首次签到判断，避免重复签到页面含“签到”二字误判）
+	// 5. 判定今日已签到（先于首次签到判断，避免重复签到页面含“签到”二字误判）
 	if custom != nil && len(custom.AlreadyKeywords) > 0 && containsAnyCaseInsensitive(plainText, resp.Body, custom.AlreadyKeywords) {
 		res.Status = StatusAlready
 		res.StreakDays, res.BonusText = extractSignRewards(plainText)
@@ -759,7 +990,17 @@ func classifySignResponse(base SiteSignResult, strategy string, resp *pluginsdk.
 		return res
 	}
 
-	// 5. 判定首次签到成功
+	// 6. 检测图形/人机验证码（严禁自动求解，命中即安全中止）
+	if resp.StatusCode >= 200 && resp.StatusCode < 500 {
+		doc := parseHTMLDocument(resp.Body)
+		if isCaptcha, _ := detectCaptchaChallenge(resp, doc, nil, plainText); isCaptcha {
+			res.Status = StatusCaptchaRequired
+			res.Message = captchaRequiredMessage()
+			return res
+		}
+	}
+
+	// 7. 判定首次签到成功
 	if custom != nil && len(custom.SuccessKeywords) > 0 && containsAnyCaseInsensitive(plainText, resp.Body, custom.SuccessKeywords) {
 		res.Status = StatusSigned
 		res.StreakDays, res.BonusText = extractSignRewards(plainText)
@@ -773,7 +1014,7 @@ func classifySignResponse(base SiteSignResult, strategy string, resp *pluginsdk.
 		return res
 	}
 
-	// 6. 页面明确展示登录表单且不含已登录标识 -> 判定 Cookie 失效
+	// 8. 页面明确展示登录表单且不含已登录标识 -> 判定 Cookie 失效
 	if containsAny(rawLower, defaultLoginKeywords) && !hasLoggedInMarker(resp.Body) {
 		res.Status = StatusCookieExpired
 		res.Message = "Cookie 已失效（站点返回登录页，请更新站点 Cookie）"
@@ -870,7 +1111,7 @@ func isSuccessStatus(st string) bool {
 }
 
 func isFailureStatus(st string) bool {
-	return st == StatusCookieExpired || st == StatusCloudflare || st == StatusFailed
+	return st == StatusCookieExpired || st == StatusCloudflare || st == StatusCaptchaRequired || st == StatusFailed
 }
 
 func actionDisplayName(act string) string {
@@ -892,27 +1133,33 @@ func inferResultAction(r SiteSignResult) string {
 
 func buildNotifyText(summary *SignRunSummary) (string, string) {
 	okTotal := summary.SignedCount + summary.AlreadyCount + summary.LoggedInCount + summary.VisitedCount
-	failTotal := summary.FailedCount + summary.ExpiredCount
+	failTotal := summary.FailedCount + summary.ExpiredCount + summary.CaptchaCount
 	title := fmt.Sprintf("站点签到 / 保活汇总（正常 %d / 异常 %d）", okTotal, failTotal)
 	if failTotal == 0 {
 		title = fmt.Sprintf("站点签到 / 保活完成（%d 项正常）", okTotal)
 	}
 
 	var b strings.Builder
-	fmt.Fprintf(&b, "覆盖 %d 站（%d 项）：首次签到 %d · 今日已签 %d · 模拟登录 %d · 跳过 %d · Cookie 失效 %d · 失败 %d\n",
+	fmt.Fprintf(&b, "覆盖 %d 站（%d 项）：首次签到 %d · 今日已签 %d · 模拟登录 %d · 跳过 %d · 需验证码 %d · Cookie 失效 %d · 失败 %d\n",
 		summary.TotalSites,
 		len(summary.Results),
 		summary.SignedCount,
 		summary.AlreadyCount,
 		summary.LoggedInCount+summary.VisitedCount,
 		summary.SkippedCount,
+		summary.CaptchaCount,
 		summary.ExpiredCount,
 		summary.FailedCount,
 	)
 
-	// 优先列出异常条目，再列出今日新签成功与模拟登录成功条目
+	// 优先列出需验证码与异常条目，再列出今日新签成功与模拟登录成功条目
 	for _, r := range summary.Results {
-		if isFailureStatus(r.Status) {
+		if r.Status == StatusCaptchaRequired {
+			fmt.Fprintf(&b, "\n🔒 [需验证码] %s：%s", r.SiteName, r.Message)
+		}
+	}
+	for _, r := range summary.Results {
+		if isFailureStatus(r.Status) && r.Status != StatusCaptchaRequired {
 			fmt.Fprintf(&b, "\n❌ [%s] %s：%s", actionDisplayName(inferResultAction(r)), r.SiteName, r.Message)
 		}
 	}

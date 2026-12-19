@@ -3,9 +3,9 @@ runtime: binary
 id: AutoSignIn
 storage_namespace: AutoSignIn
 name: 站点自动签到
-version: 1.1.0
+version: 1.2.0
 min_core_version: "1.0.4"
-description: PT 站点每日自动签到与模拟登录保活助手：支持每站独立勾选「签到」与「模拟登录」双模式，通过宿主受控 SiteFetch 能力桥无缝复用主程序站点 Cookie、UA 与代理（凭据永不出宿主），支持 NexusPHP / TTG / 自定义规则签到、连续天数与魔力值提取、Cookie 失效告警与汇总通知。
+description: PT 站点每日自动签到与模拟登录保活助手：支持每站独立控制「签到」与「模拟登录」双模式，通过宿主受控 SiteFetch 能力桥无缝复用主程序站点 Cookie、UA 与代理（凭据永不出宿主），支持标准直签、两步表单签到、首页入口自动发现、JSON API 响应解析与自定义规则；遇到图形验证码自动安全中止并引导切换「模拟登录」保活。
 author: 4Nest
 author_url: https://github.com/4Nest/moviepilot-neo-go-plugins
 icon: icon.png

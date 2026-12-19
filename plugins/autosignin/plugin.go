@@ -13,7 +13,7 @@ import (
 )
 
 const (
-	pluginVersion = "1.1.0"
+	pluginVersion = "1.2.0"
 
 	kvLatestResults       = "latest_results"
 	kvLatestActionResults = "latest_action_results"
@@ -250,7 +250,7 @@ func (p *autoSignInPlugin) handleOverview(ctx context.Context) *pluginsdk.Action
 		today = engine.nowFn().Format("2006-01-02")
 	}
 
-	todayOK, todaySignInOK, todayLoginOK, todayFail := 0, 0, 0, 0
+	todayOK, todaySignInOK, todayLoginOK, todayFail, todayCaptcha := 0, 0, 0, 0, 0
 	targetedCount, signInEnabledCount, loginEnabledCount := 0, 0, 0
 
 	type siteRowView struct {
@@ -294,15 +294,19 @@ func (p *autoSignInPlugin) handleOverview(ctx context.Context) *pluginsdk.Action
 			loginPtr = &cp
 		}
 
-		// 今日统计：按站点计算今日正常与今日异常，同时统计分动作成功数
+		// 今日统计：按站点计算今日正常与今日异常，同时统计分动作成功与需验证码数量
 		siteHasTodayOK := false
 		siteHasTodayFail := false
+		siteHasTodayCaptcha := false
 		if signInPtr != nil && signInPtr.SignedDate == today {
 			if isSuccessStatus(signInPtr.Status) {
 				todaySignInOK++
 				siteHasTodayOK = true
 			} else if isFailureStatus(signInPtr.Status) {
 				siteHasTodayFail = true
+				if signInPtr.Status == StatusCaptchaRequired {
+					siteHasTodayCaptcha = true
+				}
 			}
 		}
 		if loginPtr != nil && loginPtr.SignedDate == today {
@@ -311,6 +315,9 @@ func (p *autoSignInPlugin) handleOverview(ctx context.Context) *pluginsdk.Action
 				siteHasTodayOK = true
 			} else if isFailureStatus(loginPtr.Status) {
 				siteHasTodayFail = true
+				if loginPtr.Status == StatusCaptchaRequired {
+					siteHasTodayCaptcha = true
+				}
 			}
 		}
 		// 兼容仅有旧版 latest 的记录
@@ -319,7 +326,13 @@ func (p *autoSignInPlugin) handleOverview(ctx context.Context) *pluginsdk.Action
 				siteHasTodayOK = true
 			} else if isFailureStatus(latestPtr.Status) {
 				siteHasTodayFail = true
+				if latestPtr.Status == StatusCaptchaRequired {
+					siteHasTodayCaptcha = true
+				}
 			}
+		}
+		if siteHasTodayCaptcha {
+			todayCaptcha++
 		}
 		if siteHasTodayFail {
 			todayFail++
@@ -353,6 +366,7 @@ func (p *autoSignInPlugin) handleOverview(ctx context.Context) *pluginsdk.Action
 			"today_signin_ok":      todaySignInOK,
 			"today_login_ok":       todayLoginOK,
 			"today_fail":           todayFail,
+			"today_captcha":        todayCaptcha,
 		},
 	})
 }
@@ -408,7 +422,7 @@ func (p *autoSignInPlugin) executeBatch(ctx context.Context, trigger string, mod
 	p.recordSummary(ctx, summary, cfg.CleanDays)
 
 	if cfg.Notify && host != nil && len(summary.Results) > 0 {
-		failTotal := summary.FailedCount + summary.ExpiredCount
+		failTotal := summary.FailedCount + summary.ExpiredCount + summary.CaptchaCount
 		if !cfg.NotifyOnFailureOnly || failTotal > 0 {
 			title, text := buildNotifyText(summary)
 			if _, nerr := host.SendMessage(ctx, pluginsdk.NotifyMessageRequest{
@@ -419,9 +433,9 @@ func (p *autoSignInPlugin) executeBatch(ctx context.Context, trigger string, mod
 			}
 		}
 	}
-	pluginsdk.LogInfo(fmt.Sprintf("站点任务完成 [%s/%s]: sites=%d tasks=%d signed=%d already=%d logged_in=%d expired=%d failed=%d skipped=%d",
+	pluginsdk.LogInfo(fmt.Sprintf("站点任务完成 [%s/%s]: sites=%d tasks=%d signed=%d already=%d logged_in=%d captcha=%d expired=%d failed=%d skipped=%d",
 		trigger, summary.Mode, summary.TotalSites, len(summary.Results), summary.SignedCount, summary.AlreadyCount,
-		summary.LoggedInCount, summary.ExpiredCount, summary.FailedCount, summary.SkippedCount))
+		summary.LoggedInCount, summary.CaptchaCount, summary.ExpiredCount, summary.FailedCount, summary.SkippedCount))
 	return summary, nil
 }
 

@@ -18,7 +18,12 @@ const (
 	RunModeSignIn = "signin" // 仅执行签到
 	RunModeLogin  = "login"  // 仅执行模拟登录
 
+	StepModeDirect = "direct" // 自定义规则直接请求目标路径
+	StepModeForm   = "form"   // 自定义规则先 GET 表单页再解析提交
+
 	CronJobDailySign = "daily_sign"
+
+	maxCustomRuleHeaders = 16
 )
 
 // SitePolicy 定义单个站点的独立执行策略（签到与模拟登录互不强绑）。
@@ -29,15 +34,17 @@ type SitePolicy struct {
 
 // CustomSiteRule 定义针对特殊站点的自定义签到规则（按 site_id 或 domain 匹配，仅用于签到动作）。
 type CustomSiteRule struct {
-	SiteID          int64    `json:"site_id,omitempty"`
-	Domain          string   `json:"domain,omitempty"`
-	Method          string   `json:"method,omitempty"` // GET | POST（默认 GET）
-	Path            string   `json:"path"`             // 相对路径，如 /attendance.php 或 /api/signin
-	Body            string   `json:"body,omitempty"`
-	ContentType     string   `json:"content_type,omitempty"`
-	SuccessKeywords []string `json:"success_keywords,omitempty"`
-	AlreadyKeywords []string `json:"already_keywords,omitempty"`
-	FailKeywords    []string `json:"fail_keywords,omitempty"`
+	SiteID          int64             `json:"site_id,omitempty"`
+	Domain          string            `json:"domain,omitempty"`
+	Method          string            `json:"method,omitempty"`    // GET | POST（默认 GET）
+	Path            string            `json:"path"`                // 相对路径，如 /attendance.php 或 /api/signin
+	StepMode        string            `json:"step_mode,omitempty"` // direct | form（默认 direct）
+	Headers         map[string]string `json:"headers,omitempty"`   // 可选非敏感请求头（自动过滤受保护头）
+	Body            string            `json:"body,omitempty"`
+	ContentType     string            `json:"content_type,omitempty"`
+	SuccessKeywords []string          `json:"success_keywords,omitempty"`
+	AlreadyKeywords []string          `json:"already_keywords,omitempty"`
+	FailKeywords    []string          `json:"fail_keywords,omitempty"`
 }
 
 // AutoSignInConfig 为站点自动签到插件持久化配置。
@@ -120,6 +127,43 @@ func normalizeRunMode(mode string, fallback string) (string, error) {
 	default:
 		return "", fmt.Errorf("不支持的执行模式: %q（仅支持 auto / signin / login）", mode)
 	}
+}
+
+func isProtectedHeaderKey(key string) bool {
+	kl := strings.ToLower(strings.TrimSpace(key))
+	if kl == "" {
+		return true
+	}
+	switch kl {
+	case "cookie", "user-agent", "host", "content-length", "authorization", "proxy-authorization", "set-cookie":
+		return true
+	}
+	return strings.HasPrefix(kl, "x-mp-")
+}
+
+func sanitizeCustomRuleHeaders(in map[string]string) map[string]string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(in))
+	for k, v := range in {
+		tk := strings.TrimSpace(k)
+		tv := strings.TrimSpace(v)
+		if tk == "" || tv == "" || isProtectedHeaderKey(tk) {
+			continue
+		}
+		if strings.ContainsAny(tk, "\r\n:") || strings.ContainsAny(tv, "\r\n") {
+			continue
+		}
+		out[tk] = tv
+		if len(out) >= maxCustomRuleHeaders {
+			break
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 func normalizeAndValidateConfig(in AutoSignInConfig) (AutoSignInConfig, error) {
@@ -215,6 +259,13 @@ func normalizeAndValidateConfig(in AutoSignInConfig) (AutoSignInConfig, error) {
 		if r.Method != "GET" && r.Method != "POST" {
 			return cfg, fmt.Errorf("自定义规则 #%d 方法仅支持 GET/POST，实际为 %q", i+1, r.Method)
 		}
+		r.StepMode = strings.ToLower(strings.TrimSpace(r.StepMode))
+		if r.StepMode == "" {
+			r.StepMode = StepModeDirect
+		}
+		if r.StepMode != StepModeDirect && r.StepMode != StepModeForm {
+			return cfg, fmt.Errorf("自定义规则 #%d 请求模式仅支持 direct/form，实际为 %q", i+1, r.StepMode)
+		}
 		if r.SiteID <= 0 && r.Domain == "" {
 			return cfg, fmt.Errorf("自定义规则 #%d 必须指定站点 ID 或域名", i+1)
 		}
@@ -224,6 +275,8 @@ func normalizeAndValidateConfig(in AutoSignInConfig) (AutoSignInConfig, error) {
 		if !strings.HasPrefix(r.Path, "/") {
 			return cfg, fmt.Errorf("自定义规则 #%d 签到路径必须以 / 开头（仅允许相对路径）", i+1)
 		}
+		r.ContentType = strings.TrimSpace(r.ContentType)
+		r.Headers = sanitizeCustomRuleHeaders(r.Headers)
 		r.SuccessKeywords = trimStringSlice(r.SuccessKeywords)
 		r.AlreadyKeywords = trimStringSlice(r.AlreadyKeywords)
 		r.FailKeywords = trimStringSlice(r.FailKeywords)

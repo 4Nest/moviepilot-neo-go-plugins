@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 )
 
@@ -10,10 +11,23 @@ const (
 	SiteModeInclude = "include"
 	SiteModeExclude = "exclude"
 
+	ActionSignIn = "signin" // 站点签到
+	ActionLogin  = "login"  // 模拟登录（仅刷新活跃度与校验登录态）
+
+	RunModeAuto   = "auto"   // 按站点已配置策略自动执行
+	RunModeSignIn = "signin" // 仅执行签到
+	RunModeLogin  = "login"  // 仅执行模拟登录
+
 	CronJobDailySign = "daily_sign"
 )
 
-// CustomSiteRule 定义针对特殊站点的自定义签到规则（按 site_id 或 domain 匹配）。
+// SitePolicy 定义单个站点的独立执行策略（签到与模拟登录互不强绑）。
+type SitePolicy struct {
+	SignIn bool `json:"signin"`
+	Login  bool `json:"login"`
+}
+
+// CustomSiteRule 定义针对特殊站点的自定义签到规则（按 site_id 或 domain 匹配，仅用于签到动作）。
 type CustomSiteRule struct {
 	SiteID          int64    `json:"site_id,omitempty"`
 	Domain          string   `json:"domain,omitempty"`
@@ -28,20 +42,21 @@ type CustomSiteRule struct {
 
 // AutoSignInConfig 为站点自动签到插件持久化配置。
 type AutoSignInConfig struct {
-	Enabled             bool             `json:"enabled"`
-	Cron                string           `json:"cron"`
-	Notify              bool             `json:"notify"`
-	NotifyOnFailureOnly bool             `json:"notify_on_failure_only"`
-	SkipSignedToday     bool             `json:"skip_signed_today"`
-	SiteMode            string           `json:"site_mode"`      // all | include | exclude
-	SelectedSites       []int64          `json:"selected_sites"` // 站点 ID 列表
-	RetryCount          int              `json:"retry_count"`
-	DelayMinSec         int              `json:"delay_min_sec"`
-	DelayMaxSec         int              `json:"delay_max_sec"`
-	Concurrency         int              `json:"concurrency"`
-	TimeoutSec          int              `json:"timeout_sec"`
-	CleanDays           int              `json:"clean_days"`
-	CustomRules         []CustomSiteRule `json:"custom_rules"`
+	Enabled             bool                  `json:"enabled"`
+	Cron                string                `json:"cron"`
+	Notify              bool                  `json:"notify"`
+	NotifyOnFailureOnly bool                  `json:"notify_on_failure_only"`
+	SkipSignedToday     bool                  `json:"skip_signed_today"`
+	SiteMode            string                `json:"site_mode"`               // all | include | exclude（未在 site_policies 显式配置时的默认策略，100% 兼容 v1.0.0）
+	SelectedSites       []int64               `json:"selected_sites"`          // 兼容 v1.0.0 的站点 ID 列表
+	SitePolicies        map[string]SitePolicy `json:"site_policies,omitempty"` // key 为正整数站点 ID 字符串，如 "12"
+	RetryCount          int                   `json:"retry_count"`
+	DelayMinSec         int                   `json:"delay_min_sec"`
+	DelayMaxSec         int                   `json:"delay_max_sec"`
+	Concurrency         int                   `json:"concurrency"`
+	TimeoutSec          int                   `json:"timeout_sec"`
+	CleanDays           int                   `json:"clean_days"`
+	CustomRules         []CustomSiteRule      `json:"custom_rules"`
 }
 
 func defaultConfig() AutoSignInConfig {
@@ -53,6 +68,7 @@ func defaultConfig() AutoSignInConfig {
 		SkipSignedToday:     true,
 		SiteMode:            SiteModeAll,
 		SelectedSites:       []int64{},
+		SitePolicies:        map[string]SitePolicy{},
 		RetryCount:          1,
 		DelayMinSec:         1,
 		DelayMaxSec:         4,
@@ -60,6 +76,49 @@ func defaultConfig() AutoSignInConfig {
 		TimeoutSec:          20,
 		CleanDays:           30,
 		CustomRules:         []CustomSiteRule{},
+	}
+}
+
+func sitePolicyKey(siteID int64) string {
+	return strconv.FormatInt(siteID, 10)
+}
+
+// resolveSitePolicy 解析单个站点生效的签到/模拟登录策略：
+// 1) 若 site_policies 中存在该站显式配置，优先按显式配置生效；
+// 2) 否则平滑回退到 v1.0.0 的 site_mode + selected_sites 默认勾选意图，确保旧配置零丢失。
+func resolveSitePolicy(siteID int64, cfg AutoSignInConfig) SitePolicy {
+	if len(cfg.SitePolicies) > 0 {
+		if p, ok := cfg.SitePolicies[sitePolicyKey(siteID)]; ok {
+			return p
+		}
+	}
+	inSelected := false
+	for _, id := range cfg.SelectedSites {
+		if id == siteID {
+			inSelected = true
+			break
+		}
+	}
+	switch cfg.SiteMode {
+	case SiteModeInclude:
+		return SitePolicy{SignIn: inSelected, Login: false}
+	case SiteModeExclude:
+		return SitePolicy{SignIn: !inSelected, Login: false}
+	default:
+		return SitePolicy{SignIn: true, Login: false}
+	}
+}
+
+func normalizeRunMode(mode string, fallback string) (string, error) {
+	m := strings.ToLower(strings.TrimSpace(mode))
+	if m == "" {
+		return fallback, nil
+	}
+	switch m {
+	case RunModeAuto, RunModeSignIn, RunModeLogin:
+		return m, nil
+	default:
+		return "", fmt.Errorf("不支持的执行模式: %q（仅支持 auto / signin / login）", mode)
 	}
 }
 
@@ -96,6 +155,17 @@ func normalizeAndValidateConfig(in AutoSignInConfig) (AutoSignInConfig, error) {
 		cleanSites = append(cleanSites, id)
 	}
 	cfg.SelectedSites = cleanSites
+
+	// 规范化站点独立策略映射，过滤非法 key
+	cleanPolicies := make(map[string]SitePolicy, len(cfg.SitePolicies))
+	for rawKey, policy := range cfg.SitePolicies {
+		id, err := strconv.ParseInt(strings.TrimSpace(rawKey), 10, 64)
+		if err != nil || id <= 0 {
+			continue
+		}
+		cleanPolicies[sitePolicyKey(id)] = policy
+	}
+	cfg.SitePolicies = cleanPolicies
 
 	if cfg.RetryCount < 0 {
 		cfg.RetryCount = 0

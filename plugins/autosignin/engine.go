@@ -20,18 +20,20 @@ import (
 const (
 	StatusSigned        = "signed"         // 首次签到成功
 	StatusAlready       = "already"        // 今日已签到
-	StatusVisited       = "visited"        // 无独立签到接口，首页访问保活成功
+	StatusLoggedIn      = "logged_in"      // 模拟登录成功（刷新活跃度且登录态有效）
+	StatusVisited       = "visited"        // 兼容旧版状态：首页访问保活成功
 	StatusCookieExpired = "cookie_expired" // Cookie 失效或跳回登录页
 	StatusCloudflare    = "cloudflare"     // 命中 Cloudflare 人机质询
 	StatusFailed        = "failed"         // 网络/服务端错误或无法识别
-	StatusSkipped       = "skipped"        // 已排除或今日已签跳过
+	StatusSkipped       = "skipped"        // 已排除或今日已完成跳过
 )
 
-// SiteSignResult 记录单个站点一次签到的结果快照。
+// SiteSignResult 记录单个站点一次签到或模拟登录的结果快照。
 type SiteSignResult struct {
 	SiteID     int64  `json:"site_id"`
 	SiteName   string `json:"site_name"`
 	Domain     string `json:"domain"`
+	Action     string `json:"action,omitempty"` // signin | login
 	Status     string `json:"status"`
 	Message    string `json:"message"`
 	Strategy   string `json:"strategy,omitempty"`
@@ -43,16 +45,26 @@ type SiteSignResult struct {
 	UpdatedAt  string `json:"updated_at"`  // RFC3339
 }
 
-// SignRunSummary 记录一次批量/单站签到任务的汇总记录。
+// SingleSiteRunResult 为单站手动触发响应（完全兼容旧版 SiteSignResult 顶层字段，并附带多动作明细）。
+type SingleSiteRunResult struct {
+	SiteSignResult
+	Mode    string           `json:"mode,omitempty"`
+	Results []SiteSignResult `json:"results,omitempty"`
+}
+
+// SignRunSummary 记录一次批量/单站任务的汇总记录。
 type SignRunSummary struct {
 	RunID         string           `json:"run_id"`
-	Trigger       string           `json:"trigger"` // cron | manual | single
+	Trigger       string           `json:"trigger"`        // cron | manual | single
+	Mode          string           `json:"mode,omitempty"` // auto | signin | login
 	StartedAt     string           `json:"started_at"`
 	FinishedAt    string           `json:"finished_at"`
 	DurationMs    int64            `json:"duration_ms"`
 	TotalSites    int              `json:"total_sites"`
+	TotalTasks    int              `json:"total_tasks,omitempty"`
 	SignedCount   int              `json:"signed_count"`
 	AlreadyCount  int              `json:"already_count"`
+	LoggedInCount int              `json:"logged_in_count,omitempty"`
 	VisitedCount  int              `json:"visited_count"`
 	FailedCount   int              `json:"failed_count"`
 	ExpiredCount  int              `json:"expired_count"`
@@ -65,6 +77,11 @@ type SiteFetcher interface {
 	ListSites(ctx context.Context) ([]pluginsdk.SiteSummary, error)
 	SiteFetch(ctx context.Context, req pluginsdk.SiteFetchRequest) (*pluginsdk.SiteFetchResponse, error)
 	SendMessage(ctx context.Context, req pluginsdk.NotifyMessageRequest) (*pluginsdk.NotifySendResponse, error)
+}
+
+type siteTaskPlan struct {
+	Site    pluginsdk.SiteSummary
+	Actions []string
 }
 
 var (
@@ -94,7 +111,8 @@ var (
 	}
 	defaultLoggedInMarkers = []string{
 		"logout.php", "usercp.php", "userdetails.php", "mybonus.php",
-		"退出", "登出", "控制面板", "魔力值", "分享率", "做种",
+		"torrents.php", "messages.php",
+		"退出", "登出", "控制面板", "个人中心", "魔力值", "分享率", "做种",
 	}
 	defaultCFKeywords = []string{
 		"just a moment...", "checking your browser", "attention required! | cloudflare",
@@ -102,7 +120,7 @@ var (
 	}
 )
 
-// SignEngine 负责执行站点筛选、并发限流、多协议签到与结果解析。
+// SignEngine 负责执行站点筛选、并发限流、签到/模拟登录双模式执行与结果解析。
 type SignEngine struct {
 	fetcher SiteFetcher
 	nowFn   func() time.Time
@@ -131,30 +149,37 @@ func sleepWithContext(ctx context.Context, d time.Duration) error {
 	}
 }
 
-// filterTargetSites 按启用状态、私站属性与配置筛选模式过滤待签到站点。
-func filterTargetSites(sites []pluginsdk.SiteSummary, cfg AutoSignInConfig) []pluginsdk.SiteSummary {
-	selected := make(map[int64]struct{}, len(cfg.SelectedSites))
-	for _, id := range cfg.SelectedSites {
-		selected[id] = struct{}{}
-	}
-	out := make([]pluginsdk.SiteSummary, 0, len(sites))
+// planBatchTasks 按启用状态、私站属性、每站独立策略与运行模式生成站点执行计划。
+func planBatchTasks(sites []pluginsdk.SiteSummary, cfg AutoSignInConfig, mode string) []siteTaskPlan {
+	plans := make([]siteTaskPlan, 0, len(sites))
 	for _, s := range sites {
 		if !s.Enabled || s.Public {
 			continue
 		}
-		switch cfg.SiteMode {
-		case SiteModeInclude:
-			if _, ok := selected[s.ID]; !ok {
-				continue
+		policy := resolveSitePolicy(s.ID, cfg)
+		var actions []string
+		switch mode {
+		case RunModeSignIn:
+			if policy.SignIn {
+				actions = []string{ActionSignIn}
 			}
-		case SiteModeExclude:
-			if _, ok := selected[s.ID]; ok {
-				continue
+		case RunModeLogin:
+			if policy.Login {
+				actions = []string{ActionLogin}
+			}
+		default: // RunModeAuto
+			if policy.SignIn {
+				actions = append(actions, ActionSignIn)
+			}
+			if policy.Login {
+				actions = append(actions, ActionLogin)
 			}
 		}
-		out = append(out, s)
+		if len(actions) > 0 {
+			plans = append(plans, siteTaskPlan{Site: s, Actions: actions})
+		}
 	}
-	return out
+	return plans
 }
 
 func findCustomRule(site pluginsdk.SiteSummary, rules []CustomSiteRule) *CustomSiteRule {
@@ -173,14 +198,22 @@ func findCustomRule(site pluginsdk.SiteSummary, rules []CustomSiteRule) *CustomS
 	return nil
 }
 
-// RunBatch 并发执行多站点签到，并自动处理今日已签跳过、失败重试与随机抖动延迟。
+// RunBatch 并发执行多站点签到/模拟登录任务，支持按动作独立的今日已完成跳过、失败重试与随机抖动延迟。
+// 同一站点同时勾选「签到」与「模拟登录」时，在同一站点工作槽内依次独立执行并分别记录结果，不互相吞错。
 func (e *SignEngine) RunBatch(
 	ctx context.Context,
 	cfg AutoSignInConfig,
-	latest map[int64]SiteSignResult,
+	latestSignIn map[int64]SiteSignResult,
+	latestLogin map[int64]SiteSignResult,
 	trigger string,
+	mode string,
 	force bool,
 ) (*SignRunSummary, error) {
+	normMode, err := normalizeRunMode(mode, RunModeAuto)
+	if err != nil {
+		return nil, err
+	}
+
 	started := e.nowFn()
 	today := started.Format("2006-01-02")
 
@@ -188,17 +221,24 @@ func (e *SignEngine) RunBatch(
 	if err != nil {
 		return nil, fmt.Errorf("读取宿主站点列表失败: %w", err)
 	}
-	targets := filterTargetSites(allSites, cfg)
+	plans := planBatchTasks(allSites, cfg, normMode)
+
+	totalTasks := 0
+	for _, pl := range plans {
+		totalTasks += len(pl.Actions)
+	}
 
 	summary := &SignRunSummary{
 		RunID:      fmt.Sprintf("sign-%d", started.UnixNano()),
 		Trigger:    trigger,
+		Mode:       normMode,
 		StartedAt:  started.Format(time.RFC3339),
-		TotalSites: len(targets),
-		Results:    make([]SiteSignResult, len(targets)),
+		TotalSites: len(plans),
+		TotalTasks: totalTasks,
+		Results:    make([]SiteSignResult, 0, totalTasks),
 	}
 
-	if len(targets) == 0 {
+	if len(plans) == 0 {
 		summary.FinishedAt = e.nowFn().Format(time.RFC3339)
 		return summary, nil
 	}
@@ -209,46 +249,74 @@ func (e *SignEngine) RunBatch(
 	}
 	sem := make(chan struct{}, conc)
 	var wg sync.WaitGroup
+	perPlanResults := make([][]SiteSignResult, len(plans))
 	rngMu := sync.Mutex{}
 	rng := rand.New(rand.NewSource(started.UnixNano()))
 
-	for idx, site := range targets {
+	for idx, plan := range plans {
 		wg.Add(1)
-		go func(i int, s pluginsdk.SiteSummary) {
+		go func(i int, pl siteTaskPlan) {
 			defer wg.Done()
 
-			// 非强制模式下，今日已成功签到/已签/已保活的站点直接跳过，避免无意义刷站
-			if !force && cfg.SkipSignedToday {
-				if prev, ok := latest[s.ID]; ok && prev.SignedDate == today && isSuccessStatus(prev.Status) {
-					summary.Results[i] = SiteSignResult{
-						SiteID:     s.ID,
-						SiteName:   s.Name,
-						Domain:     s.Domain,
-						Status:     StatusSkipped,
-						Message:    "今日已完成签到，自动跳过",
-						Strategy:   prev.Strategy,
-						BonusText:  prev.BonusText,
-						StreakDays: prev.StreakDays,
-						SignedDate: today,
-						UpdatedAt:  e.nowFn().Format(time.RFC3339),
+			pendingActions := make([]string, 0, len(pl.Actions))
+			localResults := make([]SiteSignResult, 0, len(pl.Actions))
+
+			// 非强制模式下，按动作维度独立检查今日是否已完成，避免互相误跳过
+			for _, act := range pl.Actions {
+				if !force && cfg.SkipSignedToday {
+					var prev SiteSignResult
+					var ok bool
+					if act == ActionLogin {
+						prev, ok = latestLogin[pl.Site.ID]
+					} else {
+						prev, ok = latestSignIn[pl.Site.ID]
 					}
-					return
+					if ok && prev.SignedDate == today && isSuccessStatus(prev.Status) {
+						skipMsg := "今日已完成签到，自动跳过"
+						if act == ActionLogin {
+							skipMsg = "今日已完成模拟登录，自动跳过"
+						}
+						localResults = append(localResults, SiteSignResult{
+							SiteID:     pl.Site.ID,
+							SiteName:   pl.Site.Name,
+							Domain:     pl.Site.Domain,
+							Action:     act,
+							Status:     StatusSkipped,
+							Message:    skipMsg,
+							Strategy:   prev.Strategy,
+							BonusText:  prev.BonusText,
+							StreakDays: prev.StreakDays,
+							SignedDate: today,
+							UpdatedAt:  e.nowFn().Format(time.RFC3339),
+						})
+						continue
+					}
 				}
+				pendingActions = append(pendingActions, act)
+			}
+
+			if len(pendingActions) == 0 {
+				perPlanResults[i] = localResults
+				return
 			}
 
 			select {
 			case sem <- struct{}{}:
 				defer func() { <-sem }()
 			case <-ctx.Done():
-				summary.Results[i] = SiteSignResult{
-					SiteID:     s.ID,
-					SiteName:   s.Name,
-					Domain:     s.Domain,
-					Status:     StatusFailed,
-					Message:    "任务已取消",
-					SignedDate: today,
-					UpdatedAt:  e.nowFn().Format(time.RFC3339),
+				for _, act := range pendingActions {
+					localResults = append(localResults, SiteSignResult{
+						SiteID:     pl.Site.ID,
+						SiteName:   pl.Site.Name,
+						Domain:     pl.Site.Domain,
+						Action:     act,
+						Status:     StatusFailed,
+						Message:    "任务已取消",
+						SignedDate: today,
+						UpdatedAt:  e.nowFn().Format(time.RFC3339),
+					})
 				}
+				perPlanResults[i] = localResults
 				return
 			}
 
@@ -261,35 +329,77 @@ func (e *SignEngine) RunBatch(
 					rngMu.Unlock()
 				}
 				if err := e.sleepFn(ctx, time.Duration(delaySec)*time.Second); err != nil {
-					summary.Results[i] = SiteSignResult{
-						SiteID:     s.ID,
-						SiteName:   s.Name,
-						Domain:     s.Domain,
-						Status:     StatusFailed,
-						Message:    "任务已取消",
-						SignedDate: today,
-						UpdatedAt:  e.nowFn().Format(time.RFC3339),
+					for _, act := range pendingActions {
+						localResults = append(localResults, SiteSignResult{
+							SiteID:     pl.Site.ID,
+							SiteName:   pl.Site.Name,
+							Domain:     pl.Site.Domain,
+							Action:     act,
+							Status:     StatusFailed,
+							Message:    "任务已取消",
+							SignedDate: today,
+							UpdatedAt:  e.nowFn().Format(time.RFC3339),
+						})
 					}
+					perPlanResults[i] = localResults
 					return
 				}
 			}
 
-			res := e.SignOne(ctx, s, cfg)
-			summary.Results[i] = res
-		}(idx, site)
+			for _, act := range pendingActions {
+				if act == ActionLogin {
+					localResults = append(localResults, e.LoginOne(ctx, pl.Site, cfg))
+				} else {
+					localResults = append(localResults, e.SignOne(ctx, pl.Site, cfg))
+				}
+			}
+			perPlanResults[i] = localResults
+		}(idx, plan)
 	}
 	wg.Wait()
+
+	for _, chunk := range perPlanResults {
+		summary.Results = append(summary.Results, chunk...)
+	}
 
 	finished := e.nowFn()
 	summary.FinishedAt = finished.Format(time.RFC3339)
 	summary.DurationMs = finished.Sub(started).Milliseconds()
 
+	tallySummaryCounts(summary)
+
+	sort.SliceStable(summary.Results, func(i, j int) bool {
+		if summary.Results[i].SiteID != summary.Results[j].SiteID {
+			return summary.Results[i].SiteID < summary.Results[j].SiteID
+		}
+		return actionSortWeight(summary.Results[i].Action) < actionSortWeight(summary.Results[j].Action)
+	})
+	return summary, nil
+}
+
+func actionSortWeight(act string) int {
+	if act == ActionLogin {
+		return 1
+	}
+	return 0
+}
+
+func tallySummaryCounts(summary *SignRunSummary) {
+	summary.SignedCount = 0
+	summary.AlreadyCount = 0
+	summary.LoggedInCount = 0
+	summary.VisitedCount = 0
+	summary.FailedCount = 0
+	summary.ExpiredCount = 0
+	summary.SkippedCount = 0
 	for _, r := range summary.Results {
 		switch r.Status {
 		case StatusSigned:
 			summary.SignedCount++
 		case StatusAlready:
 			summary.AlreadyCount++
+		case StatusLoggedIn:
+			summary.LoggedInCount++
 		case StatusVisited:
 			summary.VisitedCount++
 		case StatusCookieExpired:
@@ -300,11 +410,6 @@ func (e *SignEngine) RunBatch(
 			summary.FailedCount++
 		}
 	}
-
-	sort.SliceStable(summary.Results, func(i, j int) bool {
-		return summary.Results[i].SiteID < summary.Results[j].SiteID
-	})
-	return summary, nil
 }
 
 // SignOne 对单个站点执行多协议签到（含失败退避重试）。
@@ -319,12 +424,143 @@ func (e *SignEngine) SignOne(ctx context.Context, site pluginsdk.SiteSummary, cf
 			_ = e.sleepFn(ctx, time.Duration(attempt)*2*time.Second)
 		}
 		last = e.signOnce(ctx, site, cfg)
-		// 成功、已签、保活、Cookie 失效、Cloudflare 质询均无需盲目重试
+		// 成功、已签、Cookie 失效、Cloudflare 质询、明确无签到入口均无需盲目重试
+		if last.Status != StatusFailed || last.Strategy == "signin:unsupported" {
+			return last
+		}
+	}
+	return last
+}
+
+// LoginOne 对单个站点执行模拟登录保活（仅访问站点首页/用户页刷新活跃度与验证 Cookie，绝不触碰签到接口）。
+func (e *SignEngine) LoginOne(ctx context.Context, site pluginsdk.SiteSummary, cfg AutoSignInConfig) SiteSignResult {
+	attempts := cfg.RetryCount + 1
+	if attempts < 1 {
+		attempts = 1
+	}
+	var last SiteSignResult
+	for attempt := 0; attempt < attempts; attempt++ {
+		if attempt > 0 {
+			_ = e.sleepFn(ctx, time.Duration(attempt)*2*time.Second)
+		}
+		last = e.loginOnce(ctx, site, cfg)
 		if last.Status != StatusFailed {
 			return last
 		}
 	}
 	return last
+}
+
+func (e *SignEngine) loginOnce(ctx context.Context, site pluginsdk.SiteSummary, cfg AutoSignInConfig) SiteSignResult {
+	started := e.nowFn()
+	today := started.Format("2006-01-02")
+
+	baseRes := SiteSignResult{
+		SiteID:     site.ID,
+		SiteName:   site.Name,
+		Domain:     site.Domain,
+		Action:     ActionLogin,
+		SignedDate: today,
+	}
+	finish := func(res SiteSignResult) SiteSignResult {
+		now := e.nowFn()
+		res.DurationMs = now.Sub(started).Milliseconds()
+		res.UpdatedAt = now.Format(time.RFC3339)
+		return res
+	}
+
+	probePaths := []string{"/", "/index.php", "/usercp.php"}
+	var lastFailed *SiteSignResult
+
+	for idx, path := range probePaths {
+		resp, err := e.fetcher.SiteFetch(ctx, pluginsdk.SiteFetchRequest{
+			SiteID:         site.ID,
+			Method:         http.MethodGet,
+			URL:            path,
+			Headers:        buildSiteHeaders(site, ""),
+			TimeoutSeconds: cfg.TimeoutSec,
+		})
+		if err != nil {
+			failRes := baseRes
+			failRes.Status = StatusFailed
+			failRes.Strategy = "login:" + path
+			failRes.Message = fmt.Sprintf("模拟登录访问 %s 失败: %v", path, err)
+			lastFailed = &failRes
+			if idx == 0 {
+				// 首页网络失败时直接交由外层退避重试
+				return finish(failRes)
+			}
+			continue
+		}
+
+		res, conclusive := classifyLoginResponse(baseRes, "login:"+path, resp)
+		if conclusive {
+			return finish(res)
+		}
+		// 若首页 404/405 等尝试下一个常规登录校验页
+		if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusMethodNotAllowed {
+			lastFailed = &res
+			continue
+		}
+		return finish(res)
+	}
+
+	if lastFailed != nil {
+		return finish(*lastFailed)
+	}
+	baseRes.Status = StatusFailed
+	baseRes.Strategy = "login:/"
+	baseRes.Message = "模拟登录失败：未获取到有效页面响应"
+	return finish(baseRes)
+}
+
+func classifyLoginResponse(base SiteSignResult, strategy string, resp *pluginsdk.SiteFetchResponse) (SiteSignResult, bool) {
+	res := base
+	res.Action = ActionLogin
+	res.Strategy = strategy
+	res.HTTPStatus = resp.StatusCode
+
+	rawLower := strings.ToLower(resp.Body)
+
+	// 1. Cloudflare 质询
+	if (resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusServiceUnavailable) &&
+		containsAny(rawLower, defaultCFKeywords) {
+		res.Status = StatusCloudflare
+		res.Message = fmt.Sprintf("模拟登录命中 Cloudflare 人机质询（HTTP %d）", resp.StatusCode)
+		return res, true
+	}
+
+	// 2. 重定向至登录页或 401 未授权
+	if resp.StatusCode == http.StatusUnauthorized || isLoginRedirectURL(resp.FinalURL) {
+		res.Status = StatusCookieExpired
+		res.Message = "Cookie 已失效（模拟登录重定向至登录页或返回未授权）"
+		return res, true
+	}
+
+	// 3. 明确存在已登录标识（2xx）
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 && hasLoggedInMarker(resp.Body) {
+		res.Status = StatusLoggedIn
+		res.Message = "模拟登录成功，登录态有效"
+		return res, true
+	}
+
+	// 4. 页面明确展示登录表单且无已登录标识
+	if containsAny(rawLower, defaultLoginKeywords) && !hasLoggedInMarker(resp.Body) {
+		res.Status = StatusCookieExpired
+		res.Message = "Cookie 已失效（站点返回登录页，请更新站点 Cookie）"
+		return res, true
+	}
+
+	// 5. 常规 2xx 非登录页响应（兼容无传统 NexusPHP 链接的现代 SPA/自定义站点首页），视为模拟登录保活成功
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		res.Status = StatusLoggedIn
+		res.Message = "模拟登录成功，已访问站点刷新活跃度"
+		return res, true
+	}
+
+	res.Status = StatusFailed
+	res.Message = fmt.Sprintf("模拟登录异常（HTTP %d）", resp.StatusCode)
+	return res, false
 }
 
 func (e *SignEngine) signOnce(ctx context.Context, site pluginsdk.SiteSummary, cfg AutoSignInConfig) SiteSignResult {
@@ -335,6 +571,7 @@ func (e *SignEngine) signOnce(ctx context.Context, site pluginsdk.SiteSummary, c
 		SiteID:     site.ID,
 		SiteName:   site.Name,
 		Domain:     site.Domain,
+		Action:     ActionSignIn,
 		SignedDate: today,
 	}
 	finish := func(res SiteSignResult) SiteSignResult {
@@ -404,7 +641,7 @@ func (e *SignEngine) signOnce(ctx context.Context, site pluginsdk.SiteSummary, c
 		}
 	}
 
-	// 4. 探测首页：支持 TTG signed_timestamp/signed_token 自动 POST，或已登录站点保活访问
+	// 4. 探测首页：支持 TTG signed_timestamp/signed_token 自动 POST，或首页直接展示签到结果
 	homeResp, homeErr := e.fetcher.SiteFetch(ctx, pluginsdk.SiteFetchRequest{
 		SiteID:         site.ID,
 		Method:         http.MethodGet,
@@ -445,15 +682,16 @@ func (e *SignEngine) signOnce(ctx context.Context, site pluginsdk.SiteSummary, c
 		return finish(homeRes)
 	}
 	if homeResp.StatusCode >= 200 && homeResp.StatusCode < 300 && hasLoggedInMarker(homeResp.Body) {
-		homeRes.Status = StatusVisited
+		homeRes.Status = StatusFailed
+		homeRes.Strategy = "signin:unsupported"
 		homeRes.HTTPStatus = homeResp.StatusCode
-		homeRes.Message = "未检测到独立签到入口，已访问首页完成登录态保活"
+		homeRes.Message = "未检测到站点签到入口（登录态正常，不支持自动签到的站点可改用「模拟登录」或配置自定义签到规则）"
 		return finish(homeRes)
 	}
 
 	homeRes.Status = StatusFailed
 	homeRes.HTTPStatus = homeResp.StatusCode
-	homeRes.Message = fmt.Sprintf("无法识别站点签到结果（HTTP %d），可在下方为该站点配置自定义签到规则", homeResp.StatusCode)
+	homeRes.Message = fmt.Sprintf("无法识别站点签到结果（HTTP %d），可为该站点配置自定义签到规则或改用「模拟登录」", homeResp.StatusCode)
 	return finish(homeRes)
 }
 
@@ -477,13 +715,13 @@ func buildSiteHeaders(site pluginsdk.SiteSummary, contentType string) map[string
 
 func classifySignResponse(base SiteSignResult, strategy string, resp *pluginsdk.SiteFetchResponse, custom *CustomSiteRule) SiteSignResult {
 	res := base
+	res.Action = ActionSignIn
 	res.Strategy = strategy
 	res.HTTPStatus = resp.StatusCode
 
 	rawLower := strings.ToLower(resp.Body)
 	plainText := stripHTMLToText(resp.Body)
 	plainLower := strings.ToLower(plainText)
-	finalLower := strings.ToLower(strings.TrimSpace(resp.FinalURL))
 
 	// 1. 检测 Cloudflare 质询
 	if (resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusServiceUnavailable) &&
@@ -493,11 +731,8 @@ func classifySignResponse(base SiteSignResult, strategy string, resp *pluginsdk.
 		return res
 	}
 
-	// 2. 检测重定向至登录页或 401/403 未登录
-	if resp.StatusCode == http.StatusUnauthorized ||
-		strings.Contains(finalLower, "/login") ||
-		strings.Contains(finalLower, "login.php") ||
-		strings.Contains(finalLower, "takelogin") {
+	// 2. 检测重定向至登录页或 401 未授权
+	if resp.StatusCode == http.StatusUnauthorized || isLoginRedirectURL(resp.FinalURL) {
 		res.Status = StatusCookieExpired
 		res.Message = "Cookie 已失效（站点重定向至登录页或返回未授权）"
 		return res
@@ -590,6 +825,20 @@ func formatSignDetail(prefix string, streak int, bonus string) string {
 	return strings.Join(parts, " · ")
 }
 
+func isLoginRedirectURL(rawURL string) bool {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return false
+	}
+	pathLower := strings.ToLower(trimmed)
+	if u, err := url.Parse(trimmed); err == nil && u.Scheme != "" {
+		pathLower = strings.ToLower(u.Path)
+	}
+	return strings.Contains(pathLower, "/login") ||
+		strings.Contains(pathLower, "login.php") ||
+		strings.Contains(pathLower, "takelogin")
+}
+
 func hasLoggedInMarker(raw string) bool {
 	lower := strings.ToLower(raw)
 	return containsAny(lower, defaultLoggedInMarkers)
@@ -617,37 +866,59 @@ func containsAnyCaseInsensitive(plainText, rawBody string, needles []string) boo
 }
 
 func isSuccessStatus(st string) bool {
-	return st == StatusSigned || st == StatusAlready || st == StatusVisited
+	return st == StatusSigned || st == StatusAlready || st == StatusLoggedIn || st == StatusVisited
+}
+
+func isFailureStatus(st string) bool {
+	return st == StatusCookieExpired || st == StatusCloudflare || st == StatusFailed
+}
+
+func actionDisplayName(act string) string {
+	if act == ActionLogin {
+		return "模拟登录"
+	}
+	return "签到"
+}
+
+func inferResultAction(r SiteSignResult) string {
+	if r.Action == ActionSignIn || r.Action == ActionLogin {
+		return r.Action
+	}
+	if r.Status == StatusLoggedIn || r.Status == StatusVisited {
+		return ActionLogin
+	}
+	return ActionSignIn
 }
 
 func buildNotifyText(summary *SignRunSummary) (string, string) {
-	okTotal := summary.SignedCount + summary.AlreadyCount + summary.VisitedCount
+	okTotal := summary.SignedCount + summary.AlreadyCount + summary.LoggedInCount + summary.VisitedCount
 	failTotal := summary.FailedCount + summary.ExpiredCount
-	title := fmt.Sprintf("站点自动签到汇总（成功 %d / 异常 %d）", okTotal, failTotal)
+	title := fmt.Sprintf("站点签到 / 保活汇总（正常 %d / 异常 %d）", okTotal, failTotal)
 	if failTotal == 0 {
-		title = fmt.Sprintf("站点自动签到完成（%d 个站点正常）", okTotal)
+		title = fmt.Sprintf("站点签到 / 保活完成（%d 项正常）", okTotal)
 	}
 
 	var b strings.Builder
-	fmt.Fprintf(&b, "总计 %d 站：首次签到 %d · 今日已签 %d · 保活 %d · 跳过 %d · Cookie 失效 %d · 失败 %d\n",
+	fmt.Fprintf(&b, "覆盖 %d 站（%d 项）：首次签到 %d · 今日已签 %d · 模拟登录 %d · 跳过 %d · Cookie 失效 %d · 失败 %d\n",
 		summary.TotalSites,
+		len(summary.Results),
 		summary.SignedCount,
 		summary.AlreadyCount,
-		summary.VisitedCount,
+		summary.LoggedInCount+summary.VisitedCount,
 		summary.SkippedCount,
 		summary.ExpiredCount,
 		summary.FailedCount,
 	)
 
-	// 优先列出异常站点，再列出今日新签成功站点
+	// 优先列出异常条目，再列出今日新签成功与模拟登录成功条目
 	for _, r := range summary.Results {
-		if r.Status == StatusCookieExpired || r.Status == StatusCloudflare || r.Status == StatusFailed {
-			fmt.Fprintf(&b, "\n❌ %s：%s", r.SiteName, r.Message)
+		if isFailureStatus(r.Status) {
+			fmt.Fprintf(&b, "\n❌ [%s] %s：%s", actionDisplayName(inferResultAction(r)), r.SiteName, r.Message)
 		}
 	}
 	for _, r := range summary.Results {
-		if r.Status == StatusSigned {
-			fmt.Fprintf(&b, "\n✅ %s：%s", r.SiteName, r.Message)
+		if r.Status == StatusSigned || r.Status == StatusLoggedIn {
+			fmt.Fprintf(&b, "\n✅ [%s] %s：%s", actionDisplayName(inferResultAction(r)), r.SiteName, r.Message)
 		}
 	}
 	return title, strings.TrimSpace(b.String())

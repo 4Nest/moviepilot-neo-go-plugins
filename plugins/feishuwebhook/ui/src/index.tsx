@@ -283,11 +283,12 @@ export default function FeishuWebhookPanel({ pluginId = 'FeishuWebhook', sdk }: 
     RefreshCw,
     Save,
     ScrollText,
-    Send,
     Trash2,
     X,
     XCircle,
   } = lucide
+  // 兼容旧宿主 pluginIconRegistry 未导出 Send 时的安全图标回退，防止渲染 undefined 组件崩溃
+  const SendIcon = lucide.Send || lucide.ArrowUpRight || lucide.Play
 
   const base = `plugin/${encodeURIComponent(pluginId)}/action`
 
@@ -555,7 +556,7 @@ export default function FeishuWebhookPanel({ pluginId = 'FeishuWebhook', sdk }: 
             loading={testingId === '__draft__' && !draftBot}
             onClick={() => void sendTest({})}
           >
-            <Send className="h-3.5 w-3.5" />
+            <SendIcon className="h-3.5 w-3.5" />
             发送测试
           </Button>
           <Button size="sm" variant="primary" onClick={openNewBot}>
@@ -811,7 +812,7 @@ export default function FeishuWebhookPanel({ pluginId = 'FeishuWebhook', sdk }: 
                   loading={testingId === '__draft__'}
                   onClick={() => void sendTest({ bot: draftBot })}
                 >
-                  <Send className="h-3.5 w-3.5" />
+                  <SendIcon className="h-3.5 w-3.5" />
                   发送测试卡片
                 </Button>
                 <div className="flex items-center gap-2">
@@ -880,7 +881,7 @@ export default function FeishuWebhookPanel({ pluginId = 'FeishuWebhook', sdk }: 
                           loading={testingId === b.id}
                           onClick={() => void sendTest({ bot_id: b.id })}
                         >
-                          <Send className="h-3 w-3" />
+                          <SendIcon className="h-3 w-3" />
                           测试
                         </Button>
                         <Button size="xs" variant="ghost" onClick={() => openEditBot(idx)}>

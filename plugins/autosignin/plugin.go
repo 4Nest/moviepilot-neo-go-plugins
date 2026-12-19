@@ -13,25 +13,37 @@ import (
 )
 
 const (
-	kvLatestResults = "latest_results"
-	kvRunHistory    = "run_history"
-	maxHistoryItems = 100
+	pluginVersion = "1.1.0"
+
+	kvLatestResults       = "latest_results"
+	kvLatestActionResults = "latest_action_results"
+	kvRunHistory          = "run_history"
+	maxHistoryItems       = 100
 )
 
+type persistedActionLatest struct {
+	SignIn map[string]SiteSignResult `json:"signin,omitempty"`
+	Login  map[string]SiteSignResult `json:"login,omitempty"`
+}
+
 type autoSignInPlugin struct {
-	mu      sync.RWMutex
-	host    *pluginsdk.HostClient
-	engine  *SignEngine
-	cfg     AutoSignInConfig
-	latest  map[int64]SiteSignResult
-	history []SignRunSummary
-	running atomic.Bool
+	mu           sync.RWMutex
+	host         *pluginsdk.HostClient
+	engine       *SignEngine
+	cfg          AutoSignInConfig
+	latest       map[int64]SiteSignResult
+	latestSignIn map[int64]SiteSignResult
+	latestLogin  map[int64]SiteSignResult
+	history      []SignRunSummary
+	running      atomic.Bool
 }
 
 func newAutoSignInPlugin() *autoSignInPlugin {
 	return &autoSignInPlugin{
-		cfg:    defaultConfig(),
-		latest: make(map[int64]SiteSignResult),
+		cfg:          defaultConfig(),
+		latest:       make(map[int64]SiteSignResult),
+		latestSignIn: make(map[int64]SiteSignResult),
+		latestLogin:  make(map[int64]SiteSignResult),
 	}
 }
 
@@ -42,9 +54,9 @@ func (p *autoSignInPlugin) Manifest() pluginsdk.Manifest {
 		ID:               "AutoSignIn",
 		StorageNamespace: "AutoSignIn",
 		Name:             "站点自动签到",
-		Version:          "1.0.0",
+		Version:          pluginVersion,
 		MinCoreVersion:   "1.0.4",
-		Description:      "PT 站点每日自动签到与登录保活助手：通过宿主受控 SiteFetch 能力桥无缝复用主程序站点 Cookie、UA 与代理。",
+		Description:      "PT 站点每日自动签到与模拟登录保活助手：支持每站独立勾选「签到」与「模拟登录」，通过宿主受控 SiteFetch 能力桥无缝复用主程序站点 Cookie、UA 与代理。",
 		Binary:           "autosignin",
 		Permissions: []string{
 			pluginsdk.PermConfigRead,
@@ -71,7 +83,8 @@ func (p *autoSignInPlugin) Init(ctx context.Context, host *pluginsdk.HostClient,
 	cfg := p.cfg
 	p.mu.RUnlock()
 
-	pluginsdk.LogInfo(fmt.Sprintf("AutoSignIn 初始化完成: enabled=%v cron=%q mode=%s", cfg.Enabled, cfg.Cron, cfg.SiteMode))
+	pluginsdk.LogInfo(fmt.Sprintf("AutoSignIn v%s 初始化完成: enabled=%v cron=%q mode=%s policies=%d",
+		pluginVersion, cfg.Enabled, cfg.Cron, cfg.SiteMode, len(cfg.SitePolicies)))
 	return &pluginsdk.InitResponse{
 		OK:         true,
 		Enabled:    cfg.Enabled,
@@ -108,9 +121,9 @@ func (p *autoSignInPlugin) cronJobs(cfg AutoSignInConfig) []pluginsdk.CronJobSpe
 	}
 	return []pluginsdk.CronJobSpec{{
 		ID:          CronJobDailySign,
-		Name:        "站点每日自动签到",
+		Name:        "站点每日自动签到与模拟登录",
 		Expr:        cfg.Cron,
-		Description: "定时按配置策略执行 PT 站点签到与登录保活",
+		Description: "按每站独立策略定时执行 PT 站点签到与模拟登录保活",
 	}}
 }
 
@@ -119,7 +132,7 @@ func (p *autoSignInPlugin) UISchema(_ context.Context) (*pluginsdk.UISchema, err
 		SchemaVersion: "1",
 		PluginID:      "AutoSignIn",
 		Title:         "站点自动签到",
-		Subtitle:      "受控宿主 SiteFetch 零泄露代理签到 · 自动识别 NexusPHP / TTG / 自定义规则",
+		Subtitle:      "受控宿主 SiteFetch 零泄露代理 · 签到与模拟登录双模式分控",
 		RenderMode:    "esm",
 		ESMEntry:      "ui/dist/index.mjs",
 	}, nil
@@ -135,7 +148,7 @@ func (p *autoSignInPlugin) OnCron(ctx context.Context, jobID string) error {
 	if !enabled {
 		return nil
 	}
-	_, err := p.executeBatch(ctx, "cron", false)
+	_, err := p.executeBatch(ctx, "cron", RunModeAuto, false)
 	return err
 }
 
@@ -153,22 +166,41 @@ func (p *autoSignInPlugin) HandleAction(ctx context.Context, req *pluginsdk.Acti
 		return pluginsdk.OK(cfg)
 	case "/run":
 		var in struct {
-			Force bool `json:"force"`
+			Force bool   `json:"force"`
+			Mode  string `json:"mode"` // auto | signin | login（默认 auto）
 		}
 		_ = req.DecodeJSON(&in)
-		summary, err := p.executeBatch(ctx, "manual", in.Force)
+		mode, err := normalizeRunMode(in.Mode, RunModeAuto)
 		if err != nil {
 			return pluginsdk.Fail(err.Error())
 		}
-		return pluginsdk.OK(summary, "签到任务已完成")
-	case "/site/sign":
+		summary, err := p.executeBatch(ctx, "manual", mode, in.Force)
+		if err != nil {
+			return pluginsdk.Fail(err.Error())
+		}
+		msg := "任务已完成"
+		switch mode {
+		case RunModeSignIn:
+			msg = "批量签到已完成"
+		case RunModeLogin:
+			msg = "批量模拟登录已完成"
+		default:
+			msg = "批量签到与模拟登录已完成"
+		}
+		return pluginsdk.OK(summary, msg)
+	case "/site/sign", "/site/run":
 		var in struct {
-			SiteID int64 `json:"site_id"`
+			SiteID int64  `json:"site_id"`
+			Mode   string `json:"mode"` // signin | login | auto（默认 signin 兼容旧调用）
 		}
 		if err := req.DecodeJSON(&in); err != nil || in.SiteID <= 0 {
 			return pluginsdk.Fail("请提供有效的 site_id")
 		}
-		res, err := p.executeSingle(ctx, in.SiteID)
+		mode, err := normalizeRunMode(in.Mode, RunModeSignIn)
+		if err != nil {
+			return pluginsdk.Fail(err.Error())
+		}
+		res, err := p.executeSingle(ctx, in.SiteID, mode)
 		if err != nil {
 			return pluginsdk.Fail(err.Error())
 		}
@@ -177,13 +209,16 @@ func (p *autoSignInPlugin) HandleAction(ctx context.Context, req *pluginsdk.Acti
 		p.mu.Lock()
 		p.history = nil
 		p.latest = make(map[int64]SiteSignResult)
+		p.latestSignIn = make(map[int64]SiteSignResult)
+		p.latestLogin = make(map[int64]SiteSignResult)
 		host := p.host
 		p.mu.Unlock()
 		if host != nil {
 			_ = host.KVSet(ctx, kvLatestResults, map[string]SiteSignResult{})
+			_ = host.KVSet(ctx, kvLatestActionResults, persistedActionLatest{})
 			_ = host.KVSet(ctx, kvRunHistory, []SignRunSummary{})
 		}
-		return pluginsdk.OK(map[string]any{"cleared": true}, "已清空签到记录")
+		return pluginsdk.OK(map[string]any{"cleared": true}, "已清空执行记录")
 	default:
 		return pluginsdk.Fail("未知动作路径: " + req.Action)
 	}
@@ -192,18 +227,17 @@ func (p *autoSignInPlugin) HandleAction(ctx context.Context, req *pluginsdk.Acti
 func (p *autoSignInPlugin) handleOverview(ctx context.Context) *pluginsdk.ActionResponse {
 	p.mu.RLock()
 	cfg := p.cfg
-	host := p.host
-	latestCopy := make(map[int64]SiteSignResult, len(p.latest))
-	for k, v := range p.latest {
-		latestCopy[k] = v
-	}
+	engine := p.engine
+	latestCopy := cloneResultMap(p.latest)
+	latestSignInCopy := cloneResultMap(p.latestSignIn)
+	latestLoginCopy := cloneResultMap(p.latestLogin)
 	historyCopy := append([]SignRunSummary(nil), p.history...)
 	p.mu.RUnlock()
 
 	var sites []pluginsdk.SiteSummary
 	var sitesErr string
-	if host != nil {
-		list, err := host.ListSites(ctx)
+	if engine != nil && engine.fetcher != nil {
+		list, err := engine.fetcher.ListSites(ctx)
 		if err != nil {
 			sitesErr = err.Error()
 		} else {
@@ -212,55 +246,113 @@ func (p *autoSignInPlugin) handleOverview(ctx context.Context) *pluginsdk.Action
 	}
 
 	today := time.Now().Format("2006-01-02")
-	targets := filterTargetSites(sites, cfg)
-	targetSet := make(map[int64]struct{}, len(targets))
-	for _, s := range targets {
-		targetSet[s.ID] = struct{}{}
+	if engine != nil && engine.nowFn != nil {
+		today = engine.nowFn().Format("2006-01-02")
 	}
 
-	todayOK, todayFail := 0, 0
+	todayOK, todaySignInOK, todayLoginOK, todayFail := 0, 0, 0, 0
+	targetedCount, signInEnabledCount, loginEnabledCount := 0, 0, 0
+
 	type siteRowView struct {
 		pluginsdk.SiteSummary
-		Targeted bool            `json:"targeted"`
-		Latest   *SiteSignResult `json:"latest,omitempty"`
+		Policy       SitePolicy      `json:"policy"`
+		Targeted     bool            `json:"targeted"`
+		Latest       *SiteSignResult `json:"latest,omitempty"`
+		LatestSignIn *SiteSignResult `json:"latest_signin,omitempty"`
+		LatestLogin  *SiteSignResult `json:"latest_login,omitempty"`
 	}
 	rows := make([]siteRowView, 0, len(sites))
 	for _, s := range sites {
 		if s.Public {
 			continue
 		}
-		_, targeted := targetSet[s.ID]
-		var latestPtr *SiteSignResult
+		policy := resolveSitePolicy(s.ID, cfg)
+		targeted := s.Enabled && (policy.SignIn || policy.Login)
+		if s.Enabled {
+			if targeted {
+				targetedCount++
+			}
+			if policy.SignIn {
+				signInEnabledCount++
+			}
+			if policy.Login {
+				loginEnabledCount++
+			}
+		}
+
+		var latestPtr, signInPtr, loginPtr *SiteSignResult
 		if rec, ok := latestCopy[s.ID]; ok {
 			cp := rec
 			latestPtr = &cp
-			if rec.SignedDate == today {
-				if isSuccessStatus(rec.Status) {
-					todayOK++
-				} else if rec.Status == StatusCookieExpired || rec.Status == StatusCloudflare || rec.Status == StatusFailed {
-					todayFail++
-				}
+		}
+		if rec, ok := latestSignInCopy[s.ID]; ok {
+			cp := rec
+			signInPtr = &cp
+		}
+		if rec, ok := latestLoginCopy[s.ID]; ok {
+			cp := rec
+			loginPtr = &cp
+		}
+
+		// 今日统计：按站点计算今日正常与今日异常，同时统计分动作成功数
+		siteHasTodayOK := false
+		siteHasTodayFail := false
+		if signInPtr != nil && signInPtr.SignedDate == today {
+			if isSuccessStatus(signInPtr.Status) {
+				todaySignInOK++
+				siteHasTodayOK = true
+			} else if isFailureStatus(signInPtr.Status) {
+				siteHasTodayFail = true
 			}
 		}
+		if loginPtr != nil && loginPtr.SignedDate == today {
+			if isSuccessStatus(loginPtr.Status) {
+				todayLoginOK++
+				siteHasTodayOK = true
+			} else if isFailureStatus(loginPtr.Status) {
+				siteHasTodayFail = true
+			}
+		}
+		// 兼容仅有旧版 latest 的记录
+		if signInPtr == nil && loginPtr == nil && latestPtr != nil && latestPtr.SignedDate == today {
+			if isSuccessStatus(latestPtr.Status) {
+				siteHasTodayOK = true
+			} else if isFailureStatus(latestPtr.Status) {
+				siteHasTodayFail = true
+			}
+		}
+		if siteHasTodayFail {
+			todayFail++
+		} else if siteHasTodayOK {
+			todayOK++
+		}
+
 		rows = append(rows, siteRowView{
-			SiteSummary: s,
-			Targeted:    targeted,
-			Latest:      latestPtr,
+			SiteSummary:  s,
+			Policy:       policy,
+			Targeted:     targeted,
+			Latest:       latestPtr,
+			LatestSignIn: signInPtr,
+			LatestLogin:  loginPtr,
 		})
 	}
 
 	return pluginsdk.OK(map[string]any{
-		"config":        cfg,
-		"running":       p.running.Load(),
-		"today":         today,
-		"sites":         rows,
-		"sites_error":   sitesErr,
-		"history":       historyCopy,
+		"config":      cfg,
+		"running":     p.running.Load(),
+		"today":       today,
+		"sites":       rows,
+		"sites_error": sitesErr,
+		"history":     historyCopy,
 		"kpi": map[string]any{
-			"total_private_sites": len(rows),
-			"targeted_sites":      len(targets),
-			"today_ok":            todayOK,
-			"today_fail":          todayFail,
+			"total_private_sites":  len(rows),
+			"targeted_sites":       targetedCount,
+			"signin_enabled_sites": signInEnabledCount,
+			"login_enabled_sites":  loginEnabledCount,
+			"today_ok":             todayOK,
+			"today_signin_ok":      todaySignInOK,
+			"today_login_ok":       todayLoginOK,
+			"today_fail":           todayFail,
 		},
 	})
 }
@@ -286,14 +378,14 @@ func (p *autoSignInPlugin) handleSaveConfig(ctx context.Context, req *pluginsdk.
 			return pluginsdk.Fail("保存配置失败: " + err.Error())
 		}
 	}
-	pluginsdk.LogInfo(fmt.Sprintf("AutoSignIn 配置已更新: enabled=%v cron=%q mode=%s custom_rules=%d",
-		normalized.Enabled, normalized.Cron, normalized.SiteMode, len(normalized.CustomRules)))
+	pluginsdk.LogInfo(fmt.Sprintf("AutoSignIn 配置已更新: enabled=%v cron=%q mode=%s policies=%d custom_rules=%d",
+		normalized.Enabled, normalized.Cron, normalized.SiteMode, len(normalized.SitePolicies), len(normalized.CustomRules)))
 	return pluginsdk.OK(normalized, "配置已保存")
 }
 
-func (p *autoSignInPlugin) executeBatch(ctx context.Context, trigger string, force bool) (*SignRunSummary, error) {
+func (p *autoSignInPlugin) executeBatch(ctx context.Context, trigger string, mode string, force bool) (*SignRunSummary, error) {
 	if !p.running.CompareAndSwap(false, true) {
-		return nil, fmt.Errorf("已有签到任务正在运行中，请稍后再试")
+		return nil, fmt.Errorf("已有签到/模拟登录任务正在运行中，请稍后再试")
 	}
 	defer p.running.Store(false)
 
@@ -301,23 +393,21 @@ func (p *autoSignInPlugin) executeBatch(ctx context.Context, trigger string, for
 	cfg := p.cfg
 	engine := p.engine
 	host := p.host
-	latestCopy := make(map[int64]SiteSignResult, len(p.latest))
-	for k, v := range p.latest {
-		latestCopy[k] = v
-	}
+	latestSignInCopy := cloneResultMap(p.latestSignIn)
+	latestLoginCopy := cloneResultMap(p.latestLogin)
 	p.mu.RUnlock()
 
 	if engine == nil {
 		return nil, fmt.Errorf("签到引擎尚未初始化")
 	}
-	summary, err := engine.RunBatch(ctx, cfg, latestCopy, trigger, force)
+	summary, err := engine.RunBatch(ctx, cfg, latestSignInCopy, latestLoginCopy, trigger, mode, force)
 	if err != nil {
 		return nil, err
 	}
 
 	p.recordSummary(ctx, summary, cfg.CleanDays)
 
-	if cfg.Notify && host != nil && summary.TotalSites > 0 {
+	if cfg.Notify && host != nil && len(summary.Results) > 0 {
 		failTotal := summary.FailedCount + summary.ExpiredCount
 		if !cfg.NotifyOnFailureOnly || failTotal > 0 {
 			title, text := buildNotifyText(summary)
@@ -329,22 +419,27 @@ func (p *autoSignInPlugin) executeBatch(ctx context.Context, trigger string, for
 			}
 		}
 	}
-	pluginsdk.LogInfo(fmt.Sprintf("站点签到完成 [%s]: total=%d signed=%d already=%d visited=%d expired=%d failed=%d skipped=%d",
-		trigger, summary.TotalSites, summary.SignedCount, summary.AlreadyCount, summary.VisitedCount, summary.ExpiredCount, summary.FailedCount, summary.SkippedCount))
+	pluginsdk.LogInfo(fmt.Sprintf("站点任务完成 [%s/%s]: sites=%d tasks=%d signed=%d already=%d logged_in=%d expired=%d failed=%d skipped=%d",
+		trigger, summary.Mode, summary.TotalSites, len(summary.Results), summary.SignedCount, summary.AlreadyCount,
+		summary.LoggedInCount, summary.ExpiredCount, summary.FailedCount, summary.SkippedCount))
 	return summary, nil
 }
 
-func (p *autoSignInPlugin) executeSingle(ctx context.Context, siteID int64) (*SiteSignResult, error) {
+func (p *autoSignInPlugin) executeSingle(ctx context.Context, siteID int64, mode string) (*SingleSiteRunResult, error) {
+	normMode, err := normalizeRunMode(mode, RunModeSignIn)
+	if err != nil {
+		return nil, err
+	}
+
 	p.mu.RLock()
 	cfg := p.cfg
 	engine := p.engine
-	host := p.host
 	p.mu.RUnlock()
 
-	if engine == nil || host == nil {
+	if engine == nil || engine.fetcher == nil {
 		return nil, fmt.Errorf("签到引擎尚未初始化")
 	}
-	sites, err := host.ListSites(ctx)
+	sites, err := engine.fetcher.ListSites(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("读取站点列表失败: %w", err)
 	}
@@ -359,31 +454,85 @@ func (p *autoSignInPlugin) executeSingle(ctx context.Context, siteID int64) (*Si
 		return nil, fmt.Errorf("站点 ID=%d 不存在", siteID)
 	}
 
-	res := engine.SignOne(ctx, *target, cfg)
-	now := time.Now().Format(time.RFC3339)
+	var actions []string
+	switch normMode {
+	case RunModeSignIn:
+		actions = []string{ActionSignIn}
+	case RunModeLogin:
+		actions = []string{ActionLogin}
+	case RunModeAuto:
+		policy := resolveSitePolicy(target.ID, cfg)
+		if policy.SignIn {
+			actions = append(actions, ActionSignIn)
+		}
+		if policy.Login {
+			actions = append(actions, ActionLogin)
+		}
+		if len(actions) == 0 {
+			return nil, fmt.Errorf("站点「%s」未启用签到或模拟登录策略，请先勾选或直接点单动作按钮", target.Name)
+		}
+	}
+
+	started := engine.nowFn()
+	results := make([]SiteSignResult, 0, len(actions))
+	var totalDuration int64
+	for _, act := range actions {
+		var r SiteSignResult
+		if act == ActionLogin {
+			r = engine.LoginOne(ctx, *target, cfg)
+		} else {
+			r = engine.SignOne(ctx, *target, cfg)
+		}
+		totalDuration += r.DurationMs
+		results = append(results, r)
+	}
+	finished := engine.nowFn()
+
 	summary := &SignRunSummary{
-		RunID:      fmt.Sprintf("single-%d", time.Now().UnixNano()),
+		RunID:      fmt.Sprintf("single-%d", finished.UnixNano()),
 		Trigger:    "single",
-		StartedAt:  now,
-		FinishedAt: now,
-		DurationMs: res.DurationMs,
+		Mode:       normMode,
+		StartedAt:  started.Format(time.RFC3339),
+		FinishedAt: finished.Format(time.RFC3339),
+		DurationMs: totalDuration,
 		TotalSites: 1,
-		Results:    []SiteSignResult{res},
+		TotalTasks: len(results),
+		Results:    results,
 	}
-	switch res.Status {
-	case StatusSigned:
-		summary.SignedCount = 1
-	case StatusAlready:
-		summary.AlreadyCount = 1
-	case StatusVisited:
-		summary.VisitedCount = 1
-	case StatusCookieExpired:
-		summary.ExpiredCount = 1
-	default:
-		summary.FailedCount = 1
-	}
+	tallySummaryCounts(summary)
 	p.recordSummary(ctx, summary, cfg.CleanDays)
-	return &res, nil
+
+	if len(results) == 1 {
+		return &SingleSiteRunResult{
+			SiteSignResult: results[0],
+			Mode:           normMode,
+			Results:        results,
+		}, nil
+	}
+
+	// 双动作（auto）组合响应：绝不互相吞错，汇总两条结果并在 Results 完整返回
+	combined := results[0]
+	combined.DurationMs = totalDuration
+	combined.UpdatedAt = finished.Format(time.RFC3339)
+	parts := make([]string, 0, len(results))
+	var firstFailure *SiteSignResult
+	for i := range results {
+		r := results[i]
+		parts = append(parts, fmt.Sprintf("[%s] %s", actionDisplayName(r.Action), r.Message))
+		if isFailureStatus(r.Status) && firstFailure == nil {
+			cp := r
+			firstFailure = &cp
+		}
+	}
+	if firstFailure != nil {
+		combined.Status = firstFailure.Status
+	}
+	combined.Message = strings.Join(parts, "；")
+	return &SingleSiteRunResult{
+		SiteSignResult: combined,
+		Mode:           normMode,
+		Results:        results,
+	}, nil
 }
 
 func (p *autoSignInPlugin) recordSummary(ctx context.Context, summary *SignRunSummary, cleanDays int) {
@@ -392,10 +541,20 @@ func (p *autoSignInPlugin) recordSummary(ctx context.Context, summary *SignRunSu
 		if r.Status == StatusSkipped {
 			continue
 		}
+		act := inferResultAction(r)
+		r.Action = act
 		p.latest[r.SiteID] = r
+		if act == ActionLogin {
+			p.latestLogin[r.SiteID] = r
+		} else {
+			p.latestSignIn[r.SiteID] = r
+		}
 	}
 	p.history = append([]SignRunSummary{*summary}, p.history...)
 	cutoff := time.Now().AddDate(0, 0, -cleanDays)
+	if p.engine != nil && p.engine.nowFn != nil {
+		cutoff = p.engine.nowFn().AddDate(0, 0, -cleanDays)
+	}
 	kept := make([]SignRunSummary, 0, len(p.history))
 	for _, h := range p.history {
 		if len(kept) >= maxHistoryItems {
@@ -410,7 +569,17 @@ func (p *autoSignInPlugin) recordSummary(ctx context.Context, summary *SignRunSu
 
 	latestToSave := make(map[string]SiteSignResult, len(p.latest))
 	for id, rec := range p.latest {
-		latestToSave[fmt.Sprintf("%d", id)] = rec
+		latestToSave[sitePolicyKey(id)] = rec
+	}
+	actionLatestToSave := persistedActionLatest{
+		SignIn: make(map[string]SiteSignResult, len(p.latestSignIn)),
+		Login:  make(map[string]SiteSignResult, len(p.latestLogin)),
+	}
+	for id, rec := range p.latestSignIn {
+		actionLatestToSave.SignIn[sitePolicyKey(id)] = rec
+	}
+	for id, rec := range p.latestLogin {
+		actionLatestToSave.Login[sitePolicyKey(id)] = rec
 	}
 	historyToSave := append([]SignRunSummary(nil), p.history...)
 	host := p.host
@@ -418,6 +587,7 @@ func (p *autoSignInPlugin) recordSummary(ctx context.Context, summary *SignRunSu
 
 	if host != nil {
 		_ = host.KVSet(ctx, kvLatestResults, latestToSave)
+		_ = host.KVSet(ctx, kvLatestActionResults, actionLatestToSave)
 		_ = host.KVSet(ctx, kvRunHistory, historyToSave)
 	}
 }
@@ -431,24 +601,39 @@ func (p *autoSignInPlugin) loadPersistedState(ctx context.Context) {
 	}
 
 	if rawCfg, err := host.ConfigGet(ctx); err == nil && len(rawCfg) > 0 {
-		if b, merr := json.Marshal(rawCfg); merr == nil {
-			cfg := defaultConfig()
-			if uerr := json.Unmarshal(b, &cfg); uerr == nil {
-				if norm, verr := normalizeAndValidateConfig(cfg); verr == nil {
-					p.mu.Lock()
-					p.cfg = norm
-					p.mu.Unlock()
-				}
-			}
+		if norm, err := decodeRawConfig(rawCfg); err == nil {
+			p.mu.Lock()
+			p.cfg = norm
+			p.mu.Unlock()
 		}
 	}
 
 	var savedLatest map[string]SiteSignResult
 	if ok, err := host.KVGet(ctx, kvLatestResults, &savedLatest); err == nil && ok {
 		p.mu.Lock()
-		for _, rec := range savedLatest {
+		p.restoreLegacyLatestLocked(savedLatest)
+		p.mu.Unlock()
+	}
+
+	var savedActionLatest persistedActionLatest
+	if ok, err := host.KVGet(ctx, kvLatestActionResults, &savedActionLatest); err == nil && ok {
+		p.mu.Lock()
+		for _, rec := range savedActionLatest.SignIn {
 			if rec.SiteID > 0 {
-				p.latest[rec.SiteID] = rec
+				rec.Action = ActionSignIn
+				p.latestSignIn[rec.SiteID] = rec
+				if _, exists := p.latest[rec.SiteID]; !exists {
+					p.latest[rec.SiteID] = rec
+				}
+			}
+		}
+		for _, rec := range savedActionLatest.Login {
+			if rec.SiteID > 0 {
+				rec.Action = ActionLogin
+				p.latestLogin[rec.SiteID] = rec
+				if _, exists := p.latest[rec.SiteID]; !exists {
+					p.latest[rec.SiteID] = rec
+				}
 			}
 		}
 		p.mu.Unlock()
@@ -460,6 +645,43 @@ func (p *autoSignInPlugin) loadPersistedState(ctx context.Context) {
 		p.history = savedHistory
 		p.mu.Unlock()
 	}
+}
+
+// restoreLegacyLatestLocked 从 v1.0.0 的 latest_results 映射无损恢复分动作状态。
+func (p *autoSignInPlugin) restoreLegacyLatestLocked(saved map[string]SiteSignResult) {
+	for _, rec := range saved {
+		if rec.SiteID <= 0 {
+			continue
+		}
+		act := inferResultAction(rec)
+		rec.Action = act
+		p.latest[rec.SiteID] = rec
+		if act == ActionLogin {
+			p.latestLogin[rec.SiteID] = rec
+		} else {
+			p.latestSignIn[rec.SiteID] = rec
+		}
+	}
+}
+
+func decodeRawConfig(rawCfg map[string]any) (AutoSignInConfig, error) {
+	b, err := json.Marshal(rawCfg)
+	if err != nil {
+		return defaultConfig(), err
+	}
+	cfg := defaultConfig()
+	if err := json.Unmarshal(b, &cfg); err != nil {
+		return defaultConfig(), err
+	}
+	return normalizeAndValidateConfig(cfg)
+}
+
+func cloneResultMap(in map[int64]SiteSignResult) map[int64]SiteSignResult {
+	out := make(map[int64]SiteSignResult, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
 }
 
 func structToMap(v any) map[string]any {

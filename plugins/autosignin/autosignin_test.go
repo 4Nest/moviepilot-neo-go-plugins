@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"strings"
 	"sync"
@@ -41,7 +42,25 @@ func (f *fakeSiteFetcher) SendMessage(_ context.Context, req pluginsdk.NotifyMes
 	return &pluginsdk.NotifySendResponse{Success: true}, nil
 }
 
-func TestAutoSignInConfigValidation(t *testing.T) {
+func (f *fakeSiteFetcher) callsForSite(siteID int64) []pluginsdk.SiteFetchRequest {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []pluginsdk.SiteFetchRequest
+	for _, c := range f.calls {
+		if c.SiteID == siteID {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+func (f *fakeSiteFetcher) resetCalls() {
+	f.mu.Lock()
+	f.calls = nil
+	f.mu.Unlock()
+}
+
+func TestAutoSignInConfigValidationAndLegacyCompat(t *testing.T) {
 	if _, err := normalizeAndValidateConfig(AutoSignInConfig{Cron: "invalid"}); err == nil {
 		t.Fatalf("非法 Cron 必须返回错误")
 	}
@@ -67,9 +86,15 @@ func TestAutoSignInConfigValidation(t *testing.T) {
 		Cron:          "15 7 * * *",
 		SiteMode:      SiteModeExclude,
 		SelectedSites: []int64{3, 3, -1, 5},
-		RetryCount:    9,
-		Concurrency:   10,
-		TimeoutSec:    99,
+		SitePolicies: map[string]SitePolicy{
+			"1":    {SignIn: false, Login: true},
+			"bad":  {SignIn: true, Login: true},
+			"-2":   {SignIn: true, Login: false},
+			" 10 ": {SignIn: true, Login: true},
+		},
+		RetryCount:  9,
+		Concurrency: 10,
+		TimeoutSec:  99,
 	})
 	if err != nil {
 		t.Fatalf("合法配置校验失败: %v", err)
@@ -77,19 +102,77 @@ func TestAutoSignInConfigValidation(t *testing.T) {
 	if len(cfg.SelectedSites) != 2 || cfg.RetryCount != 3 || cfg.Concurrency != 4 || cfg.TimeoutSec != 30 {
 		t.Fatalf("边界裁剪不符合预期: %+v", cfg)
 	}
+	if len(cfg.SitePolicies) != 2 || !cfg.SitePolicies["1"].Login || cfg.SitePolicies["1"].SignIn || !cfg.SitePolicies["10"].SignIn || !cfg.SitePolicies["10"].Login {
+		t.Fatalf("SitePolicies 规范化不符合预期: %+v", cfg.SitePolicies)
+	}
+
+	// 验证 v1.0.0 旧配置（不含 site_policies）无损兼容
+	legacyIncludeRaw := map[string]any{
+		"enabled":        true,
+		"cron":           "0 8 * * *",
+		"site_mode":      "include",
+		"selected_sites": []int64{1, 3},
+	}
+	legacyInc, err := decodeRawConfig(legacyIncludeRaw)
+	if err != nil {
+		t.Fatalf("加载旧版 include 配置失败: %v", err)
+	}
+	if p := resolveSitePolicy(1, legacyInc); !p.SignIn || p.Login {
+		t.Fatalf("旧版 include 站点 1 应默认启用签到: %+v", p)
+	}
+	if p := resolveSitePolicy(2, legacyInc); p.SignIn || p.Login {
+		t.Fatalf("旧版 include 未选中站点 2 应保持关闭: %+v", p)
+	}
+
+	legacyExcludeRaw := map[string]any{
+		"enabled":        true,
+		"cron":           "0 8 * * *",
+		"site_mode":      "exclude",
+		"selected_sites": []int64{2},
+	}
+	legacyExc, err := decodeRawConfig(legacyExcludeRaw)
+	if err != nil {
+		t.Fatalf("加载旧版 exclude 配置失败: %v", err)
+	}
+	if p := resolveSitePolicy(1, legacyExc); !p.SignIn || p.Login {
+		t.Fatalf("旧版 exclude 非排除站点 1 应启用签到: %+v", p)
+	}
+	if p := resolveSitePolicy(2, legacyExc); p.SignIn || p.Login {
+		t.Fatalf("旧版 exclude 排除站点 2 应保持关闭: %+v", p)
+	}
+
+	legacyAllRaw := map[string]any{
+		"enabled":   true,
+		"cron":      "0 8 * * *",
+		"site_mode": "all",
+	}
+	legacyAll, err := decodeRawConfig(legacyAllRaw)
+	if err != nil {
+		t.Fatalf("加载旧版 all 配置失败: %v", err)
+	}
+	if p := resolveSitePolicy(99, legacyAll); !p.SignIn || p.Login {
+		t.Fatalf("旧版 all 任意启用站点应默认启用签到: %+v", p)
+	}
+
+	// 显式 site_policies 优先级高于默认策略
+	legacyAll.SitePolicies["99"] = SitePolicy{SignIn: false, Login: true}
+	if p := resolveSitePolicy(99, legacyAll); p.SignIn || !p.Login {
+		t.Fatalf("显式 site_policies 应优先覆盖 site_mode=all: %+v", p)
+	}
 }
 
-func TestSignEngineMultiProtocolAndFilters(t *testing.T) {
+func TestSignEngineMultiProtocolAndSplitLoginMode(t *testing.T) {
 	fetcher := &fakeSiteFetcher{
 		sites: []pluginsdk.SiteSummary{
-			{ID: 1, Name: "TestNexus", Domain: "nexus.example.com", Enabled: true},
-			{ID: 2, Name: "TestAlready", Domain: "already.example.com", Enabled: true},
-			{ID: 3, Name: "TestExpired", Domain: "expired.example.com", Enabled: true},
-			{ID: 4, Name: "TestTTG", Domain: "ttg.example.com", Enabled: true},
-			{ID: 5, Name: "TestVisitOnly", Domain: "visit.example.com", Enabled: true},
-			{ID: 6, Name: "TestCustomPost", Domain: "custom.example.com", Enabled: true},
-			{ID: 7, Name: "TestPublic", Domain: "public.example.com", Enabled: true, Public: true},
-			{ID: 8, Name: "TestDisabled", Domain: "disabled.example.com", Enabled: false},
+			{ID: 1, Name: "SiteNexus", Domain: "nexus.example.com", Enabled: true},
+			{ID: 2, Name: "SiteAlready", Domain: "already.example.com", Enabled: true},
+			{ID: 3, Name: "SiteExpired", Domain: "expired.example.com", Enabled: true},
+			{ID: 4, Name: "SiteTTG", Domain: "ttg.example.com", Enabled: true},
+			{ID: 5, Name: "SiteLoginOnly", Domain: "loginonly.example.com", Enabled: true},
+			{ID: 6, Name: "SiteCustomPost", Domain: "custom.example.com", Enabled: true},
+			{ID: 7, Name: "SiteDual", Domain: "dual.example.com", Enabled: true},
+			{ID: 8, Name: "SitePublic", Domain: "public.example.com", Enabled: true, Public: true},
+			{ID: 9, Name: "SiteDisabled", Domain: "disabled.example.com", Enabled: false},
 		},
 		handlers: map[int64]func(req pluginsdk.SiteFetchRequest) (*pluginsdk.SiteFetchResponse, error){
 			1: func(req pluginsdk.SiteFetchRequest) (*pluginsdk.SiteFetchResponse, error) {
@@ -141,7 +224,7 @@ func TestSignEngineMultiProtocolAndFilters(t *testing.T) {
 				if req.URL == "/" {
 					return &pluginsdk.SiteFetchResponse{
 						StatusCode: 200,
-						FinalURL:   "https://visit.example.com/",
+						FinalURL:   "https://loginonly.example.com/",
 						Body:       `<html><body>欢迎回来 <a href="usercp.php">控制面板</a> <a href="logout.php">退出</a></body></html>`,
 					}, nil
 				}
@@ -157,17 +240,35 @@ func TestSignEngineMultiProtocolAndFilters(t *testing.T) {
 				}
 				return &pluginsdk.SiteFetchResponse{StatusCode: 404}, nil
 			},
+			7: func(req pluginsdk.SiteFetchRequest) (*pluginsdk.SiteFetchResponse, error) {
+				// 站点 7 同时开启签到与模拟登录：签到接口返回 500 模拟失败，首页模拟登录正常，验证不互相吞错
+				if req.URL == "/" {
+					return &pluginsdk.SiteFetchResponse{
+						StatusCode: 200,
+						FinalURL:   "https://dual.example.com/",
+						Body:       `<html><body>欢迎回来 <a href="torrents.php">种子</a> <a href="logout.php">退出</a></body></html>`,
+					}, nil
+				}
+				if req.URL == "/attendance.php" {
+					return &pluginsdk.SiteFetchResponse{StatusCode: 500, Body: "internal error"}, nil
+				}
+				return &pluginsdk.SiteFetchResponse{StatusCode: 404}, nil
+			},
 		},
 	}
 
 	engine := newSignEngine(fetcher)
-	engine.nowFn = func() time.Time { return time.Date(2026, 12, 18, 8, 0, 0, 0, time.UTC) }
+	engine.nowFn = func() time.Time { return time.Date(2026, 12, 19, 8, 0, 0, 0, time.UTC) }
 	engine.sleepFn = func(context.Context, time.Duration) error { return nil }
 
 	cfg := defaultConfig()
 	cfg.DelayMinSec = 0
 	cfg.DelayMaxSec = 0
 	cfg.RetryCount = 0
+	cfg.SitePolicies = map[string]SitePolicy{
+		"5": {SignIn: false, Login: true}, // 仅模拟登录
+		"7": {SignIn: true, Login: true},  // 签到 + 模拟登录双勾
+	}
 	cfg.CustomRules = []CustomSiteRule{
 		{
 			SiteID:          6,
@@ -179,52 +280,305 @@ func TestSignEngineMultiProtocolAndFilters(t *testing.T) {
 		},
 	}
 
-	summary, err := engine.RunBatch(context.Background(), cfg, map[int64]SiteSignResult{}, "manual", false)
+	summary, err := engine.RunBatch(context.Background(), cfg, map[int64]SiteSignResult{}, map[int64]SiteSignResult{}, "manual", RunModeAuto, false)
 	if err != nil {
-		t.Fatalf("RunBatch 失败: %v", err)
+		t.Fatalf("RunBatch(auto) 失败: %v", err)
 	}
-	if summary.TotalSites != 6 {
-		t.Fatalf("应过滤掉公开站与禁用站仅保留 6 站，实际=%d", summary.TotalSites)
+	// 站点 1..7 均启用且非公开，共 7 站；站点 7 双勾 => 总动作 8 项
+	if summary.TotalSites != 7 || summary.TotalTasks != 8 || len(summary.Results) != 8 {
+		t.Fatalf("站点数/任务数不符合预期: sites=%d tasks=%d results=%d", summary.TotalSites, summary.TotalTasks, len(summary.Results))
 	}
-	if summary.SignedCount != 3 || summary.AlreadyCount != 1 || summary.VisitedCount != 1 || summary.ExpiredCount != 1 {
-		t.Fatalf("签到汇总统计不符合预期: %+v", summary)
-	}
-
-	byID := make(map[int64]SiteSignResult)
-	for _, r := range summary.Results {
-		byID[r.SiteID] = r
-	}
-	if byID[1].Status != StatusSigned || byID[1].StreakDays != 12 || !strings.Contains(byID[1].BonusText, "50.5") {
-		t.Fatalf("NexusPHP 首次签到提取异常: %+v", byID[1])
-	}
-	if byID[2].Status != StatusAlready || byID[2].StreakDays != 8 {
-		t.Fatalf("已签到识别异常: %+v", byID[2])
-	}
-	if byID[3].Status != StatusCookieExpired {
-		t.Fatalf("登录页重定向未识别为 cookie_expired: %+v", byID[3])
-	}
-	if byID[4].Status != StatusSigned || byID[4].Strategy != "ttg:/signed.php" || byID[4].StreakDays != 5 {
-		t.Fatalf("TTG 自动提取表单并 POST 签到异常: %+v", byID[4])
-	}
-	if byID[5].Status != StatusVisited {
-		t.Fatalf("无独立签到入口站点未回退首页保活: %+v", byID[5])
-	}
-	if byID[6].Status != StatusSigned || byID[6].Strategy != "custom:/api/v1/checkin" {
-		t.Fatalf("自定义 POST 签到规则异常: %+v", byID[6])
+	if summary.SignedCount != 3 || summary.AlreadyCount != 1 || summary.LoggedInCount != 2 || summary.ExpiredCount != 1 || summary.FailedCount != 1 {
+		t.Fatalf("汇总统计不符合预期: %+v", summary)
 	}
 
-	// 二次非强制执行应跳过今日已完成签到的 5 站，仅重试 Cookie 失效站
-	summary2, err := engine.RunBatch(context.Background(), cfg, byID, "manual", false)
+	// 验证仅模拟登录站（站点 5）绝不请求任何签到接口
+	for _, c := range fetcher.callsForSite(5) {
+		if strings.Contains(c.URL, "attendance") || strings.Contains(c.URL, "sign") {
+			t.Fatalf("模拟登录模式绝不能请求签到接口，实际请求: %+v", c)
+		}
+	}
+
+	// 验证站点 7 的双动作结果均保留且不互相吞错
+	var dualSignIn, dualLogin *SiteSignResult
+	latestSignIn := make(map[int64]SiteSignResult)
+	latestLogin := make(map[int64]SiteSignResult)
+	for i := range summary.Results {
+		r := summary.Results[i]
+		if r.Action == ActionLogin {
+			latestLogin[r.SiteID] = r
+		} else {
+			latestSignIn[r.SiteID] = r
+		}
+		if r.SiteID == 7 && r.Action == ActionSignIn {
+			cp := r
+			dualSignIn = &cp
+		}
+		if r.SiteID == 7 && r.Action == ActionLogin {
+			cp := r
+			dualLogin = &cp
+		}
+	}
+	if dualSignIn == nil || dualLogin == nil {
+		t.Fatalf("双勾站点必须同时记录签到与模拟登录两条结果: signIn=%v login=%v", dualSignIn, dualLogin)
+	}
+	if dualSignIn.Status != StatusFailed || dualLogin.Status != StatusLoggedIn {
+		t.Fatalf("双勾站点结果不应互相吞错: signIn=%+v login=%+v", dualSignIn, dualLogin)
+	}
+
+	// 验证仅运行模拟登录模式（RunModeLogin）仅针对已勾模拟登录的站点 5 和 7
+	fetcher.resetCalls()
+	loginOnlySum, err := engine.RunBatch(context.Background(), cfg, map[int64]SiteSignResult{}, map[int64]SiteSignResult{}, "manual", RunModeLogin, false)
 	if err != nil {
-		t.Fatalf("二次 RunBatch 失败: %v", err)
+		t.Fatalf("RunBatch(login) 失败: %v", err)
 	}
-	if summary2.SkippedCount != 5 || summary2.ExpiredCount != 1 {
-		t.Fatalf("非强制二次签到应跳过今日已签 5 站，实际: %+v", summary2)
+	if loginOnlySum.TotalSites != 2 || loginOnlySum.LoggedInCount != 2 {
+		t.Fatalf("仅模拟登录批量应执行 2 站并全部成功: %+v", loginOnlySum)
+	}
+	for _, r := range loginOnlySum.Results {
+		if r.Action != ActionLogin {
+			t.Fatalf("RunModeLogin 结果动作必须为 login: %+v", r)
+		}
 	}
 
-	// 校验汇总通知文案包含异常与成功信息
+	// 验证仅运行签到模式（RunModeSignIn）不会因今日已模拟登录过而误跳过签到，且不包含仅模拟登录站 5
+	signOnlySum, err := engine.RunBatch(context.Background(), cfg, map[int64]SiteSignResult{}, latestLogin, "manual", RunModeSignIn, false)
+	if err != nil {
+		t.Fatalf("RunBatch(signin) 失败: %v", err)
+	}
+	if signOnlySum.TotalSites != 6 {
+		t.Fatalf("RunModeSignIn 应覆盖 6 个已启用签到站点（排除仅模拟登录站 5），实际=%d", signOnlySum.TotalSites)
+	}
+	for _, r := range signOnlySum.Results {
+		if r.SiteID == 5 {
+			t.Fatalf("仅模拟登录站 5 不应进入 RunModeSignIn")
+		}
+		if r.Status == StatusSkipped {
+			t.Fatalf("今日仅模拟登录成功不应导致签到被跳过: %+v", r)
+		}
+	}
+
+	// 非强制二次 auto 执行：今日已成功的 4 项签到 + 2 项模拟登录 = 6 项跳过，仅重试 1 个 Cookie 失效 + 1 个签到失败
+	summary2, err := engine.RunBatch(context.Background(), cfg, latestSignIn, latestLogin, "manual", RunModeAuto, false)
+	if err != nil {
+		t.Fatalf("二次 RunBatch(auto) 失败: %v", err)
+	}
+	if summary2.SkippedCount != 6 || summary2.ExpiredCount != 1 || summary2.FailedCount != 1 {
+		t.Fatalf("非强制二次执行跳过计数不符合预期: %+v", summary2)
+	}
+
+	// 校验汇总通知文案区分 [签到] 与 [模拟登录]
 	title, body := buildNotifyText(summary)
-	if !strings.Contains(title, "异常 1") || !strings.Contains(body, "TestExpired") || !strings.Contains(body, "TestNexus") {
+	if !strings.Contains(title, "异常 2") || !strings.Contains(body, "[签到]") || !strings.Contains(body, "[模拟登录]") {
 		t.Fatalf("通知汇总文案不符合预期: title=%q body=%q", title, body)
+	}
+}
+
+func TestPluginActionsSingleModeHistoryAndRace(t *testing.T) {
+	fetcher := &fakeSiteFetcher{
+		sites: []pluginsdk.SiteSummary{
+			{ID: 10, Name: "SiteA", Domain: "sitea.example.com", Enabled: true},
+			{ID: 20, Name: "SiteB", Domain: "siteb.example.com", Enabled: true},
+		},
+		handlers: map[int64]func(req pluginsdk.SiteFetchRequest) (*pluginsdk.SiteFetchResponse, error){
+			10: func(req pluginsdk.SiteFetchRequest) (*pluginsdk.SiteFetchResponse, error) {
+				switch req.URL {
+				case "/attendance.php":
+					return &pluginsdk.SiteFetchResponse{
+						StatusCode: 200,
+						FinalURL:   "https://sitea.example.com/attendance.php",
+						Body:       `签到成功，连续签到 3 天`,
+					}, nil
+				case "/":
+					return &pluginsdk.SiteFetchResponse{
+						StatusCode: 200,
+						FinalURL:   "https://sitea.example.com/",
+						Body:       `<a href="logout.php">退出</a> 魔力值`,
+					}, nil
+				default:
+					return &pluginsdk.SiteFetchResponse{StatusCode: 404}, nil
+				}
+			},
+			20: func(req pluginsdk.SiteFetchRequest) (*pluginsdk.SiteFetchResponse, error) {
+				if req.URL == "/" {
+					return &pluginsdk.SiteFetchResponse{
+						StatusCode: 200,
+						FinalURL:   "https://siteb.example.com/",
+						Body:       `<html><body><a href="usercp.php">控制面板</a></body></html>`,
+					}, nil
+				}
+				return &pluginsdk.SiteFetchResponse{StatusCode: 404}, nil
+			},
+		},
+	}
+
+	p := newAutoSignInPlugin()
+	eng := newSignEngine(fetcher)
+	eng.nowFn = func() time.Time { return time.Date(2026, 12, 19, 9, 0, 0, 0, time.UTC) }
+	eng.sleepFn = func(context.Context, time.Duration) error { return nil }
+	p.engine = eng
+
+	// 1. 验证旧版 KV 状态无损恢复
+	p.mu.Lock()
+	p.restoreLegacyLatestLocked(map[string]SiteSignResult{
+		"10": {SiteID: 10, SiteName: "SiteA", Status: StatusSigned, SignedDate: "2026-12-18"},
+		"20": {SiteID: 20, SiteName: "SiteB", Status: StatusVisited, SignedDate: "2026-12-18"},
+	})
+	p.mu.Unlock()
+	if p.latestSignIn[10].Action != ActionSignIn || p.latestLogin[20].Action != ActionLogin {
+		t.Fatalf("旧版 latest_results 恢复动作归类错误: signIn=%+v login=%+v", p.latestSignIn[10], p.latestLogin[20])
+	}
+
+	type actionEnvelope struct {
+		Success bool            `json:"success"`
+		Message string          `json:"message"`
+		Data    json.RawMessage `json:"data"`
+	}
+	decodeResp := func(t *testing.T, resp *pluginsdk.ActionResponse) actionEnvelope {
+		t.Helper()
+		var env actionEnvelope
+		if err := json.Unmarshal(resp.Body, &env); err != nil {
+			t.Fatalf("解析响应 JSON 失败: %v body=%s", err, string(resp.Body))
+		}
+		return env
+	}
+
+	// 2. 通过 POST /config 保存每站独立策略：SiteA 双勾，SiteB 仅模拟登录
+	cfgBody, _ := json.Marshal(AutoSignInConfig{
+		Enabled:         true,
+		Cron:            "0 8 * * *",
+		SkipSignedToday: true,
+		SiteMode:        SiteModeAll,
+		SitePolicies: map[string]SitePolicy{
+			"10": {SignIn: true, Login: true},
+			"20": {SignIn: false, Login: true},
+		},
+		DelayMinSec: 0,
+		DelayMaxSec: 0,
+		RetryCount:  0,
+		Concurrency: 2,
+		TimeoutSec:  10,
+		CleanDays:   30,
+	})
+	saveEnv := decodeResp(t, p.HandleAction(context.Background(), &pluginsdk.ActionRequest{
+		Action: "/config",
+		Method: "POST",
+		Body:   cfgBody,
+	}))
+	if !saveEnv.Success {
+		t.Fatalf("保存配置失败: %s", saveEnv.Message)
+	}
+
+	// 3. 单站手动执行 mode=login（SiteB，绝不请求签到接口）
+	fetcher.resetCalls()
+	loginEnv := decodeResp(t, p.HandleAction(context.Background(), &pluginsdk.ActionRequest{
+		Action: "/site/sign",
+		Method: "POST",
+		Body:   []byte(`{"site_id":20,"mode":"login"}`),
+	}))
+	if !loginEnv.Success {
+		t.Fatalf("单站模拟登录失败: %s", loginEnv.Message)
+	}
+	for _, c := range fetcher.callsForSite(20) {
+		if strings.Contains(c.URL, "attendance") || strings.Contains(c.URL, "sign") {
+			t.Fatalf("单站 mode=login 不应请求签到路径: %+v", c)
+		}
+	}
+
+	// 4. 单站手动执行 mode=signin（SiteB 无签到接口 -> 返回明确失败且提示可改用模拟登录）
+	signUnsupEnv := decodeResp(t, p.HandleAction(context.Background(), &pluginsdk.ActionRequest{
+		Action: "/site/sign",
+		Method: "POST",
+		Body:   []byte(`{"site_id":20,"mode":"signin"}`),
+	}))
+	if !signUnsupEnv.Success {
+		t.Fatalf("动作调用应正常返回结果对象: %s", signUnsupEnv.Message)
+	}
+	var unsupRes SingleSiteRunResult
+	if err := json.Unmarshal(signUnsupEnv.Data, &unsupRes); err != nil {
+		t.Fatalf("解析单站签到响应失败: %v", err)
+	}
+	if unsupRes.Status != StatusFailed || unsupRes.Action != ActionSignIn {
+		t.Fatalf("无签到接口站点手动 signin 应返回 failed 且 action=signin: %+v", unsupRes)
+	}
+
+	// 5. 单站手动执行 mode=auto（SiteA 双勾 -> 返回两条结果并写入历史）
+	autoEnv := decodeResp(t, p.HandleAction(context.Background(), &pluginsdk.ActionRequest{
+		Action: "/site/sign",
+		Method: "POST",
+		Body:   []byte(`{"site_id":10,"mode":"auto"}`),
+	}))
+	if !autoEnv.Success {
+		t.Fatalf("单站 mode=auto 失败: %s", autoEnv.Message)
+	}
+	var autoRes SingleSiteRunResult
+	if err := json.Unmarshal(autoEnv.Data, &autoRes); err != nil {
+		t.Fatalf("解析单站 auto 响应失败: %v", err)
+	}
+	if len(autoRes.Results) != 2 {
+		t.Fatalf("双勾站点 mode=auto 应返回 2 条子结果: %+v", autoRes)
+	}
+
+	// 6. 检查 /overview 概览返回分动作最新记录与 KPI
+	ovEnv := decodeResp(t, p.HandleAction(context.Background(), &pluginsdk.ActionRequest{
+		Action: "/overview",
+		Method: "GET",
+	}))
+	if !ovEnv.Success {
+		t.Fatalf("/overview 失败: %s", ovEnv.Message)
+	}
+	var ov struct {
+		History []SignRunSummary `json:"history"`
+		KPI     struct {
+			SignInEnabled int `json:"signin_enabled_sites"`
+			LoginEnabled  int `json:"login_enabled_sites"`
+		} `json:"kpi"`
+	}
+	if err := json.Unmarshal(ovEnv.Data, &ov); err != nil {
+		t.Fatalf("反序列化 overview 失败: %v", err)
+	}
+	if ov.KPI.SignInEnabled != 1 || ov.KPI.LoginEnabled != 2 {
+		t.Fatalf("overview KPI 统计不符合预期: %+v", ov.KPI)
+	}
+	if len(ov.History) < 3 || ov.History[0].Mode != RunModeAuto || len(ov.History[0].Results) != 2 {
+		t.Fatalf("历史记录动作与模式落盘不符合预期: %+v", ov.History)
+	}
+
+	// 7. 并发竞态验证（/overview + /site/sign + /run 并发）
+	var wg sync.WaitGroup
+	for i := 0; i < 6; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			switch idx % 3 {
+			case 0:
+				_ = p.HandleAction(context.Background(), &pluginsdk.ActionRequest{Action: "/overview", Method: "GET"})
+			case 1:
+				_ = p.HandleAction(context.Background(), &pluginsdk.ActionRequest{
+					Action: "/site/sign",
+					Method: "POST",
+					Body:   []byte(`{"site_id":10,"mode":"login"}`),
+				})
+			default:
+				_ = p.HandleAction(context.Background(), &pluginsdk.ActionRequest{
+					Action: "/run",
+					Method: "POST",
+					Body:   []byte(`{"mode":"login","force":true}`),
+				})
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	// 8. 验证清空历史同步清理分动作状态
+	clearEnv := decodeResp(t, p.HandleAction(context.Background(), &pluginsdk.ActionRequest{Action: "/history/clear", Method: "POST"}))
+	if !clearEnv.Success {
+		t.Fatalf("清空历史失败: %s", clearEnv.Message)
+	}
+	p.mu.RLock()
+	empty := len(p.history) == 0 && len(p.latestSignIn) == 0 && len(p.latestLogin) == 0 && len(p.latest) == 0
+	p.mu.RUnlock()
+	if !empty {
+		t.Fatalf("清空历史后内存快照未清空")
 	}
 }

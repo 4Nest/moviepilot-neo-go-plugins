@@ -56,7 +56,7 @@ func (p *autoSignInPlugin) Manifest() pluginsdk.Manifest {
 		Name:             "站点自动签到",
 		Version:          pluginVersion,
 		MinCoreVersion:   "1.0.4",
-		Description:      "PT 站点每日自动签到与模拟登录保活助手：支持每站独立勾选「签到」与「模拟登录」，通过宿主受控 SiteFetch 能力桥无缝复用主程序站点 Cookie、UA 与代理。",
+		Description:      "PT 站点每日自动签到与模拟登录保活助手：支持每站独立勾选「签到」与「模拟登录」，通过宿主受控 SiteFetch 能力桥无缝复用主程序站点 Cookie、API Key、UA 与代理。",
 		Binary:           "autosignin",
 		Permissions: []string{
 			pluginsdk.PermConfigRead,
@@ -245,16 +245,18 @@ func (p *autoSignInPlugin) handleOverview(ctx context.Context) *pluginsdk.Action
 		}
 	}
 
-	today := time.Now().Format("2006-01-02")
+	now := time.Now()
 	if engine != nil && engine.nowFn != nil {
-		today = engine.nowFn().Format("2006-01-02")
+		now = engine.nowFn()
 	}
+	today := now.Format("2006-01-02")
 
 	todayOK, todaySignInOK, todayLoginOK, todayFail, todayCaptcha := 0, 0, 0, 0, 0
 	targetedCount, signInEnabledCount, loginEnabledCount := 0, 0, 0
 
 	type siteRowView struct {
 		pluginsdk.SiteSummary
+		SiteToday    string          `json:"site_today,omitempty"`
 		Policy       SitePolicy      `json:"policy"`
 		Targeted     bool            `json:"targeted"`
 		Latest       *SiteSignResult `json:"latest,omitempty"`
@@ -266,6 +268,7 @@ func (p *autoSignInPlugin) handleOverview(ctx context.Context) *pluginsdk.Action
 		if s.Public {
 			continue
 		}
+		siteToday := siteCalendarDate(s, now)
 		policy := resolveSitePolicy(s.ID, cfg)
 		targeted := s.Enabled && (policy.SignIn || policy.Login)
 		if s.Enabled {
@@ -294,11 +297,11 @@ func (p *autoSignInPlugin) handleOverview(ctx context.Context) *pluginsdk.Action
 			loginPtr = &cp
 		}
 
-		// 今日统计：按站点计算今日正常与今日异常，同时统计分动作成功与需验证码数量
+		// 今日统计：按站点归属时区自然日计算今日正常与今日异常，同时统计分动作成功与需验证码数量
 		siteHasTodayOK := false
 		siteHasTodayFail := false
 		siteHasTodayCaptcha := false
-		if signInPtr != nil && signInPtr.SignedDate == today {
+		if signInPtr != nil && signInPtr.SignedDate == siteToday {
 			if isSuccessStatus(signInPtr.Status) {
 				todaySignInOK++
 				siteHasTodayOK = true
@@ -309,7 +312,7 @@ func (p *autoSignInPlugin) handleOverview(ctx context.Context) *pluginsdk.Action
 				}
 			}
 		}
-		if loginPtr != nil && loginPtr.SignedDate == today {
+		if loginPtr != nil && loginPtr.SignedDate == siteToday {
 			if isSuccessStatus(loginPtr.Status) {
 				todayLoginOK++
 				siteHasTodayOK = true
@@ -321,7 +324,7 @@ func (p *autoSignInPlugin) handleOverview(ctx context.Context) *pluginsdk.Action
 			}
 		}
 		// 兼容仅有旧版 latest 的记录
-		if signInPtr == nil && loginPtr == nil && latestPtr != nil && latestPtr.SignedDate == today {
+		if signInPtr == nil && loginPtr == nil && latestPtr != nil && latestPtr.SignedDate == siteToday {
 			if isSuccessStatus(latestPtr.Status) {
 				siteHasTodayOK = true
 			} else if isFailureStatus(latestPtr.Status) {
@@ -342,6 +345,7 @@ func (p *autoSignInPlugin) handleOverview(ctx context.Context) *pluginsdk.Action
 
 		rows = append(rows, siteRowView{
 			SiteSummary:  s,
+			SiteToday:    siteToday,
 			Policy:       policy,
 			Targeted:     targeted,
 			Latest:       latestPtr,
@@ -397,6 +401,16 @@ func (p *autoSignInPlugin) handleSaveConfig(ctx context.Context, req *pluginsdk.
 	return pluginsdk.OK(normalized, "配置已保存")
 }
 
+func withBudgetIfAbsent(ctx context.Context, budget time.Duration) (context.Context, context.CancelFunc) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if _, hasDeadline := ctx.Deadline(); hasDeadline || budget <= 0 {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, budget)
+}
+
 func (p *autoSignInPlugin) executeBatch(ctx context.Context, trigger string, mode string, force bool) (*SignRunSummary, error) {
 	if !p.running.CompareAndSwap(false, true) {
 		return nil, fmt.Errorf("已有签到/模拟登录任务正在运行中，请稍后再试")
@@ -414,7 +428,9 @@ func (p *autoSignInPlugin) executeBatch(ctx context.Context, trigger string, mod
 	if engine == nil {
 		return nil, fmt.Errorf("签到引擎尚未初始化")
 	}
-	summary, err := engine.RunBatch(ctx, cfg, latestSignInCopy, latestLoginCopy, trigger, mode, force)
+	runCtx, cancel := withBudgetIfAbsent(ctx, 9*time.Minute)
+	defer cancel()
+	summary, err := engine.RunBatch(runCtx, cfg, latestSignInCopy, latestLoginCopy, trigger, mode, force)
 	if err != nil {
 		return nil, err
 	}
@@ -488,14 +504,16 @@ func (p *autoSignInPlugin) executeSingle(ctx context.Context, siteID int64, mode
 	}
 
 	started := engine.nowFn()
+	runCtx, cancel := withBudgetIfAbsent(ctx, 45*time.Second)
+	defer cancel()
 	results := make([]SiteSignResult, 0, len(actions))
 	var totalDuration int64
 	for _, act := range actions {
 		var r SiteSignResult
 		if act == ActionLogin {
-			r = engine.LoginOne(ctx, *target, cfg)
+			r = engine.LoginOne(runCtx, *target, cfg)
 		} else {
-			r = engine.SignOne(ctx, *target, cfg)
+			r = engine.SignOne(runCtx, *target, cfg)
 		}
 		totalDuration += r.DurationMs
 		results = append(results, r)
@@ -600,9 +618,11 @@ func (p *autoSignInPlugin) recordSummary(ctx context.Context, summary *SignRunSu
 	p.mu.Unlock()
 
 	if host != nil {
-		_ = host.KVSet(ctx, kvLatestResults, latestToSave)
-		_ = host.KVSet(ctx, kvLatestActionResults, actionLatestToSave)
-		_ = host.KVSet(ctx, kvRunHistory, historyToSave)
+		kvCtx, kvCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer kvCancel()
+		_ = host.KVSet(kvCtx, kvLatestResults, latestToSave)
+		_ = host.KVSet(kvCtx, kvLatestActionResults, actionLatestToSave)
+		_ = host.KVSet(kvCtx, kvRunHistory, historyToSave)
 	}
 }
 

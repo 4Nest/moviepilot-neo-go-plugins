@@ -86,6 +86,10 @@ interface SiteRowView {
   domain: string
   enabled: boolean
   public?: boolean
+  schema?: string
+  has_api_key?: boolean
+  has_cookie?: boolean
+  site_today?: string
   policy?: SitePolicy
   targeted: boolean
   latest?: SiteSignResult
@@ -366,10 +370,34 @@ function compactBonusBadge(raw?: string): string {
   return txt.startsWith('+') ? txt : `+${txt}`
 }
 
+function isAPIKeySite(s?: SiteRowView): boolean {
+  return Boolean(s?.schema && s.schema.toLowerCase() === 'sunnypt')
+}
+
+function isAPIKeySiteOrResult(s?: SiteRowView, r?: SiteSignResult): boolean {
+  if (r?.strategy) return r.strategy.startsWith('api:')
+  return isAPIKeySite(s)
+}
+
+function getStatusMetaForResult(r: SiteSignResult, s?: SiteRowView): { label: string; tone: 'ok' | 'info' | 'warn' | 'err' | 'neutral' } {
+  const apiChannel = isAPIKeySiteOrResult(s, r)
+  if (r.status === 'cookie_expired' && apiChannel) {
+    return {
+      label: r.strategy === 'api:sunnypt:missing_key' ? '缺少 API Key' : 'API Key 失效',
+      tone: 'err',
+    }
+  }
+  if (r.status === 'logged_in' && apiChannel) {
+    return { label: 'API 有效', tone: 'info' }
+  }
+  return STATUS_META[r.status] || { label: r.status, tone: 'neutral' as const }
+}
+
 /** 统一判断站点是否处于「需关注」状态（与工具条计数和筛选完全一致） */
 function isSiteNeedsAttention(s: SiteRowView, today: string, pol: SitePolicy): boolean {
-  const signToday = s.latest_signin && s.latest_signin.signed_date === today ? s.latest_signin : undefined
-  const loginToday = s.latest_login && s.latest_login.signed_date === today ? s.latest_login : undefined
+  const effectiveToday = s.site_today || today
+  const signToday = s.latest_signin && s.latest_signin.signed_date === effectiveToday ? s.latest_signin : undefined
+  const loginToday = s.latest_login && s.latest_login.signed_date === effectiveToday ? s.latest_login : undefined
   if (isFailureStatus(signToday?.status) || isFailureStatus(loginToday?.status)) {
     return true
   }
@@ -390,10 +418,11 @@ function buildRowStatusPresentation(
   pol: SitePolicy,
   policyModified: boolean,
 ): RowStatusPresentation {
+  const effectiveToday = s.site_today || today
   const signRec = s.latest_signin
   const loginRec = s.latest_login
-  const signIsToday = Boolean(signRec && signRec.signed_date === today)
-  const loginIsToday = Boolean(loginRec && loginRec.signed_date === today)
+  const signIsToday = Boolean(signRec && signRec.signed_date === effectiveToday)
+  const loginIsToday = Boolean(loginRec && loginRec.signed_date === effectiveToday)
 
   const tooltipParts: string[] = []
   if (signRec) {
@@ -401,10 +430,11 @@ function buildRowStatusPresentation(
   } else {
     tooltipParts.push(`签到: ${pol.signin ? '待今日执行' : '未启用'}`)
   }
+  const loginTrackName = isAPIKeySite(s) ? 'API 校验' : '模拟登录'
   if (loginRec) {
-    tooltipParts.push(`模拟登录(${loginRec.signed_date} ${formatTimeClock(loginRec.updated_at)}): ${loginRec.message}`)
+    tooltipParts.push(`${loginTrackName}(${loginRec.signed_date} ${formatTimeClock(loginRec.updated_at)}): ${loginRec.message}`)
   } else {
-    tooltipParts.push(`模拟登录: ${pol.login ? '待今日执行' : '未启用'}`)
+    tooltipParts.push(`${loginTrackName}: ${pol.login ? '待今日执行' : '未启用'}`)
   }
   const tooltip = tooltipParts.join('\n')
 
@@ -441,14 +471,7 @@ function buildRowStatusPresentation(
     null
   if (todayFail) {
     const clock = formatTimeClock(todayFail.updated_at)
-    const label =
-      todayFail.status === 'cookie_expired'
-        ? 'Cookie 失效'
-        : todayFail.status === 'cloudflare'
-          ? 'CF 质询'
-          : todayFail.status === 'captcha_required'
-            ? '需验证码'
-            : '执行失败'
+    const label = getStatusMetaForResult(todayFail, s).label
     const isWarn = todayFail.status === 'cloudflare' || todayFail.status === 'captcha_required'
     return {
       mode: 'text',
@@ -483,12 +506,13 @@ function buildRowStatusPresentation(
     }
   }
 
-  // 4. 今日模拟登录保活有效
+  // 4. 今日模拟登录保活 / API 连通性校验有效
   if (loginIsToday && isSuccessStatus(loginRec?.status)) {
     const clock = formatTimeClock(loginRec?.updated_at)
+    const okLabel = isAPIKeySiteOrResult(s, loginRec) ? 'API 有效' : '保活有效'
     return {
       mode: 'text',
-      text: clock ? `保活有效 · ${clock}` : '保活有效',
+      text: clock ? `${okLabel} · ${clock}` : okLabel,
       tone: 'info',
       dot: !s.enabled ? 'idle' : 'info',
       tooltip,
@@ -1144,6 +1168,13 @@ export default function AutoSignInPanel({ pluginId = 'AutoSignIn', sdk }: Plugin
 
   const allSites = overview?.sites || []
   const today = overview?.today || ''
+  const siteById = useMemo(() => {
+    const map = new Map<number, SiteRowView>()
+    for (const s of allSites) {
+      map.set(s.id, s)
+    }
+    return map
+  }, [allSites])
 
   const siteMetrics = useMemo(() => {
     let signinEnabled = 0
@@ -1159,8 +1190,9 @@ export default function AutoSignInPanel({ pluginId = 'AutoSignIn', sdk }: Plugin
         if (pol.signin) signinEnabled++
         if (pol.login) loginEnabled++
       }
-      const signToday = s.latest_signin && s.latest_signin.signed_date === today ? s.latest_signin : undefined
-      const loginToday = s.latest_login && s.latest_login.signed_date === today ? s.latest_login : undefined
+      const effectiveToday = s.site_today || today
+      const signToday = s.latest_signin && s.latest_signin.signed_date === effectiveToday ? s.latest_signin : undefined
+      const loginToday = s.latest_login && s.latest_login.signed_date === effectiveToday ? s.latest_login : undefined
       const hasAttn = isSiteNeedsAttention(s, today, pol)
       const hasOK = !hasAttn && (isSuccessStatus(signToday?.status) || isSuccessStatus(loginToday?.status))
       const hasCaptcha =
@@ -1189,8 +1221,9 @@ export default function AutoSignInPanel({ pluginId = 'AutoSignIn', sdk }: Plugin
         return false
       }
       const pol = resolveSitePolicyLocal(s.id, cfg)
-      const signToday = s.latest_signin && s.latest_signin.signed_date === today ? s.latest_signin : undefined
-      const loginToday = s.latest_login && s.latest_login.signed_date === today ? s.latest_login : undefined
+      const effectiveToday = s.site_today || today
+      const signToday = s.latest_signin && s.latest_signin.signed_date === effectiveToday ? s.latest_signin : undefined
+      const loginToday = s.latest_login && s.latest_login.signed_date === effectiveToday ? s.latest_login : undefined
       const hasAttn = isSiteNeedsAttention(s, today, pol)
       const hasOK = !hasAttn && (isSuccessStatus(signToday?.status) || isSuccessStatus(loginToday?.status))
 
@@ -1302,10 +1335,10 @@ export default function AutoSignInPanel({ pluginId = 'AutoSignIn', sdk }: Plugin
     if (rec.status === 'captcha_required') {
       return ShieldAlert ? <ShieldAlert className="h-3.5 w-3.5 shrink-0 text-[var(--status-warn)]" /> : null
     }
-    if (rec.status === 'cloudflare') {
+    if (isToday && rec.status === 'cloudflare') {
       return AlertTriangle ? <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-[var(--status-warn)]" /> : null
     }
-    if (isFailureStatus(rec.status)) {
+    if (isToday && isFailureStatus(rec.status)) {
       return XCircle ? <XCircle className="h-3.5 w-3.5 shrink-0 text-[var(--status-err)]" /> : null
     }
     if (isToday && isSuccessStatus(rec.status)) {
@@ -1398,10 +1431,11 @@ export default function AutoSignInPanel({ pluginId = 'AutoSignIn', sdk }: Plugin
           const savedPol = resolveSitePolicyLocal(s.id, savedCfg)
           const policyModified = pol.signin !== savedPol.signin || pol.login !== savedPol.login
 
+          const effectiveToday = s.site_today || today
           const signRec = s.latest_signin
           const loginRec = s.latest_login
-          const signIsToday = Boolean(signRec && signRec.signed_date === today)
-          const loginIsToday = Boolean(loginRec && loginRec.signed_date === today)
+          const signIsToday = Boolean(signRec && signRec.signed_date === effectiveToday)
+          const loginIsToday = Boolean(loginRec && loginRec.signed_date === effectiveToday)
 
           const rowStatus = buildRowStatusPresentation(s, today, pol, policyModified)
           const shortHost = compactDomain(s.domain)
@@ -1413,7 +1447,9 @@ export default function AutoSignInPanel({ pluginId = 'AutoSignIn', sdk }: Plugin
 
           const defaultAction: ActionType = pol.signin ? 'signin' : pol.login ? 'login' : 'signin'
           const defaultRec = defaultAction === 'login' ? loginRec : signRec
-          const defaultActionLabel = defaultAction === 'login' ? '模拟登录' : '签到'
+          const defaultRecIsToday = defaultAction === 'login' ? loginIsToday : signIsToday
+          const apiSite = isAPIKeySite(s)
+          const defaultActionLabel = defaultAction === 'login' ? (apiSite ? 'API 校验' : '模拟登录') : '签到'
           const isExpanded = expandedSiteId === s.id
 
           const statusToneClass =
@@ -1487,8 +1523,16 @@ export default function AutoSignInPanel({ pluginId = 'AutoSignIn', sdk }: Plugin
                     type="button"
                     disabled={!s.enabled}
                     aria-pressed={pol.login}
-                    aria-label={`切换 ${s.name} 模拟登录策略`}
-                    title={pol.login ? '每日模拟登录：已开启（点击关闭）' : '每日模拟登录：未开启（点击开启）'}
+                    aria-label={apiSite ? `切换 ${s.name} API 连通校验策略` : `切换 ${s.name} 模拟登录策略`}
+                    title={
+                      apiSite
+                        ? pol.login
+                          ? '每日 API 连通校验（GET /profile，仅用 API Key）：已开启（点击关闭）'
+                          : '每日 API 连通校验（GET /profile，仅用 API Key）：未开启（点击开启）'
+                        : pol.login
+                          ? '每日模拟登录：已开启（点击关闭）'
+                          : '每日模拟登录：未开启（点击开启）'
+                    }
                     onClick={() => toggleSitePolicy(s.id, 'login')}
                     style={
                       pol.login
@@ -1546,7 +1590,7 @@ export default function AutoSignInPanel({ pluginId = 'AutoSignIn', sdk }: Plugin
                   >
                     {rowBusy
                       ? RefreshCw && <RefreshCw className="h-3 w-3 animate-spin" />
-                      : isFailureStatus(defaultRec?.status)
+                      : defaultRecIsToday && isFailureStatus(defaultRec?.status)
                         ? RotateCcw && <RotateCcw className="h-3 w-3" />
                         : Play && <Play className="h-3 w-3" />}
                   </button>
@@ -1564,20 +1608,24 @@ export default function AutoSignInPanel({ pluginId = 'AutoSignIn', sdk }: Plugin
                     </span>
                     {signRec?.updated_at && (
                       <span className="font-mono tabular-nums text-[var(--fg-muted)] shrink-0">
-                        {formatTimeClock(signRec.updated_at)}
+                        {signIsToday
+                          ? formatTimeClock(signRec.updated_at)
+                          : `${signRec.signed_date} ${formatTimeClock(signRec.updated_at)}`}
                       </span>
                     )}
                   </div>
 
                   <div className="flex items-start gap-1.5 min-w-0 text-[11px] leading-4">
                     <span className="mt-0.5 shrink-0">{renderTrackStatusIcon(loginRec, loginIsToday)}</span>
-                    <span className="text-[var(--fg-muted)] shrink-0">保活</span>
+                    <span className="text-[var(--fg-muted)] shrink-0">{apiSite ? '校验' : '保活'}</span>
                     <span className="text-[var(--fg-secondary)] break-words min-w-0 flex-1">
                       {loginRec ? loginRec.message : pol.login ? '待今日执行' : '未启用定时'}
                     </span>
                     {loginRec?.updated_at && (
                       <span className="font-mono tabular-nums text-[var(--fg-muted)] shrink-0">
-                        {formatTimeClock(loginRec.updated_at)}
+                        {loginIsToday
+                          ? formatTimeClock(loginRec.updated_at)
+                          : `${loginRec.signed_date} ${formatTimeClock(loginRec.updated_at)}`}
                       </span>
                     )}
                   </div>
@@ -1610,12 +1658,13 @@ export default function AutoSignInPanel({ pluginId = 'AutoSignIn', sdk }: Plugin
                       <button
                         type="button"
                         disabled={!s.enabled || anyBatchRunning || otherSingleBusy || loginBusy}
-                        aria-label={`立即执行 ${s.name} 模拟登录`}
+                        aria-label={apiSite ? `立即执行 ${s.name} API 连通校验` : `立即执行 ${s.name} 模拟登录`}
+                        title={apiSite ? '立即执行只读 API 连通性校验（GET /profile）' : undefined}
                         onClick={() => void handleRunSingle(s.id, s.name, 'login')}
                         className="inline-flex items-center gap-1 h-6 px-2 rounded-md bg-[var(--tile-bg)] text-[var(--fg-secondary)] text-[11px] font-medium hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] transition-colors cursor-pointer disabled:opacity-40"
                       >
                         {KeyRound && <KeyRound className="h-3 w-3 shrink-0" />}
-                        <span>{loginBusy ? '保活中...' : '仅登'}</span>
+                        <span>{loginBusy ? (apiSite ? '校验中...' : '保活中...') : apiSite ? '校验' : '仅登'}</span>
                       </button>
                     </div>
                   </div>
@@ -1849,7 +1898,7 @@ export default function AutoSignInPanel({ pluginId = 'AutoSignIn', sdk }: Plugin
               />
               <SettingRow
                 title="仅异常/失效时通知"
-                description="全部正常时静默，仅失败、Cookie 失效或需验证码时告警"
+                description="全部正常时静默，仅失败、Cookie / API Key 失效或需验证码时告警"
                 control={
                   <Switch
                     checked={cfg.notify_on_failure_only}
@@ -2105,7 +2154,7 @@ export default function AutoSignInPanel({ pluginId = 'AutoSignIn', sdk }: Plugin
                     </div>
 
                     <div>
-                      <Label>自定义非敏感请求头（可选，每行一条 Key: Value，自动过滤 Cookie/UA/Host）</Label>
+                      <Label>自定义非敏感请求头（可选，每行一条 Key: Value，自动过滤 Cookie/UA/Host/Authorization/X-API-Key）</Label>
                       {Textarea ? (
                         <Textarea
                           rows={2}
@@ -2230,7 +2279,9 @@ export default function AutoSignInPanel({ pluginId = 'AutoSignIn', sdk }: Plugin
                       <div className="border-t border-[var(--border-subtle)] pt-1.5 space-y-1">
                         {items.map((r, rIdx) => {
                           const act = inferAction(r)
-                          const meta = STATUS_META[r.status] || { label: r.status, tone: 'neutral' as const }
+                          const rowSite = siteById.get(r.site_id)
+                          const meta = getStatusMetaForResult(r, rowSite)
+                          const actLabel = act === 'login' ? (isAPIKeySiteOrResult(rowSite, r) ? 'API 校验' : '模拟登录') : '签到'
                           return (
                             <div
                               key={`${h.run_id}-${r.site_id}-${act}-${rIdx}`}
@@ -2238,7 +2289,7 @@ export default function AutoSignInPanel({ pluginId = 'AutoSignIn', sdk }: Plugin
                             >
                               <div className="flex flex-wrap items-center gap-1.5 min-w-0 flex-1">
                                 <Badge tone={act === 'login' ? 'info' : 'accent'}>
-                                  {act === 'login' ? '模拟登录' : '签到'}
+                                  {actLabel}
                                 </Badge>
                                 <span className="font-medium text-[var(--fg-primary)] truncate mp-privacy">
                                   {r.site_name}

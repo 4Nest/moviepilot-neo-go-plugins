@@ -1048,7 +1048,7 @@ func classifyJSONSignResponse(base SiteSignResult, strategy string, resp *plugin
 
 	// 3. 登录态失效 / 401
 	codeVal, hasCode := firstJSONIntField(payload, "code", "ret", "errno", "status_code")
-	if resp.StatusCode == http.StatusUnauthorized || (hasCode && codeVal == 401) ||
+	if resp.StatusCode == http.StatusUnauthorized || (hasCode && (codeVal == 401 || codeVal == 401001)) ||
 		strings.Contains(msgLower, "unauthenticated") || strings.Contains(msgLower, "unauthorized") ||
 		strings.Contains(msgLower, "未登录") || strings.Contains(msgLower, "请先登录") || strings.Contains(msgLower, "登录已过期") {
 		res.Status = StatusCookieExpired
@@ -1079,7 +1079,9 @@ func classifyJSONSignResponse(base SiteSignResult, strategy string, resp *plugin
 
 	// 4. 今日已签到（优先于成功判断）
 	if (custom != nil && len(custom.AlreadyKeywords) > 0 && containsAnyCaseInsensitive(msg, trimmed, custom.AlreadyKeywords)) ||
-		containsAny(msgLower, defaultAlreadyKeywords) || jsonBoolField(payload, "already_signed") || jsonBoolField(dataObj, "already_signed") {
+		containsAny(msgLower, defaultAlreadyKeywords) ||
+		jsonBoolField(payload, "already_signed") || jsonBoolField(dataObj, "already_signed") ||
+		jsonBoolField(payload, "already_checked_in") || jsonBoolField(dataObj, "already_checked_in") {
 		res.Status = StatusAlready
 		res.StreakDays = streak
 		res.BonusText = bonus
@@ -1093,6 +1095,7 @@ func classifyJSONSignResponse(base SiteSignResult, strategy string, resp *plugin
 		statusStr == "ok" || statusStr == "success" ||
 		(hasCode && (codeVal == 0 || codeVal == 200))
 	explicitFail := jsonHasFalseBool(payload, "success") || jsonHasFalseBool(payload, "ok") ||
+		jsonHasFalseBool(payload, "checked_in") || jsonHasFalseBool(dataObj, "checked_in") ||
 		statusStr == "error" || statusStr == "fail" || statusStr == "failed"
 
 	if (custom != nil && len(custom.SuccessKeywords) > 0 && containsAnyCaseInsensitive(msg, trimmed, custom.SuccessKeywords)) ||

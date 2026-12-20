@@ -239,7 +239,6 @@ func (e *SignEngine) RunBatch(
 	}
 
 	started := e.nowFn()
-	today := started.Format("2006-01-02")
 
 	allSites, err := e.fetcher.ListSites(ctx)
 	if err != nil {
@@ -284,6 +283,7 @@ func (e *SignEngine) RunBatch(
 
 			pendingActions := make([]string, 0, len(pl.Actions))
 			localResults := make([]SiteSignResult, 0, len(pl.Actions))
+			siteToday := siteCalendarDate(pl.Site, started)
 
 			// 非强制模式下，按动作维度独立检查今日是否已完成，避免互相误跳过
 			for _, act := range pl.Actions {
@@ -295,7 +295,7 @@ func (e *SignEngine) RunBatch(
 					} else {
 						prev, ok = latestSignIn[pl.Site.ID]
 					}
-					if ok && prev.SignedDate == today && isSuccessStatus(prev.Status) {
+					if ok && prev.SignedDate == siteToday && isSuccessStatus(prev.Status) {
 						skipMsg := "今日已完成签到，自动跳过"
 						if act == ActionLogin {
 							skipMsg = "今日已完成模拟登录，自动跳过"
@@ -310,7 +310,7 @@ func (e *SignEngine) RunBatch(
 							Strategy:   prev.Strategy,
 							BonusText:  prev.BonusText,
 							StreakDays: prev.StreakDays,
-							SignedDate: today,
+							SignedDate: siteToday,
 							UpdatedAt:  e.nowFn().Format(time.RFC3339),
 						})
 						continue
@@ -336,7 +336,7 @@ func (e *SignEngine) RunBatch(
 						Action:     act,
 						Status:     StatusFailed,
 						Message:    "任务已取消",
-						SignedDate: today,
+						SignedDate: siteToday,
 						UpdatedAt:  e.nowFn().Format(time.RFC3339),
 					})
 				}
@@ -361,7 +361,7 @@ func (e *SignEngine) RunBatch(
 							Action:     act,
 							Status:     StatusFailed,
 							Message:    "任务已取消",
-							SignedDate: today,
+							SignedDate: siteToday,
 							UpdatedAt:  e.nowFn().Format(time.RFC3339),
 						})
 					}
@@ -439,50 +439,76 @@ func tallySummaryCounts(summary *SignRunSummary) {
 	}
 }
 
-// SignOne 对单个站点执行多协议签到（含失败退避重试）。
+func retryDeadlineHeadroom(cfg AutoSignInConfig) time.Duration {
+	sec := cfg.TimeoutSec
+	if sec <= 0 {
+		sec = 10
+	}
+	if sec > 15 {
+		sec = 15
+	}
+	return time.Duration(sec)*time.Second + 3*time.Second
+}
+
+// SignOne 对单个站点执行多协议签到（含失败退避重试与 429 Retry-After 感知）。
 func (e *SignEngine) SignOne(ctx context.Context, site pluginsdk.SiteSummary, cfg AutoSignInConfig) SiteSignResult {
 	attempts := cfg.RetryCount + 1
 	if attempts < 1 {
 		attempts = 1
 	}
+	headroom := retryDeadlineHeadroom(cfg)
 	var last SiteSignResult
 	for attempt := 0; attempt < attempts; attempt++ {
-		if attempt > 0 {
-			_ = e.sleepFn(ctx, time.Duration(attempt)*2*time.Second)
+		res, retryable, retryAfter := e.signOnce(ctx, site, cfg)
+		last = res
+		if !retryable || attempt == attempts-1 {
+			return last
 		}
-		last = e.signOnce(ctx, site, cfg)
-		// 成功、已签、Cookie 失效、Cloudflare 质询、图形验证码、无签到入口或高风险问答拦截均不重试
-		if last.Status != StatusFailed ||
-			last.Strategy == "signin:unsupported" ||
-			last.Strategy == "signin:quiz_blocked" {
+		wait := time.Duration(attempt+1) * 2 * time.Second
+		if retryAfter > wait {
+			wait = retryAfter
+		}
+		if dl, ok := ctx.Deadline(); ok && time.Until(dl) <= wait+headroom {
+			return last
+		}
+		if err := e.sleepFn(ctx, wait); err != nil {
 			return last
 		}
 	}
 	return last
 }
 
-// LoginOne 对单个站点执行模拟登录保活（仅访问站点首页/用户页刷新活跃度与验证 Cookie，绝不触碰签到接口）。
+// LoginOne 对单个站点执行模拟登录保活（网页站仅访问首页/用户页刷新活跃度，API 站执行只读连通校验，绝不触碰签到接口）。
 func (e *SignEngine) LoginOne(ctx context.Context, site pluginsdk.SiteSummary, cfg AutoSignInConfig) SiteSignResult {
 	attempts := cfg.RetryCount + 1
 	if attempts < 1 {
 		attempts = 1
 	}
+	headroom := retryDeadlineHeadroom(cfg)
 	var last SiteSignResult
 	for attempt := 0; attempt < attempts; attempt++ {
-		if attempt > 0 {
-			_ = e.sleepFn(ctx, time.Duration(attempt)*2*time.Second)
+		res, retryable, retryAfter := e.loginOnce(ctx, site, cfg)
+		last = res
+		if !retryable || attempt == attempts-1 {
+			return last
 		}
-		last = e.loginOnce(ctx, site, cfg)
-		if last.Status != StatusFailed {
+		wait := time.Duration(attempt+1) * 2 * time.Second
+		if retryAfter > wait {
+			wait = retryAfter
+		}
+		if dl, ok := ctx.Deadline(); ok && time.Until(dl) <= wait+headroom {
+			return last
+		}
+		if err := e.sleepFn(ctx, wait); err != nil {
 			return last
 		}
 	}
 	return last
 }
 
-func (e *SignEngine) loginOnce(ctx context.Context, site pluginsdk.SiteSummary, cfg AutoSignInConfig) SiteSignResult {
+func (e *SignEngine) loginOnce(ctx context.Context, site pluginsdk.SiteSummary, cfg AutoSignInConfig) (SiteSignResult, bool, time.Duration) {
 	started := e.nowFn()
-	today := started.Format("2006-01-02")
+	today := siteCalendarDate(site, started)
 
 	baseRes := SiteSignResult{
 		SiteID:     site.ID,
@@ -496,6 +522,11 @@ func (e *SignEngine) loginOnce(ctx context.Context, site pluginsdk.SiteSummary, 
 		res.DurationMs = now.Sub(started).Milliseconds()
 		res.UpdatedAt = now.Format(time.RFC3339)
 		return res
+	}
+
+	if isSunnyPTSite(site) {
+		res, retryable, retryAfter := e.loginSunnyPT(ctx, site, cfg, baseRes)
+		return finish(res), retryable, retryAfter
 	}
 
 	probePaths := []string{"/", "/index.php", "/usercp.php"}
@@ -517,30 +548,30 @@ func (e *SignEngine) loginOnce(ctx context.Context, site pluginsdk.SiteSummary, 
 			lastFailed = &failRes
 			if idx == 0 {
 				// 首页网络失败时直接交由外层退避重试
-				return finish(failRes)
+				return finish(failRes), true, 0
 			}
 			continue
 		}
 
 		res, conclusive := classifyLoginResponse(baseRes, "login:"+path, resp)
 		if conclusive {
-			return finish(res)
+			return finish(res), res.Status == StatusFailed, 0
 		}
 		// 若首页 404/405 等尝试下一个常规登录校验页
 		if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusMethodNotAllowed {
 			lastFailed = &res
 			continue
 		}
-		return finish(res)
+		return finish(res), res.Status == StatusFailed, 0
 	}
 
 	if lastFailed != nil {
-		return finish(*lastFailed)
+		return finish(*lastFailed), lastFailed.Status == StatusFailed, 0
 	}
 	baseRes.Status = StatusFailed
 	baseRes.Strategy = "login:/"
 	baseRes.Message = "模拟登录失败：未获取到有效页面响应"
-	return finish(baseRes)
+	return finish(baseRes), true, 0
 }
 
 func classifyLoginResponse(base SiteSignResult, strategy string, resp *pluginsdk.SiteFetchResponse) (SiteSignResult, bool) {
@@ -595,9 +626,15 @@ func classifyLoginResponse(base SiteSignResult, strategy string, resp *pluginsdk
 	return res, false
 }
 
-func (e *SignEngine) signOnce(ctx context.Context, site pluginsdk.SiteSummary, cfg AutoSignInConfig) SiteSignResult {
+func isRetryableGenericSignResult(res SiteSignResult) bool {
+	return res.Status == StatusFailed &&
+		res.Strategy != "signin:unsupported" &&
+		res.Strategy != "signin:quiz_blocked"
+}
+
+func (e *SignEngine) signOnce(ctx context.Context, site pluginsdk.SiteSummary, cfg AutoSignInConfig) (SiteSignResult, bool, time.Duration) {
 	started := e.nowFn()
-	today := started.Format("2006-01-02")
+	today := siteCalendarDate(site, started)
 
 	baseRes := SiteSignResult{
 		SiteID:     site.ID,
@@ -612,10 +649,20 @@ func (e *SignEngine) signOnce(ctx context.Context, site pluginsdk.SiteSummary, c
 		res.UpdatedAt = now.Format(time.RFC3339)
 		return res
 	}
+	doneGeneric := func(res SiteSignResult) (SiteSignResult, bool, time.Duration) {
+		f := finish(res)
+		return f, isRetryableGenericSignResult(f), 0
+	}
 
 	// 1. Layer 0：优先命中用户自定义站点规则（支持 direct 直接请求与 form 两步表单提交）
 	if rule := findCustomRule(site, cfg.CustomRules); rule != nil {
-		return finish(e.runCustomRule(ctx, site, cfg, baseRes, rule))
+		return doneGeneric(e.runCustomRule(ctx, site, cfg, baseRes, rule))
+	}
+
+	// 1.5. Layer 0.5：内置协议化 JSON API 站点（如 SunnyPT，通过宿主 API 通道与 X-API-Key 签到）
+	if isSunnyPTSite(site) {
+		res, retryable, retryAfter := e.signSunnyPT(ctx, site, cfg, baseRes)
+		return finish(res), retryable, retryAfter
 	}
 
 	// 2. Layer 1：静态高通用端点探测（覆盖标准直签、两步式表单签到与常见独立签到路径）
@@ -642,7 +689,7 @@ func (e *SignEngine) signOnce(ctx context.Context, site pluginsdk.SiteSummary, c
 				baseRes.Status = StatusFailed
 				baseRes.Strategy = strategy
 				baseRes.Message = fmt.Sprintf("请求 %s 失败: %v", path, err)
-				return finish(baseRes)
+				return doneGeneric(baseRes)
 			}
 			continue
 		}
@@ -651,7 +698,7 @@ func (e *SignEngine) signOnce(ctx context.Context, site pluginsdk.SiteSummary, c
 		}
 
 		if res, handled := e.handleSignEndpointResponse(ctx, site, cfg, baseRes, path, resp, strategy, "", nil); handled {
-			return finish(res)
+			return doneGeneric(res)
 		}
 	}
 
@@ -667,7 +714,7 @@ func (e *SignEngine) signOnce(ctx context.Context, site pluginsdk.SiteSummary, c
 		baseRes.Status = StatusFailed
 		baseRes.Strategy = "home:/"
 		baseRes.Message = fmt.Sprintf("访问站点首页失败: %v", homeErr)
-		return finish(baseRes)
+		return doneGeneric(baseRes)
 	}
 
 	// 检测 TTG 隐藏签到表单并自动提交 POST /signed.php
@@ -685,7 +732,7 @@ func (e *SignEngine) signOnce(ctx context.Context, site pluginsdk.SiteSummary, c
 				TimeoutSeconds: cfg.TimeoutSec,
 			})
 			if ttgErr == nil && ttgResp != nil {
-				return finish(classifySignResponse(baseRes, "ttg:/signed.php", ttgResp, nil))
+				return doneGeneric(classifySignResponse(baseRes, "ttg:/signed.php", ttgResp, nil))
 			}
 		}
 	}
@@ -693,7 +740,7 @@ func (e *SignEngine) signOnce(ctx context.Context, site pluginsdk.SiteSummary, c
 	homeRes := classifySignResponse(baseRes, "home:/", homeResp, nil)
 	if homeRes.Status == StatusCookieExpired || homeRes.Status == StatusCloudflare ||
 		homeRes.Status == StatusSigned || homeRes.Status == StatusAlready {
-		return finish(homeRes)
+		return doneGeneric(homeRes)
 	}
 
 	// 解析首页 DOM：缓存 CSRF Token 并发现同源签到入口（最多跟进 2 个未探高/中置信入口）
@@ -715,7 +762,7 @@ func (e *SignEngine) signOnce(ctx context.Context, site pluginsdk.SiteSummary, c
 			ctx, site, cfg, baseRes, entryPath, entryResp,
 			"discover:"+entryPath, homeDoc.CSRFToken, nil,
 		); handled {
-			return finish(res)
+			return doneGeneric(res)
 		}
 	}
 
@@ -724,13 +771,13 @@ func (e *SignEngine) signOnce(ctx context.Context, site pluginsdk.SiteSummary, c
 		homeRes.Strategy = "signin:unsupported"
 		homeRes.HTTPStatus = homeResp.StatusCode
 		homeRes.Message = "未检测到站点签到入口（登录态正常，不支持自动签到的站点可改用「模拟登录」或配置自定义签到规则）"
-		return finish(homeRes)
+		return doneGeneric(homeRes)
 	}
 
 	homeRes.Status = StatusFailed
 	homeRes.HTTPStatus = homeResp.StatusCode
 	homeRes.Message = fmt.Sprintf("无法识别站点签到结果（HTTP %d），可为该站点配置自定义签到规则或改用「模拟登录」", homeResp.StatusCode)
-	return finish(homeRes)
+	return doneGeneric(homeRes)
 }
 
 func (e *SignEngine) runCustomRule(
@@ -1179,7 +1226,7 @@ func buildNotifyText(summary *SignRunSummary) (string, string) {
 	}
 
 	var b strings.Builder
-	fmt.Fprintf(&b, "覆盖 %d 站（%d 项）：首次签到 %d · 今日已签 %d · 模拟登录 %d · 跳过 %d · 需验证码 %d · Cookie 失效 %d · 失败 %d\n",
+	fmt.Fprintf(&b, "覆盖 %d 站（%d 项）：首次签到 %d · 今日已签 %d · 模拟登录 %d · 跳过 %d · 需验证码 %d · 凭据失效 %d · 失败 %d\n",
 		summary.TotalSites,
 		len(summary.Results),
 		summary.SignedCount,

@@ -3,6 +3,7 @@ dist/
 bin/
 plugins/*/ui/dist/
 plugins/*/ui/node_modules/
+plugins/*/ui/.mp-plugin-utilities*.generated.css
 _core/
 *.log
 .DS_Store

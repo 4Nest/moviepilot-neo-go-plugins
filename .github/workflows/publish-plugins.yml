@@ -1,6 +1,16 @@
 name: Publish Official Plugins
 
 on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'plugins/**'
+      - 'scripts/vite.plugin-base.ts'
+      - 'go.mod'
+      - 'go.sum'
+      - 'package.json'
+      - 'package-lock.json'
   workflow_dispatch:
     inputs:
       release_tag:
@@ -9,7 +19,7 @@ on:
         default: "plugins-dist"
         type: string
       plugins:
-        description: "待发布的插件目录名（逗号分隔，留空表示发布全部 8 款官方插件）"
+        description: "待发布的插件目录名（逗号分隔，留空表示自动发现全部官方插件）"
         required: false
         default: ""
         type: string
@@ -24,14 +34,42 @@ concurrency:
 
 jobs:
   publish:
+    if: github.event_name == 'workflow_dispatch' || !contains(github.event.head_commit.message, '[skip-publish]')
     runs-on: ubuntu-latest
     name: Build, Sign & Publish Official Plugins
     timeout-minutes: 20
     steps:
       - name: Checkout plugins repository
         uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
 
-      - name: Checkout core mp-neo CLI (for plugin pack & pubkey verification)
+      - name: Detect target plugins to publish
+        id: targets
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_PLUGINS: ${{ inputs.plugins }}
+          BEFORE_SHA: ${{ github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            LIST="$(python3 scripts/discover_plugins.py --validate-list "$INPUT_PLUGINS")"
+          else
+            # 优先以上一次更新 registry.json 的提交为基线，防止并发队列合并多次 push 时漏发中间插件改动
+            LAST_REG_SHA="$(git log -n 1 --format=%H -- registry.json || true)"
+            BASE_SHA="${LAST_REG_SHA:-$BEFORE_SHA}"
+            LIST="$(python3 scripts/discover_plugins.py --changed "$BASE_SHA" "$HEAD_SHA" --format dirs)"
+          fi
+          echo "Target plugins: ${LIST:-<none>}"
+          echo "list=${LIST}" >> "$GITHUB_OUTPUT"
+
+      - name: Skip when no plugin sources changed
+        if: steps.targets.outputs.list == ''
+        run: echo "No plugin directories changed; nothing to publish."
+
+      - name: Checkout core packer source (lightweight cmd/mp-plugin-pack)
+        if: steps.targets.outputs.list != ''
         uses: actions/checkout@v7
         with:
           repository: 4Nest/moviepilot-neo-go
@@ -40,38 +78,51 @@ jobs:
           fetch-depth: 1
 
       - name: Set up Go
+        if: steps.targets.outputs.list != ''
         uses: actions/setup-go@v7
         with:
           go-version: '1.27.5'
           cache-dependency-path: go.sum
 
       - name: Set up Node
+        if: steps.targets.outputs.list != ''
         uses: actions/setup-node@v7
         with:
           node-version: '22'
           cache: 'npm'
 
       - name: Install UI build tools
+        if: steps.targets.outputs.list != ''
         run: npm ci
 
-      - name: Build mp-neo CLI from core repo
+      - name: Build lightweight mp-plugin-pack CLI
+        if: steps.targets.outputs.list != ''
         run: |
-          mkdir -p _core/web/dist/assets
-          [ -f _core/web/dist/index.html ] || printf '<!doctype html><title>mp-neo-ci</title><script type="module" src="/assets/ci-placeholder.js"></script>\n' > _core/web/dist/index.html
-          [ -f _core/web/dist/assets/ci-placeholder.js ] || printf '// ci placeholder\n' > _core/web/dist/assets/ci-placeholder.js
-          (cd _core && CGO_ENABLED=0 go build -trimpath -o /tmp/mp-neo ./cmd/mp-neo)
-          chmod +x /tmp/mp-neo
+          set -euo pipefail
+          if [ -f "_core/cmd/mp-plugin-pack/main.go" ]; then
+            (cd _core && CGO_ENABLED=0 go build -trimpath -o /tmp/mp-plugin-pack ./cmd/mp-plugin-pack)
+            echo "PACKER_MODE=standalone" >> "$GITHUB_ENV"
+          else
+            mkdir -p _core/web/dist/assets
+            [ -f _core/web/dist/index.html ] || printf '<!doctype html><title>mp-neo-ci</title><script type="module" src="/assets/ci-placeholder.js"></script>\n' > _core/web/dist/index.html
+            [ -f _core/web/dist/assets/ci-placeholder.js ] || printf '// ci placeholder\n' > _core/web/dist/assets/ci-placeholder.js
+            (cd _core && CGO_ENABLED=0 go build -trimpath -o /tmp/mp-plugin-pack ./cmd/mp-neo)
+            echo "PACKER_MODE=legacy" >> "$GITHUB_ENV"
+          fi
+          chmod +x /tmp/mp-plugin-pack
 
       - name: Verify Go plugin tests before publishing
+        if: steps.targets.outputs.list != ''
         run: |
           CGO_ENABLED=0 go vet ./...
           CGO_ENABLED=1 go test -race -count=1 ./...
 
       - name: Build UIs, pack 4-arch archives, and sign official registry
+        if: steps.targets.outputs.list != ''
         env:
           MP_SIGNING_KEY: ${{ secrets.PLUGIN_REGISTRY_SIGNING_KEY }}
           RELEASE_TAG: ${{ inputs.release_tag || 'plugins-dist' }}
-          INPUT_PLUGINS: ${{ inputs.plugins }}
+          TARGET_LIST: ${{ steps.targets.outputs.list }}
         run: |
           set -euo pipefail
           if [ -z "${MP_SIGNING_KEY:-}" ]; then
@@ -83,8 +134,11 @@ jobs:
           printf '%s' "$MP_SIGNING_KEY" > "$KEY_FILE"
           chmod 600 "$KEY_FILE"
 
-          # 防呆门禁：打包签名前校验私钥派生公钥与主仓 verify.go 内置信任公钥一致
-          python3 - "$KEY_FILE" _core/internal/pluginhost/verify.go <<'PY'
+          # 防呆门禁：优先调用轻量 CLI verify-key 校验私钥派生公钥与主仓内置信任公钥一致
+          if [ "${PACKER_MODE:-}" = "standalone" ]; then
+            /tmp/mp-plugin-pack verify-key --sign-key "$KEY_FILE"
+          else
+            python3 - "$KEY_FILE" _core/internal/pluginhost/verify.go <<'PY'
           import base64, re, sys
           from pathlib import Path
           raw_key = Path(sys.argv[1]).read_text().strip()
@@ -92,45 +146,55 @@ jobs:
           if len(raw_key) == 128 and all(c in "0123456789abcdefABCDEF" for c in raw_key):
               pub_hex = raw_key[64:].lower()
           else:
-              try:
-                  b = base64.b64decode(raw_key)
-                  if len(b) == 64:
-                      pub_hex = b[32:].hex().lower()
-              except Exception:
-                  pass
+              padded = raw_key + "=" * ((4 - len(raw_key) % 4) % 4)
+              for decoder in (base64.b64decode, base64.urlsafe_b64decode):
+                  try:
+                      b = decoder(padded)
+                      if len(b) == 64:
+                          pub_hex = b[32:].hex().lower()
+                          break
+                  except Exception:
+                      pass
+          if not pub_hex:
+              sys.stderr.write("ERROR: legacy 校验模式无法从 PLUGIN_REGISTRY_SIGNING_KEY 派生 64 字节 Ed25519 公钥（请升级至 mp-plugin-pack standalone 模式）！\n")
+              sys.exit(1)
           verify_src = Path(sys.argv[2]).read_text()
           embedded = set(m.lower() for m in re.findall(r'"([0-9a-fA-F]{64})"', verify_src))
-          if pub_hex and pub_hex not in embedded:
+          if pub_hex not in embedded:
               sys.stderr.write(f"ERROR: PLUGIN_REGISTRY_SIGNING_KEY 公钥 {pub_hex[:16]}... 不在主仓 verify.go 信任公钥列表中，禁止发布！\n")
               sys.exit(1)
           print(f"Signing key preflight check passed (pub={pub_hex[:16]}...)")
           PY
+          fi
 
           OUT_DIR="/tmp/official-plugins-dist"
           rm -rf "$OUT_DIR" && mkdir -p "$OUT_DIR"
           BASE_URL="https://github.com/${{ github.repository }}/releases/download/${RELEASE_TAG}"
 
-          if [ -n "$INPUT_PLUGINS" ]; then
-            IFS=',' read -ra TARGET_PLUGINS <<< "$INPUT_PLUGINS"
-          else
-            TARGET_PLUGINS=(autosignin doubanrankplus embyusermanager feishuwebhook ranksubscribe seedcleaner smartrename wechatforward)
+          EXTRA_PACK_FLAGS=()
+          if [ "${PACKER_MODE:-}" = "standalone" ]; then
+            EXTRA_PACK_FLAGS+=(--verify-official-key)
           fi
 
-          for raw in "${TARGET_PLUGINS[@]}"; do
-            p="$(echo "$raw" | xargs)"
+          read -ra TARGET_PLUGINS <<< "$TARGET_LIST"
+          for p in "${TARGET_PLUGINS[@]}"; do
             [ -n "$p" ] || continue
-            (cd "plugins/$p/ui" && npm run build)
-            /tmp/mp-neo plugin pack \
+            if [ -f "plugins/$p/ui/package.json" ]; then
+              (cd "plugins/$p/ui" && npm run build)
+            fi
+            /tmp/mp-plugin-pack plugin pack \
               --out "$OUT_DIR" \
               --targets "linux/amd64,linux/arm64,linux/arm/v7,darwin/arm64" \
               --base-url "$BASE_URL" \
               --registry registry.json \
               --registry-name "MoviePilot 官方插件源" \
               --sign-key "$KEY_FILE" \
+              "${EXTRA_PACK_FLAGS[@]}" \
               "plugins/$p"
           done
 
       - name: Upload archives to non-versioned plugins release
+        if: steps.targets.outputs.list != ''
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ inputs.release_tag || 'plugins-dist' }}
@@ -147,9 +211,12 @@ jobs:
               --notes "MoviePilot-Neo-Go 官方插件多架构分发包（由插件商店按需下载安装与独立升级）。"
           fi
 
-      - name: Commit or open PR for updated signed registry index
+      - name: Publish updated signed registry index to main (PR fallback if protected)
+        if: steps.targets.outputs.list != ''
         env:
           GH_TOKEN: ${{ github.token }}
+          TARGET_LIST: ${{ steps.targets.outputs.list }}
+          RELEASE_TAG: ${{ inputs.release_tag || 'plugins-dist' }}
         run: |
           set -euo pipefail
           rm -rf _core
@@ -159,14 +226,29 @@ jobs:
           fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          BRANCH="chore/publish-plugins-$(date -u +%Y%m%d%H%M%S)"
-          git checkout -b "$BRANCH"
           git add registry.json registry.json.sig
-          git commit -m "chore(registry): publish official plugin artifacts and signed index"
-          git push -u origin "$BRANCH"
-          gh pr create \
-            --repo "${{ github.repository }}" \
-            --base main \
-            --head "$BRANCH" \
-            --title "chore(registry): publish official plugin artifacts and signed index" \
-            --body "由 Publish Official Plugins 工作流自动构建多架构压缩包上传至 \`plugins-dist\` Release，并更新 Ed25519 已签名索引。"
+          git commit -m "chore(registry): publish official plugins (${TARGET_LIST}) [skip-publish]"
+
+          # 优先安全 rebase 后直推 main 实现“合入即发布”（1 PR 闭环）；
+          # 若 rebase 冲突则先完整 abort 清理状态，或直推被分支保护拒绝时自动降级提 PR。
+          PUSHED=false
+          if git pull --rebase origin main; then
+            if git push origin HEAD:main; then
+              PUSHED=true
+              echo "Signed registry index pushed directly to main."
+            fi
+          else
+            git rebase --abort 2>/dev/null || true
+          fi
+
+          if [ "$PUSHED" != "true" ]; then
+            BRANCH="chore/publish-plugins-$(date -u +%Y%m%d%H%M%S)"
+            git checkout -b "$BRANCH"
+            git push -u origin "$BRANCH"
+            gh pr create \
+              --repo "${{ github.repository }}" \
+              --base main \
+              --head "$BRANCH" \
+              --title "chore(registry): publish official plugins (${TARGET_LIST})" \
+              --body "由 Publish Official Plugins 工作流自动增量构建多架构压缩包上传至 \`${RELEASE_TAG}\` Release，并更新 Ed25519 已签名索引。"
+          fi

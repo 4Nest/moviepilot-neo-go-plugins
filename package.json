@@ -4,9 +4,12 @@
   "version": "1.0.0",
   "type": "module",
   "scripts": {
-    "build:ui": "for p in autosignin doubanrankplus embyusermanager feishuwebhook ranksubscribe seedcleaner smartrename wechatforward; do (cd plugins/$p/ui && npm run build) || exit 1; done"
+    "build:ui": "for dir in plugins/*/ui; do [ -f \"$dir/package.json\" ] || continue; (cd \"$dir\" && npm run build) || exit 1; done"
   },
   "devDependencies": {
+    "@tailwindcss/vite": "^4.3.5",
+    "lucide-react": "^0.475.0",
+    "tailwindcss": "^4.3.5",
     "typescript": "^5.9.3",
     "vite": "^6.4.6"
   }

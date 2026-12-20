@@ -230,6 +230,20 @@ def extract_static_classes(src: str) -> set[str]:
     return out
 
 
+def find_plugin_ui_dir(path: Path) -> Path | None:
+    """向上定位包含 src/ 与 dist/ 的插件 ui 目录（兼容 ui/src/components/*.tsx 等嵌套路径）。"""
+    for parent in path.parents:
+        if parent.name == "ui" and (parent / "package.json").is_file():
+            return parent
+    return None
+
+
+def css_contains_class(css_text: str, cls: str) -> bool:
+    escaped = re.sub(r"([:/\[\]().,%!@*])", r"\\\1", cls)
+    pattern = rf"\.{re.escape(escaped)}(?=[\s{{:,>~+\[])"
+    return re.search(pattern, css_text) is not None
+
+
 def check_plugin_file(path: Path, host_css: str | None) -> list[str]:
     errs: list[str] = []
     txt = path.read_text(encoding="utf-8")
@@ -253,16 +267,29 @@ def check_plugin_file(path: Path, host_css: str | None) -> list[str]:
 
     errs.extend(check_lucide_icons(txt))
 
+    # 校验插件自包含构建产物 ui/dist/style.css（以及 index.mjs 老宿主兜底标记）必须存在且覆盖本插件全部静态 Tailwind 类
+    ui_dir = find_plugin_ui_dir(path)
+    plugin_css_path = (ui_dir / "dist" / "style.css") if ui_dir else None
+    plugin_mjs_path = (ui_dir / "dist" / "index.mjs") if ui_dir else None
+
+    if plugin_css_path is None or not plugin_css_path.is_file():
+        errs.append("缺少插件自包含构建产物 ui/dist/style.css（请先执行 npm run build:ui）")
+    else:
+        plugin_css = plugin_css_path.read_text(encoding="utf-8")
+        classes = extract_static_classes(txt)
+        missing = [cls for cls in sorted(classes) if not css_contains_class(plugin_css, cls)]
+        if missing:
+            errs.append(f"以下 Tailwind 类未命中插件自包含 ui/dist/style.css ({len(missing)}): {', '.join(missing[:12])}")
+        if path.name == "index.tsx" and plugin_mjs_path is not None and plugin_mjs_path.is_file():
+            mjs_text = plugin_mjs_path.read_text(encoding="utf-8")
+            if "data-mp-plugin-inline-css" not in mjs_text:
+                errs.append("ui/dist/index.mjs 缺少老宿主自包含样式兜底注入标记 (data-mp-plugin-inline-css)")
+
     if host_css is not None:
         classes = extract_static_classes(txt)
-        missing = []
-        for cls in sorted(classes):
-            # Tailwind v4 在编译后的 CSS 中会对特殊字符转义（如 : / [ ] ( ) . , %）
-            escaped = re.sub(r"([:/\[\]().,%!@*])", r"\\\1", cls)
-            if f".{escaped}" not in host_css:
-                missing.append(cls)
-        if missing:
-            errs.append(f"以下 Tailwind 类未命中主站 CSS ({len(missing)}): {', '.join(missing[:12])}")
+        missing_host = [cls for cls in sorted(classes) if not css_contains_class(host_css, cls)]
+        if missing_host:
+            errs.append(f"以下 Tailwind 类未命中显式传入的主站 CSS ({len(missing_host)}): {', '.join(missing_host[:12])}")
 
     return errs
 

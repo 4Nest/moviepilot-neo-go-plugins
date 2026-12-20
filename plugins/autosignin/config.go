@@ -135,7 +135,7 @@ func isProtectedHeaderKey(key string) bool {
 		return true
 	}
 	switch kl {
-	case "cookie", "user-agent", "host", "content-length", "authorization", "proxy-authorization", "set-cookie":
+	case "cookie", "user-agent", "host", "content-length", "authorization", "proxy-authorization", "set-cookie", "x-api-key":
 		return true
 	}
 	return strings.HasPrefix(kl, "x-mp-")

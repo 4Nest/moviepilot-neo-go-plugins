@@ -347,8 +347,8 @@ func formatSunnyPTStatusMessage(prefix string, httpStatus int, hasEnv bool, envC
 	if hasEnv && envCode > 0 {
 		detail = fmt.Sprintf("HTTP %d / code %d", httpStatus, envCode)
 	}
-	if envMsg != "" {
-		detail += "：" + envMsg
+	if safeMsg := sanitizeUpstreamMessage(envMsg, 160); safeMsg != "" {
+		detail += "：" + safeMsg
 	}
 	return fmt.Sprintf("%s（%s）", prefix, detail)
 }

@@ -1531,8 +1531,8 @@ export default function AutoSignInPanel({ pluginId = 'AutoSignIn', sdk }: Plugin
                     title={
                       apiSite
                         ? pol.login
-                          ? '每日 API 连通校验（GET /profile，仅用 API Key）：已开启（点击关闭）'
-                          : '每日 API 连通校验（GET /profile，仅用 API Key）：未开启（点击开启）'
+                          ? `每日 API 连通校验（${(s.schema || '').trim().toLowerCase() === 'mtorrent' ? 'POST /member/profile' : 'GET /profile'}，仅用 API Key）：已开启（点击关闭）`
+                          : `每日 API 连通校验（${(s.schema || '').trim().toLowerCase() === 'mtorrent' ? 'POST /member/profile' : 'GET /profile'}，仅用 API Key）：未开启（点击开启）`
                         : pol.login
                           ? '每日模拟登录：已开启（点击关闭）'
                           : '每日模拟登录：未开启（点击开启）'
@@ -1663,7 +1663,11 @@ export default function AutoSignInPanel({ pluginId = 'AutoSignIn', sdk }: Plugin
                         type="button"
                         disabled={!s.enabled || anyBatchRunning || otherSingleBusy || loginBusy}
                         aria-label={apiSite ? `立即执行 ${s.name} API 连通校验` : `立即执行 ${s.name} 模拟登录`}
-                        title={apiSite ? '立即执行只读 API 连通性校验（GET /profile）' : undefined}
+                        title={
+                          apiSite
+                            ? `立即执行只读 API 连通性校验（${(s.schema || '').trim().toLowerCase() === 'mtorrent' ? 'POST /member/profile' : 'GET /profile'}）`
+                            : undefined
+                        }
                         onClick={() => void handleRunSingle(s.id, s.name, 'login')}
                         className="inline-flex items-center gap-1 h-6 px-2 rounded-md bg-[var(--tile-bg)] text-[var(--fg-secondary)] text-[11px] font-medium hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] transition-colors cursor-pointer disabled:opacity-40"
                       >

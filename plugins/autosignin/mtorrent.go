@@ -33,7 +33,10 @@ func (e mtorrentEnvelope) normalizedCode() string {
 	case string:
 		return strings.TrimSpace(tv)
 	case float64:
-		return strconv.FormatInt(int64(tv), 10)
+		if tv == float64(int64(tv)) {
+			return strconv.FormatInt(int64(tv), 10)
+		}
+		return strconv.FormatFloat(tv, 'f', -1, 64)
 	case int:
 		return strconv.Itoa(tv)
 	case int64:
@@ -128,10 +131,12 @@ func classifyMTorrentProfileResponse(base SiteSignResult, resp *pluginsdk.SiteFe
 	var env mtorrentEnvelope
 	hasEnv := strings.HasPrefix(strings.TrimSpace(body), "{") && json.Unmarshal([]byte(strings.TrimSpace(body)), &env) == nil && env.Code != nil
 	codeStr := env.normalizedCode()
-	envMsg := strings.TrimSpace(env.Message)
+	codeUpper := strings.ToUpper(codeStr)
+	envMsg := sanitizeUpstreamMessage(env.Message, 160)
 
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden ||
-		(hasEnv && (codeStr == "401" || codeStr == "403" || codeStr == "401001" || codeStr == "403001")) {
+		(hasEnv && (codeStr == "401" || codeStr == "403" || codeStr == "401001" || codeStr == "403001" ||
+			codeStr == "10001" || codeUpper == "UNAUTHORIZED" || codeUpper == "UNAUTHENTICATED")) {
 		res.Status = StatusCookieExpired
 		res.Message = formatMTorrentStatusMessage("API Key 无效、已撤销或无权访问，请检查站点管理中的 API Key", resp.StatusCode, hasEnv, codeStr, envMsg)
 		return res, false, 0
@@ -156,15 +161,15 @@ func classifyMTorrentProfileResponse(base SiteSignResult, resp *pluginsdk.SiteFe
 		return res, true, retryAfter
 	}
 
-	if resp.StatusCode >= http.StatusInternalServerError {
+	if resp.StatusCode >= http.StatusInternalServerError || (hasEnv && (codeStr == "500" || codeStr == "503")) {
 		res.Status = StatusFailed
 		res.Message = formatMTorrentStatusMessage("站点接口暂时不可用", resp.StatusCode, hasEnv, codeStr, envMsg)
 		return res, true, 0
 	}
 
 	if resp.StatusCode == http.StatusOK && hasEnv && codeStr == "0" {
-		trimmedData := strings.TrimSpace(string(env.Data))
-		if trimmedData == "" || trimmedData == "null" || trimmedData == "{}" {
+		var dataObj map[string]any
+		if len(env.Data) == 0 || json.Unmarshal(env.Data, &dataObj) != nil || len(dataObj) == 0 {
 			res.Status = StatusFailed
 			res.Message = "API 连通性校验响应数据结构异常"
 			return res, false, 0

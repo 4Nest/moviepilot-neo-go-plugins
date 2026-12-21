@@ -1,0 +1,37 @@
+api_version: 1
+runtime: binary
+id: CureTMDbAnime
+storage_namespace: CureTMDbAnime
+name: 番剧分季修正 (CTMDbA)
+version: 1.0.0
+min_core_version: "1.0.0"
+description: 番剧多季拆分与季集映射修正（Go 原生移植）：内置轻量纯 Go TMDB 分季代理（兼容 v3 Key 与 v4 Bearer，亦支持对接外部 CureTMDbAnime 容器或免代理反向合并模式），结合 CureTMDb 规则库、本地自定义规则与 6 级级联决策引擎，通过 episode.remap Hook 无入侵完成搜索、RSS、订阅与整理全链路番剧季集修正与跨季拆分。
+author: Attente / wikrin (Go native port)
+author_url: https://github.com/wikrin/MoviePilot-Plugins
+icon: icon.png
+label: 动漫,番剧,TMDB,分季,季集修正
+order: 45
+auth_level: 1
+binary: curetmdbanime
+permissions:
+  - config:read
+  - config:write
+  - kv:read
+  - kv:write
+  - metadata:read
+  - ui:esm
+hooks:
+  - episode.remap
+resources:
+  max_memory_mb: 192
+sidebar_nav:
+  - nav_key: main
+    title: 番剧分季修正
+    icon: film
+    section: automation
+    permission: manage
+    order: 45
+ui:
+  mode: hybrid
+  esm_entry: ui/dist/index.mjs
+  mount_protocol: legacy_react

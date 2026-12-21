@@ -371,7 +371,8 @@ function compactBonusBadge(raw?: string): string {
 }
 
 function isAPIKeySite(s?: SiteRowView): boolean {
-  return Boolean(s?.schema && s.schema.toLowerCase() === 'sunnypt')
+  const schema = s?.schema?.toLowerCase()
+  return schema === 'sunnypt' || schema === 'mtorrent'
 }
 
 function isAPIKeySiteOrResult(s?: SiteRowView, r?: SiteSignResult): boolean {
@@ -383,9 +384,12 @@ function getStatusMetaForResult(r: SiteSignResult, s?: SiteRowView): { label: st
   const apiChannel = isAPIKeySiteOrResult(s, r)
   if (r.status === 'cookie_expired' && apiChannel) {
     return {
-      label: r.strategy === 'api:sunnypt:missing_key' ? '缺少 API Key' : 'API Key 失效',
+      label: r.strategy?.endsWith(':missing_key') ? '缺少 API Key' : 'API Key 失效',
       tone: 'err',
     }
+  }
+  if (r.status === 'cookie_expired' && r.strategy === 'web:missing_cookie') {
+    return { label: '缺少 Cookie', tone: 'err' }
   }
   if (r.status === 'logged_in' && apiChannel) {
     return { label: 'API 有效', tone: 'info' }

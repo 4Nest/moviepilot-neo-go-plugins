@@ -300,7 +300,7 @@ func (e *SignEngine) RunBatch(
 						if act == ActionLogin {
 							skipMsg = "今日已完成模拟登录，自动跳过"
 						}
-						localResults = append(localResults, SiteSignResult{
+						skippedRes := SiteSignResult{
 							SiteID:     pl.Site.ID,
 							SiteName:   pl.Site.Name,
 							Domain:     pl.Site.Domain,
@@ -312,7 +312,9 @@ func (e *SignEngine) RunBatch(
 							StreakDays: prev.StreakDays,
 							SignedDate: siteToday,
 							UpdatedAt:  e.nowFn().Format(time.RFC3339),
-						})
+						}
+						logSiteSignResult(trigger, skippedRes)
+						localResults = append(localResults, skippedRes)
 						continue
 					}
 				}
@@ -371,11 +373,14 @@ func (e *SignEngine) RunBatch(
 			}
 
 			for _, act := range pendingActions {
+				var r SiteSignResult
 				if act == ActionLogin {
-					localResults = append(localResults, e.LoginOne(ctx, pl.Site, cfg))
+					r = e.LoginOne(ctx, pl.Site, cfg)
 				} else {
-					localResults = append(localResults, e.SignOne(ctx, pl.Site, cfg))
+					r = e.SignOne(ctx, pl.Site, cfg)
 				}
+				logSiteSignResult(trigger, r)
+				localResults = append(localResults, r)
 			}
 			perPlanResults[i] = localResults
 		}(idx, plan)
@@ -724,24 +729,36 @@ func (e *SignEngine) signOnce(ctx context.Context, site pluginsdk.SiteSummary, c
 		if isTJUPTSite(site) && path == "/attendance.php" &&
 			resp.StatusCode >= 200 && resp.StatusCode < 300 &&
 			strings.Contains(strings.ToLower(resp.FinalURL), "/v2/attendance") {
+			sessionCheckNote := ""
 			if checkResp, checkErr := e.fetcher.SiteFetch(ctx, pluginsdk.SiteFetchRequest{
 				SiteID:         site.ID,
 				Method:         http.MethodGet,
 				URL:            "/torrents.php",
 				Headers:        buildSiteHeaders(site, ""),
 				TimeoutSeconds: cfg.TimeoutSec,
-			}); checkErr == nil && checkResp != nil {
+			}); checkErr != nil {
+				if ctx.Err() != nil {
+					baseRes.Status = StatusFailed
+					baseRes.Strategy = "login:/torrents.php"
+					baseRes.Message = "任务已取消"
+					return doneGeneric(baseRes)
+				}
+				sessionCheckNote = "（登录态校验请求失败，请同时检查站点连通性或 Cookie）"
+			} else if checkResp != nil {
 				loginCheck, _ := classifyLoginResponse(baseRes, "login:/torrents.php", checkResp)
 				if loginCheck.Status == StatusCookieExpired || loginCheck.Status == StatusCloudflare {
 					loginCheck.Action = ActionSignIn
 					return doneGeneric(loginCheck)
+				}
+				if loginCheck.Status == StatusFailed {
+					sessionCheckNote = fmt.Sprintf("（登录态辅助校验返回 HTTP %d）", checkResp.StatusCode)
 				}
 			}
 			blocked := baseRes
 			blocked.Status = StatusFailed
 			blocked.Strategy = "signin:quiz_blocked"
 			blocked.HTTPStatus = resp.StatusCode
-			blocked.Message = "北洋园已切换至新版 /v2/attendance 剧照问答签到页，无法自动作答，建议在站点看板改用「模拟登录」保活"
+			blocked.Message = "北洋园已切换至新版 /v2/attendance 剧照问答签到页，无法自动作答，建议在站点看板改用「模拟登录」保活" + sessionCheckNote
 			return doneGeneric(blocked)
 		}
 
@@ -1197,8 +1214,67 @@ func formatSignDetail(prefix string, streak int, bonus string) string {
 	return strings.Join(parts, " · ")
 }
 
+func logSiteSignResult(trigger string, r SiteSignResult) {
+	actLabel := actionDisplayName(r.Action)
+	msg := fmt.Sprintf("[%s/%s] %s (%s): %s", trigger, actLabel, r.SiteName, r.Status, r.Message)
+	fields := map[string]any{
+		"trigger": trigger,
+		"site_id": r.SiteID,
+		"site":    r.SiteName,
+		"domain":  r.Domain,
+		"action":  r.Action,
+		"status":  r.Status,
+	}
+	if r.Strategy != "" {
+		fields["strategy"] = r.Strategy
+	}
+	if r.HTTPStatus > 0 {
+		fields["http_status"] = r.HTTPStatus
+	}
+	if r.DurationMs > 0 {
+		fields["duration_ms"] = r.DurationMs
+	}
+	if isFailureStatus(r.Status) {
+		pluginsdk.LogWarn(msg, fields)
+	} else {
+		pluginsdk.LogInfo(msg, fields)
+	}
+}
+
+func sanitizeUpstreamMessage(raw string, maxRunes int) string {
+	clean := strings.TrimSpace(reSpaces.ReplaceAllString(raw, " "))
+	if clean == "" || maxRunes <= 0 {
+		return clean
+	}
+	runes := []rune(clean)
+	if len(runes) <= maxRunes {
+		return clean
+	}
+	return string(runes[:maxRunes]) + "…"
+}
+
+func normalizeSiteHost(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" {
+		return ""
+	}
+	if strings.Contains(s, "://") {
+		if u, err := url.Parse(s); err == nil && u.Host != "" {
+			s = u.Hostname()
+		}
+	} else {
+		if idx := strings.IndexByte(s, '/'); idx >= 0 {
+			s = s[:idx]
+		}
+		if idx := strings.IndexByte(s, ':'); idx >= 0 {
+			s = s[:idx]
+		}
+	}
+	return strings.TrimSuffix(strings.TrimSpace(s), ".")
+}
+
 func isTJUPTSite(site pluginsdk.SiteSummary) bool {
-	dom := strings.ToLower(strings.TrimSpace(site.Domain))
+	dom := normalizeSiteHost(site.Domain)
 	return dom == "tjupt.org" || strings.HasSuffix(dom, ".tjupt.org") ||
 		dom == "pt.tju.edu.cn" || strings.HasSuffix(dom, ".pt.tju.edu.cn")
 }

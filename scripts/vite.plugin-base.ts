@@ -72,13 +72,13 @@ function stripCssComments(css: string): string {
   let quote: string | null = null
   while (i < css.length) {
     const ch = css[i]
+    if (ch === '\\' && i + 1 < css.length) {
+      out += ch + css[i + 1]
+      i += 2
+      continue
+    }
     if (quote) {
       out += ch
-      if (ch === '\\' && i + 1 < css.length) {
-        out += css[i + 1]
-        i += 2
-        continue
-      }
       if (ch === quote) quote = null
       i += 1
       continue
@@ -115,11 +115,11 @@ function parseTopLevelCssNodes(css: string): ParsedCssNode[] {
     let semiPos = -1
     while (i < n) {
       const ch = clean[i]
+      if (ch === '\\' && i + 1 < n) {
+        i += 2
+        continue
+      }
       if (quote) {
-        if (ch === '\\' && i + 1 < n) {
-          i += 2
-          continue
-        }
         if (ch === quote) quote = null
         i += 1
         continue
@@ -152,11 +152,11 @@ function parseTopLevelCssNodes(css: string): ParsedCssNode[] {
     i = braceStart
     while (i < n) {
       const ch = clean[i]
+      if (ch === '\\' && i + 1 < n) {
+        i += 2
+        continue
+      }
       if (quote) {
-        if (ch === '\\' && i + 1 < n) {
-          i += 2
-          continue
-        }
         if (ch === quote) quote = null
         i += 1
         continue
@@ -182,7 +182,54 @@ function parseTopLevelCssNodes(css: string): ParsedCssNode[] {
 }
 
 function normSel(sel: string): string {
-  return sel.replace(/\s+/g, ' ').replace(/\s*,\s*/g, ',').trim()
+  const s = sel.replace(/\s+/g, ' ').trim()
+  let out = ''
+  let quote: string | null = null
+  let bracketDepth = 0
+  for (let i = 0; i < s.length; i += 1) {
+    const ch = s[i]
+    if (ch === '\\' && i + 1 < s.length) {
+      out += ch + s[i + 1]
+      i += 1
+      continue
+    }
+    if (quote) {
+      out += ch
+      if (ch === quote) quote = null
+      continue
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch
+      out += ch
+      continue
+    }
+    if (ch === '[') {
+      bracketDepth += 1
+      out += ch
+      continue
+    }
+    if (ch === ']') {
+      if (bracketDepth > 0) bracketDepth -= 1
+      out += ch
+      continue
+    }
+    if (bracketDepth === 0 && (ch === ',' || ch === '>' || ch === '+' || ch === '~')) {
+      if (out.endsWith(' ')) out = out.slice(0, -1)
+      out += ch
+      while (i + 1 < s.length && s[i + 1] === ' ') i += 1
+      continue
+    }
+    if (bracketDepth === 0 && ch === ':' && s[i - 1] !== ':') {
+      const m = /^:(before|after|first-line|first-letter)(?![a-z0-9_-])/i.exec(s.slice(i))
+      if (m) {
+        out += `::${m[1].toLowerCase()}`
+        i += m[0].length - 1
+        continue
+      }
+    }
+    out += ch
+  }
+  return out.replace(/(^|[^\\])\[([A-Za-z0-9_-]+)=([^"'\s\]]+)\]/g, '$1[$2="$3"]')
 }
 
 function normMedia(cond: string): string {
@@ -192,20 +239,52 @@ function normMedia(cond: string): string {
     .replace(/\s*([():,>=<])\s*/g, '$1')
     .trim()
     .toLowerCase()
+    .replace(/\((width|height)>=([^()]+)\)/g, '(min-$1:$2)')
+    .replace(/\((width|height)<=([^()]+)\)/g, '(max-$1:$2)')
+    .replace(/\(([^()]+)<=(width|height)\)/g, '(min-$2:$1)')
+    .replace(/\(([^()]+)>=(width|height)\)/g, '(max-$2:$1)')
+}
+
+function isViewportMedia(cond: string): boolean {
+  return /\b(?:min-|max-)?(?:width|height|aspect-ratio)\b|\borientation\b/.test(normMedia(cond))
 }
 
 /**
- * 构建期将生成的 Tailwind v4 style.css 预拆分为 [dedupKey, rawRule, mediaPrelude] 结构，
- * 供老宿主（v1.0.5~v1.0.8）兜底运行时按宿主已有样式表去重后分层挂载，绝不覆盖主站 AppShell 响应式布局。
+ * 构建期将生成的 Tailwind v4 style.css 预拆分为 [dedupKey, wrapperPrelude, rawRule] 结构，
+ * 供老宿主（v1.0.5~v1.0.8）兜底运行时按宿主已有样式表去重后分层挂载，
+ * 并显式前置 `@layer properties,theme,base,components,utilities;` 防止全局层序反转。
  */
 function buildPreSplitFallbackPayload(cssSource: string): {
   props: string[]
-  base: Array<[string, string]>
+  base: Array<[string, string, string]>
   resp: Array<[string, string, string]>
 } {
   const props: string[] = []
-  const base: Array<[string, string]> = []
+  const base: Array<[string, string, string]> = []
   const resp: Array<[string, string, string]> = []
+
+  const emitInner = (
+    nodes: ParsedCssNode[],
+    target: Array<[string, string, string]>,
+    wrapper: string,
+    mediaKey: string,
+  ) => {
+    for (const child of nodes) {
+      if (child.body === null) continue
+      const cp = child.prelude
+      const cl = cp.toLowerCase()
+      if (!cp.startsWith('@')) {
+        const key = `${mediaKey ? `media:${mediaKey}` : 'base'}||${normSel(cp)}`
+        target.push([key, wrapper, child.raw])
+      } else if (cl.startsWith('@supports')) {
+        emitInner(parseTopLevelCssNodes(child.body), target, wrapper ? `${wrapper}{${cp}` : cp, mediaKey)
+      } else if (cl.startsWith('@keyframes') || cl.startsWith('@property')) {
+        target.push([`at||${cp.replace(/\s+/g, ' ').trim()}`, '', child.raw])
+      } else {
+        target.push(['', wrapper, child.raw])
+      }
+    }
+  }
 
   const walk = (nodes: ParsedCssNode[]) => {
     for (const node of nodes) {
@@ -221,20 +300,16 @@ function buildPreSplitFallbackPayload(cssSource: string): {
         }
       } else if (lower.startsWith('@media')) {
         const mKey = normMedia(p)
-        for (const child of parseTopLevelCssNodes(node.body)) {
-          if (child.body === null) continue
-          if (!child.prelude.startsWith('@')) {
-            resp.push([`media:${mKey}||${normSel(child.prelude)}`, p, child.raw])
-          } else {
-            resp.push(['', p, child.raw])
-          }
-        }
+        const target = isViewportMedia(p) ? resp : base
+        emitInner(parseTopLevelCssNodes(node.body), target, p, mKey)
+      } else if (lower.startsWith('@supports')) {
+        emitInner(parseTopLevelCssNodes(node.body), base, p, '')
       } else if (lower.startsWith('@keyframes') || lower.startsWith('@property')) {
-        base.push([`at||${p.replace(/\s+/g, ' ').trim()}`, node.raw])
+        base.push([`at||${p.replace(/\s+/g, ' ').trim()}`, '', node.raw])
       } else if (!p.startsWith('@')) {
-        base.push([`base||${normSel(p)}`, node.raw])
+        base.push([`base||${normSel(p)}`, '', node.raw])
       } else {
-        base.push(['', node.raw])
+        base.push(['', '', node.raw])
       }
     }
   }
@@ -251,8 +326,8 @@ function buildOldHostFallbackSnippet(pluginId: string, cssSource: string): strin
     'if(sdk&&sdk.supportsPluginCss)return;',
     `var pid=${JSON.stringify(pluginId)};`,
     `var P=${JSON.stringify(payload)};`,
-    'function ns(s){return String(s||"").replace(/\\s+/g," ").replace(/\\s*,\\s*/g,",").trim();}',
-    'function nm(s){return String(s||"").replace(/^@media\\s*/i,"").replace(/\\s+/g," ").replace(/\\s*([():,>=<])\\s*/g,"$1").trim().toLowerCase();}',
+    'function ns(raw){var s=String(raw||"").replace(/\\s+/g," ").trim(),o="",q=null,bd=0;for(var i=0;i<s.length;i++){var c=s[i];if(c==="\\\\"&&i+1<s.length){o+=c+s[i+1];i++;continue;}if(q){o+=c;if(c===q)q=null;continue;}if(c==="\\""||c==="\'"){q=c;o+=c;continue;}if(c==="["){bd++;o+=c;continue;}if(c==="]"){if(bd>0)bd--;o+=c;continue;}if(bd===0&&(c===","||c===">"||c==="+"||c==="~")){if(o.slice(-1)===" ")o=o.slice(0,-1);o+=c;while(i+1<s.length&&s[i+1]===" ")i++;continue;}if(bd===0&&c===":"&&s[i-1]!==":"){var pm=/^:(before|after|first-line|first-letter)(?![a-z0-9_-])/i.exec(s.slice(i));if(pm){o+="::"+pm[1].toLowerCase();i+=pm[0].length-1;continue;}}o+=c;}return o.replace(/(^|[^\\\\])\\[([A-Za-z0-9_-]+)=([^"\'\\s\\]]+)\\]/g,"$1[$2=\\"$3\\"]");}',
+    'function nm(s){return String(s||"").replace(/^@media\\s*/i,"").replace(/\\s+/g," ").replace(/\\s*([():,>=<])\\s*/g,"$1").trim().toLowerCase().replace(/\\((width|height)>=([^()]+)\\)/g,"(min-$1:$2)").replace(/\\((width|height)<=([^()]+)\\)/g,"(max-$1:$2)").replace(/\\(([^()]+)<=(width|height)\\)/g,"(min-$2:$1)").replace(/\\(([^()]+)>=(width|height)\\)/g,"(max-$2:$1)");}',
     'function walkRules(rules,set,mk){',
     'for(var i=0;i<rules.length;i++){var r=rules[i];',
     'if(r.selectorText){set.add((mk?"media:"+mk:"base")+"||"+ns(r.selectorText));continue;}',
@@ -264,13 +339,15 @@ function buildOldHostFallbackSnippet(pluginId: string, cssSource: string): strin
     'for(var i=0;i<document.styleSheets.length;i++){var sh=document.styleSheets[i],on=sh.ownerNode;',
     'if(on&&on.hasAttribute&&(on.hasAttribute("data-mp-plugin-css")||on.hasAttribute("data-mp-plugin-inline-css")))continue;',
     'try{if(sh.cssRules)walkRules(sh.cssRules,hostSet,"");}catch(e){}}',
-    'var bParts=P.props.slice(),uParts=[];',
-    'for(var j=0;j<P.base.length;j++){var it=P.base[j];if(!it[0]||!hostSet.has(it[0])){if(it[0].indexOf("at||")===0)bParts.push(it[1]);else uParts.push(it[1]);}}',
+    'function wrapBlock(w,body){if(!w)return body;var opens=w.split("{");return w+"{"+body+new Array(opens.length+1).join("}");}',
+    'function assemble(list,atOut){var g=Object.create(null),ord=[];for(var idx=0;idx<list.length;idx++){var it=list[idx];if(it[0]&&hostSet.has(it[0]))continue;if(atOut&&it[0].indexOf("at||")===0){atOut.push(it[2]);continue;}var w=it[1]||"";if(!g[w]){g[w]=[];ord.push(w);}g[w].push(it[2]);}var out=[];for(var j=0;j<ord.length;j++){out.push(wrapBlock(ord[j],g[ord[j]].join("")));}return out;}',
+    'var bParts=P.props.slice(),atParts=[];',
+    'var uParts=assemble(P.base,atParts);',
+    'if(atParts.length)bParts.push(atParts.join(""));',
     'if(uParts.length)bParts.push("@layer utilities{"+uParts.join("")+"}");',
-    'var rGroups=Object.create(null),rOrder=[];',
-    'for(var k=0;k<P.resp.length;k++){var rt=P.resp[k];if(!rt[0]||!hostSet.has(rt[0])){if(!rGroups[rt[1]]){rGroups[rt[1]]=[];rOrder.push(rt[1]);}rGroups[rt[1]].push(rt[2]);}}',
-    'var rParts=[];for(var m=0;m<rOrder.length;m++){rParts.push(rOrder[m]+"{"+rGroups[rOrder[m]].join("")+"}");}',
-    'var baseText=bParts.join("\\n"),respText=rParts.length?"@layer utilities{"+rParts.join("")+"}":"";',
+    'var rParts=assemble(P.resp,null);',
+    'var baseText=bParts.length?"@layer properties,theme,base,components,utilities;\\n"+bParts.join("\\n"):"";',
+    'var respText=rParts.length?"@layer utilities{"+rParts.join("")+"}":"";',
     'function findInline(tier){var all=document.head.querySelectorAll("style[data-mp-plugin-inline-css]");for(var x=0;x<all.length;x++){if(all[x].getAttribute("data-mp-plugin-inline-css")===pid&&all[x].getAttribute("data-mp-tier")===tier)return all[x];}return null;}',
     'function firstHost(){var ch=document.head.children;for(var x=0;x<ch.length;x++){var c=ch[x];if(c.hasAttribute("data-mp-plugin-css")||c.hasAttribute("data-mp-plugin-inline-css"))continue;if(c.tagName==="STYLE"||(c.tagName==="LINK"&&String(c.getAttribute("rel")||"").toLowerCase()==="stylesheet"))return c;}return null;}',
     'function upsert(tier,text,prepend){var el=findInline(tier);if(!text){if(el)el.remove();return;}if(!el){el=document.createElement("style");el.setAttribute("data-mp-plugin-inline-css",pid);el.setAttribute("data-mp-tier",tier);if(prepend){var fh=firstHost();if(fh)document.head.insertBefore(el,fh);else document.head.appendChild(el);}else{document.head.appendChild(el);}}el.textContent=text;}',

@@ -14,7 +14,7 @@ import (
 )
 
 const (
-	pluginVersion = "1.2.2"
+	pluginVersion = "1.2.3"
 
 	kvLatestResults       = "latest_results"
 	kvLatestActionResults = "latest_action_results"
@@ -72,13 +72,13 @@ func (p *autoSignInPlugin) Manifest() pluginsdk.Manifest {
 	}
 }
 
-func (p *autoSignInPlugin) Init(ctx context.Context, host *pluginsdk.HostClient, _ pluginsdk.InitRequest) (*pluginsdk.InitResponse, error) {
+func (p *autoSignInPlugin) Init(ctx context.Context, host *pluginsdk.HostClient, req pluginsdk.InitRequest) (*pluginsdk.InitResponse, error) {
 	p.mu.Lock()
 	p.host = host
 	p.engine = newSignEngine(host)
 	p.mu.Unlock()
 
-	p.loadPersistedState(ctx)
+	p.loadPersistedState(ctx, req.Config)
 
 	p.mu.RLock()
 	cfg := p.cfg
@@ -149,7 +149,11 @@ func (p *autoSignInPlugin) OnCron(ctx context.Context, jobID string) error {
 	if !enabled {
 		return nil
 	}
+	pluginsdk.LogInfo("定时任务触发 [cron]: job="+jobID, map[string]any{"job_id": jobID, "trigger": "cron"})
 	_, err := p.executeBatch(ctx, "cron", RunModeAuto, false)
+	if err != nil {
+		pluginsdk.LogWarn(fmt.Sprintf("定时任务执行失败 [cron]: %v", err), map[string]any{"job_id": jobID, "trigger": "cron"})
+	}
 	return err
 }
 
@@ -429,10 +433,19 @@ func (p *autoSignInPlugin) executeBatch(ctx context.Context, trigger string, mod
 	if engine == nil {
 		return nil, fmt.Errorf("签到引擎尚未初始化")
 	}
+	pluginsdk.LogInfo(fmt.Sprintf("开始批量执行 [%s/%s]: force=%v", trigger, mode, force), map[string]any{
+		"trigger": trigger,
+		"mode":    mode,
+		"force":   force,
+	})
 	runCtx, cancel := withBudgetIfAbsent(ctx, 9*time.Minute)
 	defer cancel()
 	summary, err := engine.RunBatch(runCtx, cfg, latestSignInCopy, latestLoginCopy, trigger, mode, force)
 	if err != nil {
+		pluginsdk.LogWarn(fmt.Sprintf("批量任务中止 [%s/%s]: %v", trigger, mode, err), map[string]any{
+			"trigger": trigger,
+			"mode":    mode,
+		})
 		return nil, err
 	}
 
@@ -516,6 +529,7 @@ func (p *autoSignInPlugin) executeSingle(ctx context.Context, siteID int64, mode
 		} else {
 			r = engine.SignOne(runCtx, *target, cfg)
 		}
+		logSiteSignResult("single", r)
 		totalDuration += r.DurationMs
 		results = append(results, r)
 	}
@@ -627,20 +641,34 @@ func (p *autoSignInPlugin) recordSummary(ctx context.Context, summary *SignRunSu
 	}
 }
 
-func (p *autoSignInPlugin) loadPersistedState(ctx context.Context) {
+func (p *autoSignInPlugin) loadPersistedState(ctx context.Context, initCfg map[string]any) {
 	p.mu.RLock()
 	host := p.host
 	p.mu.RUnlock()
-	if host == nil {
-		return
-	}
 
-	if rawCfg, err := host.ConfigGet(ctx); err == nil && len(rawCfg) > 0 {
-		if norm, err := decodeRawConfig(rawCfg); err == nil {
+	var rawCfg map[string]any
+	if host != nil {
+		cfgFromHost, err := host.ConfigGet(ctx)
+		if err != nil {
+			pluginsdk.LogWarn(fmt.Sprintf("读取持久化配置失败，将尝试使用初始化配置: %v", err))
+		} else if len(cfgFromHost) > 0 {
+			rawCfg = cfgFromHost
+		}
+	}
+	if len(rawCfg) == 0 && len(initCfg) > 0 {
+		rawCfg = initCfg
+	}
+	if len(rawCfg) > 0 {
+		if norm, err := decodeRawConfig(rawCfg); err != nil {
+			pluginsdk.LogWarn(fmt.Sprintf("解析持久化配置失败，已回退默认配置: %v", err))
+		} else {
 			p.mu.Lock()
 			p.cfg = norm
 			p.mu.Unlock()
 		}
+	}
+	if host == nil {
+		return
 	}
 
 	var savedLatest map[string]SiteSignResult
@@ -704,31 +732,53 @@ func decodeRawConfig(rawCfg map[string]any) (AutoSignInConfig, error) {
 	if err != nil {
 		return defaultConfig(), err
 	}
+	var rawMap map[string]any
+	_ = json.Unmarshal(b, &rawMap)
+
 	cfg := defaultConfig()
 	if err := json.Unmarshal(b, &cfg); err != nil {
-		return defaultConfig(), err
+		// 兼容旧版 Python 配置中存在非标准字段类型时尽力保留迁移结果
+		if !hasLegacyPythonSiteKeys(rawMap) {
+			return defaultConfig(), err
+		}
+		pluginsdk.LogWarn(fmt.Sprintf("旧版配置存在非标准字段类型，将按兼容模式迁移站点策略: %v", err))
 	}
-	migrateLegacyPythonSiteConfig(rawCfg, &cfg)
+	migrated := migrateLegacyPythonSiteConfig(rawMap, &cfg)
+	if migrated && strings.TrimSpace(cfg.Cron) != "" && validateFiveFieldCron(cfg.Cron) != nil {
+		pluginsdk.LogWarn(fmt.Sprintf("旧版配置 Cron 表达式 %q 非标准 5 段格式，已重置为默认 \"0 8 * * *\" 以保留站点策略", cfg.Cron))
+		cfg.Cron = "0 8 * * *"
+	}
 	return normalizeAndValidateConfig(cfg)
 }
 
-// migrateLegacyPythonSiteConfig 兼容从旧版 Python MoviePilot 迁移过来的 sign_sites / login_sites 字段：
-// 仅当持久化配置中尚未出现新版 site_policies / selected_sites / site_mode 时生效，防止全量私站被按 site_mode=all 误执行。
-func migrateLegacyPythonSiteConfig(rawCfg map[string]any, cfg *AutoSignInConfig) {
-	if len(rawCfg) == 0 || cfg == nil {
-		return
+func hasLegacyPythonSiteKeys(rawCfg map[string]any) bool {
+	if len(rawCfg) == 0 {
+		return false
 	}
-	_, hasPolicies := rawCfg["site_policies"]
-	_, hasSelected := rawCfg["selected_sites"]
+	_, hasSign := rawCfg["sign_sites"]
+	_, hasLogin := rawCfg["login_sites"]
+	return hasSign || hasLogin
+}
+
+// migrateLegacyPythonSiteConfig 兼容从旧版 Python MoviePilot 迁移过来的 sign_sites / login_sites 字段：
+// 仅当持久化配置中尚未出现非空新版 site_policies / selected_sites / site_mode 时生效，防止全量私站被按 site_mode=all 误执行。
+func migrateLegacyPythonSiteConfig(rawCfg map[string]any, cfg *AutoSignInConfig) bool {
+	if len(rawCfg) == 0 || cfg == nil {
+		return false
+	}
+	valPolicies, okPolicies := rawCfg["site_policies"]
+	hasPolicies := okPolicies && valPolicies != nil
+	valSelected, okSelected := rawCfg["selected_sites"]
+	hasSelected := okSelected && valSelected != nil
 	rawMode, hasMode := rawCfg["site_mode"]
-	modeSet := hasMode && strings.TrimSpace(fmt.Sprint(rawMode)) != ""
+	modeSet := hasMode && rawMode != nil && strings.TrimSpace(fmt.Sprint(rawMode)) != ""
 	if hasPolicies || hasSelected || modeSet {
-		return
+		return false
 	}
 	rawSign, hasSign := rawCfg["sign_sites"]
 	rawLogin, hasLogin := rawCfg["login_sites"]
-	if !hasSign && !hasLogin {
-		return
+	if (!hasSign || rawSign == nil) && (!hasLogin || rawLogin == nil) {
+		return false
 	}
 
 	if cfg.SitePolicies == nil {
@@ -747,6 +797,7 @@ func migrateLegacyPythonSiteConfig(rawCfg map[string]any, cfg *AutoSignInConfig)
 		cfg.SitePolicies[k] = pol
 	}
 	cfg.SiteMode = SiteModeInclude
+	return true
 }
 
 func parseLegacySiteIDList(raw any) []int64 {

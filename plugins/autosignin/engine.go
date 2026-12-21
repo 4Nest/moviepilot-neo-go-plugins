@@ -528,8 +528,20 @@ func (e *SignEngine) loginOnce(ctx context.Context, site pluginsdk.SiteSummary, 
 		res, retryable, retryAfter := e.loginSunnyPT(ctx, site, cfg, baseRes)
 		return finish(res), retryable, retryAfter
 	}
+	if isMTorrentSite(site) {
+		res, retryable, retryAfter := e.loginMTorrent(ctx, site, cfg, baseRes)
+		return finish(res), retryable, retryAfter
+	}
+	if isTNodeSite(site) {
+		res, retryable, retryAfter := e.loginTNode(ctx, site, cfg, baseRes)
+		return finish(res), retryable, retryAfter
+	}
 
 	probePaths := []string{"/", "/index.php", "/usercp.php"}
+	if isTJUPTSite(site) {
+		// TJUPT v2 改版后 / 与 /index.php 均跳转至 React SPA 空壳 /v2/，/torrents.php 仍保留完整 NexusPHP 登录态校验
+		probePaths = []string{"/torrents.php", "/usercp.php", "/"}
+	}
 	var lastFailed *SiteSignResult
 
 	for idx, path := range probePaths {
@@ -554,6 +566,7 @@ func (e *SignEngine) loginOnce(ctx context.Context, site pluginsdk.SiteSummary, 
 		}
 
 		res, conclusive := classifyLoginResponse(baseRes, "login:"+path, resp)
+		refineMissingCookieResult(&res, site)
 		if conclusive {
 			return finish(res), res.Status == StatusFailed, 0
 		}
@@ -650,6 +663,7 @@ func (e *SignEngine) signOnce(ctx context.Context, site pluginsdk.SiteSummary, c
 		return res
 	}
 	doneGeneric := func(res SiteSignResult) (SiteSignResult, bool, time.Duration) {
+		refineMissingCookieResult(&res, site)
 		f := finish(res)
 		return f, isRetryableGenericSignResult(f), 0
 	}
@@ -659,9 +673,17 @@ func (e *SignEngine) signOnce(ctx context.Context, site pluginsdk.SiteSummary, c
 		return doneGeneric(e.runCustomRule(ctx, site, cfg, baseRes, rule))
 	}
 
-	// 1.5. Layer 0.5：内置协议化 JSON API 站点（如 SunnyPT，通过宿主 API 通道与 X-API-Key 签到）
+	// 1.5. Layer 0.5：内置协议化 API/SPA 站点（SunnyPT、MTorrent、TNode）
 	if isSunnyPTSite(site) {
 		res, retryable, retryAfter := e.signSunnyPT(ctx, site, cfg, baseRes)
+		return finish(res), retryable, retryAfter
+	}
+	if isMTorrentSite(site) {
+		res, retryable, retryAfter := e.signMTorrent(ctx, site, baseRes)
+		return finish(res), retryable, retryAfter
+	}
+	if isTNodeSite(site) {
+		res, retryable, retryAfter := e.signTNode(ctx, site, cfg, baseRes)
 		return finish(res), retryable, retryAfter
 	}
 
@@ -695,6 +717,32 @@ func (e *SignEngine) signOnce(ctx context.Context, site pluginsdk.SiteSummary, c
 		}
 		if resp == nil || resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusMethodNotAllowed {
 			continue
+		}
+
+		// TJUPT v2 改版后 /attendance.php 会 302 到 React SPA /v2/attendance（看剧照选片名问答页）；
+		// 先借 /torrents.php 校验真实登录态：Cookie 失效报 cookie_expired，登录态正常则明确归类为问答阻塞而非误报“无法识别”。
+		if isTJUPTSite(site) && path == "/attendance.php" &&
+			resp.StatusCode >= 200 && resp.StatusCode < 300 &&
+			strings.Contains(strings.ToLower(resp.FinalURL), "/v2/attendance") {
+			if checkResp, checkErr := e.fetcher.SiteFetch(ctx, pluginsdk.SiteFetchRequest{
+				SiteID:         site.ID,
+				Method:         http.MethodGet,
+				URL:            "/torrents.php",
+				Headers:        buildSiteHeaders(site, ""),
+				TimeoutSeconds: cfg.TimeoutSec,
+			}); checkErr == nil && checkResp != nil {
+				loginCheck, _ := classifyLoginResponse(baseRes, "login:/torrents.php", checkResp)
+				if loginCheck.Status == StatusCookieExpired || loginCheck.Status == StatusCloudflare {
+					loginCheck.Action = ActionSignIn
+					return doneGeneric(loginCheck)
+				}
+			}
+			blocked := baseRes
+			blocked.Status = StatusFailed
+			blocked.Strategy = "signin:quiz_blocked"
+			blocked.HTTPStatus = resp.StatusCode
+			blocked.Message = "北洋园已切换至新版 /v2/attendance 剧照问答签到页，无法自动作答，建议在站点看板改用「模拟登录」保活"
+			return doneGeneric(blocked)
 		}
 
 		if res, handled := e.handleSignEndpointResponse(ctx, site, cfg, baseRes, path, resp, strategy, "", nil); handled {
@@ -1147,6 +1195,31 @@ func formatSignDetail(prefix string, streak int, bonus string) string {
 		parts = append(parts, bonus)
 	}
 	return strings.Join(parts, " · ")
+}
+
+func isTJUPTSite(site pluginsdk.SiteSummary) bool {
+	dom := strings.ToLower(strings.TrimSpace(site.Domain))
+	return dom == "tjupt.org" || strings.HasSuffix(dom, ".tjupt.org") ||
+		dom == "pt.tju.edu.cn" || strings.HasSuffix(dom, ".pt.tju.edu.cn")
+}
+
+// refineMissingCookieResult 在新版宿主明确回报「仅配置 API Key、未配置 Cookie」且网页请求返回 cookie_expired 时，
+// 将提示精准细化为缺少 Cookie，同时兼容旧版宿主（HasCookie/HasAPIKey 均为零值 false）不产生误判。
+func refineMissingCookieResult(res *SiteSignResult, site pluginsdk.SiteSummary) {
+	if res == nil || res.Status != StatusCookieExpired {
+		return
+	}
+	if strings.HasPrefix(res.Strategy, "api:") {
+		return
+	}
+	if !site.HasCookie && site.HasAPIKey {
+		res.Strategy = "web:missing_cookie"
+		if res.Action == ActionLogin {
+			res.Message = "未配置站点 Cookie（当前仅配置了 API Key），网页模拟登录需要 Cookie，请在站点管理中补充 Cookie"
+		} else {
+			res.Message = "未配置站点 Cookie（当前仅配置了 API Key），网页签到需要 Cookie，请在站点管理中补充 Cookie"
+		}
+	}
 }
 
 func isLoginRedirectURL(rawURL string) bool {

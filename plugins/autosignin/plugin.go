@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -13,7 +14,7 @@ import (
 )
 
 const (
-	pluginVersion = "1.2.1"
+	pluginVersion = "1.2.2"
 
 	kvLatestResults       = "latest_results"
 	kvLatestActionResults = "latest_action_results"
@@ -707,7 +708,78 @@ func decodeRawConfig(rawCfg map[string]any) (AutoSignInConfig, error) {
 	if err := json.Unmarshal(b, &cfg); err != nil {
 		return defaultConfig(), err
 	}
+	migrateLegacyPythonSiteConfig(rawCfg, &cfg)
 	return normalizeAndValidateConfig(cfg)
+}
+
+// migrateLegacyPythonSiteConfig 兼容从旧版 Python MoviePilot 迁移过来的 sign_sites / login_sites 字段：
+// 仅当持久化配置中尚未出现新版 site_policies / selected_sites / site_mode 时生效，防止全量私站被按 site_mode=all 误执行。
+func migrateLegacyPythonSiteConfig(rawCfg map[string]any, cfg *AutoSignInConfig) {
+	if len(rawCfg) == 0 || cfg == nil {
+		return
+	}
+	_, hasPolicies := rawCfg["site_policies"]
+	_, hasSelected := rawCfg["selected_sites"]
+	rawMode, hasMode := rawCfg["site_mode"]
+	modeSet := hasMode && strings.TrimSpace(fmt.Sprint(rawMode)) != ""
+	if hasPolicies || hasSelected || modeSet {
+		return
+	}
+	rawSign, hasSign := rawCfg["sign_sites"]
+	rawLogin, hasLogin := rawCfg["login_sites"]
+	if !hasSign && !hasLogin {
+		return
+	}
+
+	if cfg.SitePolicies == nil {
+		cfg.SitePolicies = map[string]SitePolicy{}
+	}
+	for _, id := range parseLegacySiteIDList(rawSign) {
+		k := sitePolicyKey(id)
+		pol := cfg.SitePolicies[k]
+		pol.SignIn = true
+		cfg.SitePolicies[k] = pol
+	}
+	for _, id := range parseLegacySiteIDList(rawLogin) {
+		k := sitePolicyKey(id)
+		pol := cfg.SitePolicies[k]
+		pol.Login = true
+		cfg.SitePolicies[k] = pol
+	}
+	cfg.SiteMode = SiteModeInclude
+}
+
+func parseLegacySiteIDList(raw any) []int64 {
+	items, ok := raw.([]any)
+	if !ok || len(items) == 0 {
+		return nil
+	}
+	out := make([]int64, 0, len(items))
+	for _, item := range items {
+		switch tv := item.(type) {
+		case float64:
+			if tv > 0 && tv == float64(int64(tv)) {
+				out = append(out, int64(tv))
+			}
+		case int:
+			if tv > 0 {
+				out = append(out, int64(tv))
+			}
+		case int64:
+			if tv > 0 {
+				out = append(out, tv)
+			}
+		case json.Number:
+			if n, err := tv.Int64(); err == nil && n > 0 {
+				out = append(out, n)
+			}
+		case string:
+			if n, err := strconv.ParseInt(strings.TrimSpace(tv), 10, 64); err == nil && n > 0 {
+				out = append(out, n)
+			}
+		}
+	}
+	return out
 }
 
 func cloneResultMap(in map[int64]SiteSignResult) map[int64]SiteSignResult {

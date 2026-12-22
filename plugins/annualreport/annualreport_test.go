@@ -16,12 +16,14 @@ import (
 )
 
 type recordedQueries struct {
-	mu        sync.Mutex
-	mpUser    string
-	embyUser  string
-	embyUID   string
-	plexUser  string
-	plexAccID string
+	mu           sync.Mutex
+	mpUser       string
+	embyUser     string
+	embyUID      string
+	plexUser     string
+	plexAccID    string
+	notifyReqs   []pluginsdk.NotifyMessageRequest
+	notifyReject bool
 }
 
 func startFakeAnnualHostBridge(t *testing.T, rec *recordedQueries) (*pluginsdk.HostClient, func()) {
@@ -121,6 +123,27 @@ func startFakeAnnualHostBridge(t *testing.T, rec *recordedQueries) (*pluginsdk.H
 		})
 	})
 
+	mux.HandleFunc("/host/v1/notify/send", func(w http.ResponseWriter, r *http.Request) {
+		var req pluginsdk.NotifyMessageRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		rec.mu.Lock()
+		rec.notifyReqs = append(rec.notifyReqs, req)
+		reject := rec.notifyReject
+		rec.mu.Unlock()
+		if reject {
+			_ = json.NewEncoder(w).Encode(pluginsdk.NotifySendResponse{
+				Success: false,
+				Message: "没有匹配的可发送通知渠道（目标渠道未启用或未勾选对应消息分类开关）",
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(pluginsdk.NotifySendResponse{
+			Success:   true,
+			Delivered: 1,
+			MessageID: "msg-1",
+		})
+	})
+
 	ln, err := net.Listen("unix", sockPath)
 	if err != nil {
 		t.Fatal(err)
@@ -193,8 +216,16 @@ func TestAnnualReportPlugin_ThreeEditionsAndMemberIsolationLock(t *testing.T) {
 	if mpEd.SharePoster.SealStamp != "星际馆长" || emEd.SharePoster.SealStamp != "银幕藏票" || pxEd.SharePoster.SealStamp != "典藏母带" {
 		t.Fatalf("unexpected edition seals: mp=%s emby=%s plex=%s", mpEd.SharePoster.SealStamp, emEd.SharePoster.SealStamp, pxEd.SharePoster.SealStamp)
 	}
-	if emEd.Persona.Title != "午夜银幕守夜人" {
-		t.Fatalf("expected midnight persona for 36.4%% night sessions, got: %s", emEd.Persona.Title)
+	if emEd.Persona.Title == "" || strings.Contains(emEd.Persona.Title, "零转码") || strings.Contains(emEd.HeroProse, "无损直放") {
+		t.Fatalf("emby edition should use pure viewer persona without ops/transcode jargon, got title=%q prose=%q", emEd.Persona.Title, emEd.HeroProse)
+	}
+	for _, cell := range emEd.StripMetrics {
+		if strings.Contains(cell.Label, "无损") || strings.Contains(cell.Label, "直连") || strings.Contains(cell.Label, "DirectPlay") {
+			t.Fatalf("emby strip metrics should not contain transcode/direct-play ops jargon: %+v", cell)
+		}
+	}
+	if emEd.EasterEgg == nil || len(emEd.Credits) == 0 {
+		t.Fatalf("expected emby easter egg and end credits, got egg=%+v credits=%+v", emEd.EasterEgg, emEd.Credits)
 	}
 	if pxEd.Persona.Title != "高码率母带收藏家" {
 		t.Fatalf("expected master archivist persona for Plex curation, got: %s", pxEd.Persona.Title)
@@ -229,5 +260,69 @@ func TestAnnualReportPlugin_ThreeEditionsAndMemberIsolationLock(t *testing.T) {
 	plug.ServeProxyHTTP(rr2, req)
 	if rr2.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 on /report after disabling allow_member_access, got %d", rr2.Code)
+	}
+}
+
+func TestAnnualReportPlugin_PushDigestUsesPluginMTypeAndReportsFailure(t *testing.T) {
+	rec := &recordedQueries{}
+	hostCli, cleanup := startFakeAnnualHostBridge(t, rec)
+	defer cleanup()
+
+	plug := NewPlugin()
+	if _, err := plug.Init(context.Background(), hostCli, pluginsdk.InitRequest{
+		PluginID:     "AnnualReport",
+		Superuser:    "admin",
+		HostFeatures: []string{pluginsdk.HostFeatureAnnualStats},
+		Config: map[string]any{
+			"enabled":       true,
+			"cache_minutes": 0,
+		},
+	}); err != nil {
+		t.Fatalf("init failed: %v", err)
+	}
+
+	// 1. 推送三源联名战报必须使用宿主标准分类 "插件"
+	pushReq := httptest.NewRequest(http.MethodPost, "/admin/push-digest", strings.NewReader(`{"period":"year:2026","source":"all","scope":"global"}`))
+	pushReq.Header.Set(pluginsdk.HeaderActor, "admin")
+	pushReq.Header.Set(pluginsdk.HeaderRole, "admin")
+	pushReq.Header.Set(pluginsdk.HeaderIsSuperuser, "true")
+	pushRR := httptest.NewRecorder()
+	plug.ServeProxyHTTP(pushRR, pushReq)
+
+	var env pluginsdk.APIResponse
+	if err := json.Unmarshal(pushRR.Body.Bytes(), &env); err != nil || !env.Success {
+		t.Fatalf("expected push success, got status=%d body=%s", pushRR.Code, pushRR.Body.String())
+	}
+	rec.mu.Lock()
+	if len(rec.notifyReqs) != 1 {
+		rec.mu.Unlock()
+		t.Fatalf("expected 1 notify request, got %d", len(rec.notifyReqs))
+	}
+	got := rec.notifyReqs[0]
+	rec.mu.Unlock()
+	if got.MType != "插件" {
+		t.Fatalf("expected MType=插件, got %q", got.MType)
+	}
+	if !strings.Contains(got.Text, "Emby 私人影院") || !strings.Contains(got.Text, "MoviePilot 自动化中枢") {
+		t.Fatalf("expected digest text to include editions, got: %s", got.Text)
+	}
+
+	// 2. 当宿主判定 0 渠道送达返回 Success=false 时，插件必须如实返回失败而非静默成功
+	rec.mu.Lock()
+	rec.notifyReject = true
+	rec.mu.Unlock()
+	pushReq2 := httptest.NewRequest(http.MethodPost, "/admin/push-digest", strings.NewReader(`{"period":"year:2026","source":"emby","scope":"global"}`))
+	pushReq2.Header.Set(pluginsdk.HeaderActor, "admin")
+	pushReq2.Header.Set(pluginsdk.HeaderRole, "admin")
+	pushReq2.Header.Set(pluginsdk.HeaderIsSuperuser, "true")
+	pushRR2 := httptest.NewRecorder()
+	plug.ServeProxyHTTP(pushRR2, pushReq2)
+
+	var env2 pluginsdk.APIResponse
+	if err := json.Unmarshal(pushRR2.Body.Bytes(), &env2); err != nil {
+		t.Fatalf("decode failed: %v", err)
+	}
+	if env2.Success || !strings.Contains(env2.Message, "没有匹配的可发送通知渠道") {
+		t.Fatalf("expected explicit delivery failure, got: %+v", env2)
 	}
 }

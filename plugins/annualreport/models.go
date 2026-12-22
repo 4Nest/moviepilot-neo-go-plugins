@@ -58,17 +58,42 @@ type PersonaVerdict struct {
 	Summary string   `json:"summary"`
 }
 
-// SharePosterPayload 驱动 1080×1800 视网膜级双皮肤脱敏 PNG 分享海报与 Telegram 图文战报。
+// CompanionSpan 描述实例自最早可溯历史记录至今的同行跨度。
+type CompanionSpan struct {
+	SinceDate string `json:"since_date"` // YYYY-MM-DD
+	Days      int    `json:"days"`
+}
+
+// EasterEgg 描述基于年度真实行为特征触发的一条专属趣味彩蛋（借鉴 mpv3）。
+type EasterEgg struct {
+	Key   string `json:"key"`
+	Tag   string `json:"tag"`
+	Text  string `json:"text"`
+	Title string `json:"title,omitempty"` // 关联作品名，导图开启「隐藏片名」时自动抹除
+}
+
+// CreditHighlight 描述片尾演职员表中的动态亮点条目（按 >0 自动补位）。
+type CreditHighlight struct {
+	Key     string `json:"key"`
+	Label   string `json:"label"`
+	Value   string `json:"value"`
+	Privacy bool   `json:"privacy,omitempty"`
+}
+
+// SharePosterPayload 驱动视网膜级多皮肤脱敏 PNG 分享海报（3:5 长海报 / 9:16 手机 Story）与 Telegram 图文战报。
 type SharePosterPayload struct {
-	IssueHeader  string       `json:"issue_header"`  // 如 EMBY CINEMA · 2026 / NEO AUTOMATION · 2026 / PLEX ARCHIVE · 2026
-	SealStamp    string       `json:"seal_stamp"`    // 如 银幕藏票 / 星际馆长 / 典藏母带
-	PersonaTitle string       `json:"persona_title"` // 如 午夜银幕守夜人
-	PersonaQuote string       `json:"persona_quote"` // 锚定真实数据的凝练判词
-	HeroBadge    string       `json:"hero_badge"`    // Top 1 左下角徽章，如 NO.1 · 20.9 HRS
-	Posters      []string     `json:"posters"`       // Top 1..5 同源签名海报 URL
-	PosterTitles []string     `json:"poster_titles"` // Top 1..5 作品名（无海报时做优雅文字封套兜底）
-	Stats        []MetricCell `json:"stats"`         // 2x2 脱敏核心战绩
-	Colophon     string       `json:"colophon"`      // 底部票根署名，如 CURATED BY NEST · MP-NEO
+	IssueHeader   string       `json:"issue_header"`  // 如 EMBY CINEMA · 2026 / NEO AUTOMATION · 2026 / PLEX ARCHIVE · 2026
+	SealStamp     string       `json:"seal_stamp"`    // 如 银幕藏票 / 星际馆长 / 典藏母带
+	PersonaTitle  string       `json:"persona_title"` // 如 动漫 午夜守夜人
+	PersonaQuote  string       `json:"persona_quote"` // 锚定真实数据的凝练判词
+	HeroBadge     string       `json:"hero_badge"`    // Top 1 左下角徽章，如 NO.1 · 31.8 HRS
+	Posters       []string     `json:"posters"`       // Top 1..5 同源签名海报 URL
+	PosterTitles  []string     `json:"poster_titles"` // Top 1..5 作品名（无海报时做优雅文字封套兜底）
+	Stats         []MetricCell `json:"stats"`         // 2x2 脱敏核心战绩
+	Colophon      string       `json:"colophon"`      // 底部票根署名，如 CURATED BY NEST · MP-NEO
+	EasterEggTag  string       `json:"easter_egg_tag,omitempty"`
+	EasterEggText string       `json:"easter_egg_text,omitempty"`
+	CompanionDays int          `json:"companion_days,omitempty"`
 }
 
 // SourceEditionReport 是三大数据源（MoviePilot / Emby / Plex）各自独立量身适配的完整报告分册。
@@ -81,17 +106,20 @@ type SourceEditionReport struct {
 	BrandSubtitle  string                            `json:"brand_subtitle"`
 	ServerName     string                            `json:"server_name,omitempty"`
 	TargetAccount  string                            `json:"target_account,omitempty"`
+	Companion      *CompanionSpan                    `json:"companion,omitempty"`
 	HeroNumber     string                            `json:"hero_number"`
 	HeroUnit       string                            `json:"hero_unit"`
 	HeroProse      string                            `json:"hero_prose"`
 	Persona        PersonaVerdict                    `json:"persona"`
+	EasterEgg      *EasterEgg                        `json:"easter_egg,omitempty"`
+	Credits        []CreditHighlight                 `json:"credits,omitempty"`
 	StripMetrics   []MetricCell                      `json:"strip_metrics"`   // 4 项主概览指标
 	Spotlights     []SpotlightSlide                  `json:"spotlights"`      // Top 5 流光巨幕焦点
 	Gallery        []pluginsdk.AnnualMediaPosterItem `json:"gallery"`         // Top 8~12 全景海报画廊
 	Journals       []JournalCard                     `json:"journals"`        // Apple Journal 宽幅高光记忆卡
 	SeasonStamps   []SeasonStamp                     `json:"season_stamps"`   // Q1-Q4 四季代表作胶片带
 	Tickets        []pluginsdk.AnnualTicketMilestone `json:"tickets"`         // 首尾/深夜纪念票根
-	SharePoster    SharePosterPayload                `json:"share_poster"`    // 双皮肤 1080×1800 分享海报载荷
+	SharePoster    SharePosterPayload                `json:"share_poster"`    // 多皮肤双画幅分享海报载荷
 	MonthlySeries  []pluginsdk.AnnualMonthlyPoint    `json:"monthly_series"`  // 12 个月趋势
 	Circadian      *pluginsdk.AnnualCircadianProfile `json:"circadian,omitempty"`
 	Taste          *pluginsdk.AnnualTasteProfile     `json:"taste,omitempty"`

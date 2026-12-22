@@ -1,6 +1,7 @@
 export type SourceID = 'moviepilot' | 'emby' | 'plex'
 export type HallMode = 'lumiere' | 'cupertino' | 'criterion'
-export type PosterSkin = 'noir' | 'paper'
+export type PosterSkin = 'noir' | 'nebula' | 'paper'
+export type PosterFormat = 'poster' | 'story'
 export type TypographyMood = 'editorial' | 'modern'
 
 export interface AnnualServerUser {
@@ -151,6 +152,25 @@ export interface PersonaVerdict {
   summary: string
 }
 
+export interface CompanionSpan {
+  since_date: string
+  days: number
+}
+
+export interface EasterEgg {
+  key: string
+  tag: string
+  text: string
+  title?: string
+}
+
+export interface CreditHighlight {
+  key: string
+  label: string
+  value: string
+  privacy?: boolean
+}
+
 export interface SharePosterPayload {
   issue_header: string
   seal_stamp: string
@@ -161,6 +181,9 @@ export interface SharePosterPayload {
   poster_titles: string[]
   stats: MetricCell[]
   colophon: string
+  easter_egg_tag?: string
+  easter_egg_text?: string
+  companion_days?: number
 }
 
 export interface MPAnnualStatsDetail {
@@ -173,20 +196,42 @@ export interface MPAnnualStatsDetail {
     total_bytes: number
     monthly: AnnualMonthlyPoint[]
     daily_counts?: Record<string, number>
+    hourly_counts?: number[]
+    night_total?: number
+    night_ratio?: number
     active_days: number
     max_streak_days: number
     peak_day?: string
     peak_day_count?: number
     storage_flows?: AnnualNamedCount[]
+    top_modes?: AnnualNamedCount[]
+    top_categories?: AnnualNamedCount[]
+    oldest_year?: number
+    oldest_title?: string
+    newest_year?: number
+    newest_title?: string
+    latest_night_transfer?: AnnualTicketMilestone
   }
   download?: {
     total_grabs: number
     movie_grabs: number
     tv_grabs: number
     wash_grabs: number
+    hourly_counts?: number[]
+    night_grabs?: number
     top_groups?: AnnualNamedCount[]
     top_sites?: AnnualNamedCount[]
+    top_downloaders?: AnnualNamedCount[]
     channel_requests?: AnnualNamedCount[]
+  }
+  ecosystem?: {
+    companion_since?: string
+    companion_days?: number
+    workflow_runs?: number
+    mcp_active_clients?: number
+    enabled_plugins?: number
+    oldest_plugin_name?: string
+    oldest_plugin_since?: string
   }
   subscribe?: {
     active_count: number
@@ -295,10 +340,13 @@ export interface SourceEditionReport {
   brand_subtitle: string
   server_name?: string
   target_account?: string
+  companion?: CompanionSpan
   hero_number: string
   hero_unit: string
   hero_prose: string
   persona: PersonaVerdict
+  easter_egg?: EasterEgg
+  credits?: CreditHighlight[]
   strip_metrics: MetricCell[]
   spotlights: SpotlightSlide[]
   gallery: AnnualMediaPosterItem[]

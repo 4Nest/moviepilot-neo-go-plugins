@@ -1,10 +1,11 @@
 import {
   CANVAS_MONO_STACK,
+  CANVAS_NUM_SERIF_STACK,
   CANVAS_SANS_STACK,
   CANVAS_SERIF_STACK,
   waitForEditorialFontsReady,
 } from './fonts'
-import type { PosterSkin, SharePosterPayload } from './types'
+import type { PosterFormat, PosterSkin, SharePosterPayload, TypographyMood } from './types'
 
 interface Palette {
   bg: string
@@ -33,6 +34,19 @@ const PALETTES: Record<PosterSkin, Palette> = {
     cardFallbackA: '#1A1B22',
     cardFallbackB: '#101116',
     shadow: 'rgba(0, 0, 0, 0.45)',
+  },
+  nebula: {
+    bg: '#0D0E14',
+    glow: 'rgba(141, 81, 249, 0.22)',
+    ink: '#F4F4F8',
+    sub: 'rgba(244, 244, 248, 0.64)',
+    accent: '#C4A8FF',
+    line: 'rgba(196, 168, 255, 0.22)',
+    stampBg: '#8D51F9',
+    stampFg: '#FFFFFF',
+    cardFallbackA: '#1B192B',
+    cardFallbackB: '#11101C',
+    shadow: 'rgba(9, 7, 22, 0.52)',
   },
   paper: {
     bg: '#F2EFE9',
@@ -213,20 +227,29 @@ function wrapLinesCJK(
 }
 
 /**
- * 原生 Canvas 绘制 1080 × 1800 视网膜级双皮肤年度分享长海报（物理零敏感信息、零 html2canvas 污染）。
+ * 原生 Canvas 绘制视网膜级多皮肤双画幅年度分享长海报（3:5 1080×1800 / 9:16 Story 1080×1920）。
+ * 支持一键隐藏具体片名（脱敏发群晒图），导出完成后立即归零离屏画布释放内存（防 iOS Safari IOSurface 溢出）。
  */
 export async function renderAnnualSharePosterBlob(
   payload: SharePosterPayload,
   skin: PosterSkin,
   privacyMaskActor: boolean,
+  options?: { format?: PosterFormat; hideTitles?: boolean; typo?: TypographyMood },
 ): Promise<Blob> {
   await waitForEditorialFontsReady()
 
+  const format: PosterFormat = options?.format || 'poster'
+  const hideTitles = Boolean(options?.hideTitles)
+  const isStory = format === 'story'
+  const isModernTypo = options?.typo === 'modern'
+  const titleFontStack = isModernTypo ? CANVAS_SANS_STACK : CANVAS_SERIF_STACK
+  const numFontStack = isModernTypo ? CANVAS_SANS_STACK : CANVAS_NUM_SERIF_STACK
+
   const W = 1080
-  const H = 1800
+  const H = isStory ? 1920 : 1800
   const padX = 72
   const innerW = W - padX * 2
-  const pal = PALETTES[skin]
+  const pal = PALETTES[skin] || PALETTES.noir
 
   const canvas = document.createElement('canvas')
   canvas.width = W
@@ -236,209 +259,261 @@ export async function renderAnnualSharePosterBlob(
     throw new Error('当前浏览器不支持 Canvas 2D 绘图上下文')
   }
 
-  // 1. 画册底色与顶部漫射柔光
-  ctx.fillStyle = pal.bg
-  ctx.fillRect(0, 0, W, H)
+  try {
+    // 1. 画册底色与顶部漫射柔光
+    ctx.fillStyle = pal.bg
+    ctx.fillRect(0, 0, W, H)
 
-  const radial = ctx.createRadialGradient(
-    skin === 'noir' ? W * 0.85 : W * 0.18,
-    0,
-    20,
-    skin === 'noir' ? W * 0.85 : W * 0.18,
-    0,
-    680,
-  )
-  radial.addColorStop(0, pal.glow)
-  radial.addColorStop(1, 'rgba(0,0,0,0)')
-  ctx.fillStyle = radial
-  ctx.fillRect(0, 0, W, 760)
+    const radial = ctx.createRadialGradient(
+      skin === 'paper' ? W * 0.18 : W * 0.85,
+      0,
+      20,
+      skin === 'paper' ? W * 0.18 : W * 0.85,
+      0,
+      720,
+    )
+    radial.addColorStop(0, pal.glow)
+    radial.addColorStop(1, 'rgba(0,0,0,0)')
+    ctx.fillStyle = radial
+    ctx.fillRect(0, 0, W, 820)
 
-  // 外围画框细线
-  ctx.strokeStyle = pal.line
-  ctx.lineWidth = 2
-  roundRectPath(ctx, 24, 24, W - 48, H - 48, 36)
-  ctx.stroke()
-
-  // 2. 顶部刊头 Masthead + 朱砂方印
-  const mastY = 92
-  ctx.fillStyle = pal.accent
-  ctx.font = `600 28px ${CANVAS_MONO_STACK}`
-  ctx.textAlign = 'left'
-  ctx.textBaseline = 'middle'
-  ctx.fillText((payload.issue_header || 'PRIVATE CINEMA · 2026').toUpperCase(), padX, mastY)
-
-  const sealText = payload.seal_stamp || '年度藏票'
-  ctx.font = `600 26px ${CANVAS_SERIF_STACK}`
-  const sealW = Math.max(138, ctx.measureText(sealText).width + 36)
-  const sealH = 46
-  const sealX = W - padX - sealW
-  const sealY = mastY - sealH / 2
-  roundRectPath(ctx, sealX, sealY, sealW, sealH, 9)
-  ctx.fillStyle = pal.stampBg
-  ctx.fill()
-  ctx.fillStyle = pal.stampFg
-  ctx.textAlign = 'center'
-  ctx.fillText(sealText, sealX + sealW / 2, mastY + 1)
-
-  // 刊头分隔发丝线
-  const line1Y = 144
-  ctx.beginPath()
-  ctx.moveTo(padX, line1Y)
-  ctx.lineTo(W - padX, line1Y)
-  ctx.strokeStyle = pal.line
-  ctx.lineWidth = 1.5
-  ctx.stroke()
-
-  // 3. 并行预加载 Top 5 海报图并绘制左主冠 + 右四杰蒙太奇
-  const posterUrls = payload.posters || []
-  const posterTitles = payload.poster_titles || []
-  const imgs = await Promise.all(
-    [0, 1, 2, 3, 4].map(idx => loadImageSafe(posterUrls[idx])),
-  )
-
-  const collageY = 184
-  const gap = 24
-  const heroW = Math.round((innerW - gap) * 0.54)
-  const heroH = Math.round(heroW * 1.5) // 标准 2:3 比例 (约 492 x 738)
-  const quadW = innerW - gap - heroW
-  const cellGap = 18
-  const cellW = Math.floor((quadW - cellGap) / 2)
-  const cellH = Math.floor((heroH - cellGap) / 2)
-
-  drawCoverImageOrFallback(ctx, imgs[0], posterTitles[0] || 'NO.1', padX, collageY, heroW, heroH, 26, pal)
-
-  // Top 1 左下角磨砂黑金角标
-  if (payload.hero_badge) {
-    ctx.font = `600 24px ${CANVAS_MONO_STACK}`
-    const bw = ctx.measureText(payload.hero_badge).width + 36
-    const bh = 46
-    const bx = padX + 22
-    const by = collageY + heroH - bh - 22
-    roundRectPath(ctx, bx, by, bw, bh, 12)
-    ctx.fillStyle = 'rgba(10, 10, 14, 0.82)'
-    ctx.fill()
-    ctx.strokeStyle = 'rgba(245, 230, 200, 0.28)'
-    ctx.lineWidth = 1.5
+    // 外围画框细线
+    ctx.strokeStyle = pal.line
+    ctx.lineWidth = 2
+    roundRectPath(ctx, 24, 24, W - 48, H - 48, 36)
     ctx.stroke()
-    ctx.fillStyle = '#F5E6C8'
+
+    const topShift = isStory ? 44 : 0
+
+    // 2. 顶部刊头 Masthead + 朱砂/星云方印
+    const mastY = 92 + topShift
+    ctx.fillStyle = pal.accent
+    ctx.font = `600 28px ${CANVAS_MONO_STACK}`
     ctx.textAlign = 'left'
     ctx.textBaseline = 'middle'
-    ctx.fillText(payload.hero_badge, bx + 18, by + bh / 2 + 1)
-  }
+    ctx.fillText((payload.issue_header || 'PRIVATE CINEMA · 2026').toUpperCase(), padX, mastY)
 
-  const quadStartX = padX + heroW + gap
-  for (let idx = 0; idx < 4; idx++) {
-    const col = idx % 2
-    const row = Math.floor(idx / 2)
-    const cx = quadStartX + col * (cellW + cellGap)
-    const cy = collageY + row * (cellH + cellGap)
+    const sealText = payload.seal_stamp || '年度藏票'
+    ctx.font = `600 26px ${CANVAS_SERIF_STACK}`
+    const sealW = Math.max(138, ctx.measureText(sealText).width + 36)
+    const sealH = 46
+    const sealX = W - padX - sealW
+    const sealY = mastY - sealH / 2
+    roundRectPath(ctx, sealX, sealY, sealW, sealH, 9)
+    ctx.fillStyle = pal.stampBg
+    ctx.fill()
+    ctx.fillStyle = pal.stampFg
+    ctx.textAlign = 'center'
+    ctx.fillText(sealText, sealX + sealW / 2, mastY + 1)
+
+    // 刊头分隔发丝线
+    const line1Y = 144 + topShift
+    ctx.beginPath()
+    ctx.moveTo(padX, line1Y)
+    ctx.lineTo(W - padX, line1Y)
+    ctx.strokeStyle = pal.line
+    ctx.lineWidth = 1.5
+    ctx.stroke()
+
+    // 3. 并行预加载 Top 5 海报图并绘制左主冠 + 右四杰蒙太奇（开启「隐藏片名」时改用匿名典藏卡）
+    const posterUrls = payload.posters || []
+    const posterTitles = payload.poster_titles || []
+    const imgs = hideTitles
+      ? [null, null, null, null, null]
+      : await Promise.all([0, 1, 2, 3, 4].map(idx => loadImageSafe(posterUrls[idx])))
+
+    const collageY = 184 + topShift
+    const gap = 24
+    const heroW = Math.round((innerW - gap) * 0.54)
+    const heroH = Math.round(heroW * 1.5) // 标准 2:3 比例 (约 492 x 738)
+    const quadW = innerW - gap - heroW
+    const cellGap = 18
+    const cellW = Math.floor((quadW - cellGap) / 2)
+    const cellH = Math.floor((heroH - cellGap) / 2)
+
     drawCoverImageOrFallback(
       ctx,
-      imgs[idx + 1],
-      posterTitles[idx + 1] || `TOP ${idx + 2}`,
-      cx,
-      cy,
-      cellW,
-      cellH,
-      20,
+      imgs[0],
+      hideTitles ? 'NO.1 · PRIVATE' : posterTitles[0] || 'NO.1',
+      padX,
+      collageY,
+      heroW,
+      heroH,
+      26,
       pal,
     )
-  }
 
-  // 4. 年度观影/策展人格大标题与叙事判词
-  let cursorY = collageY + heroH + 66
-  ctx.fillStyle = pal.accent
-  ctx.font = `600 25px ${CANVAS_MONO_STACK}`
-  ctx.textAlign = 'left'
-  ctx.textBaseline = 'top'
-  ctx.fillText('ANNUAL PERSONA · 年度光影人格', padX, cursorY)
-
-  cursorY += 44
-  ctx.fillStyle = pal.ink
-  ctx.font = `700 70px ${CANVAS_SERIF_STACK}`
-  ctx.fillText(payload.persona_title || '午夜银幕守夜人', padX, cursorY)
-
-  cursorY += 94
-  ctx.fillStyle = pal.sub
-  ctx.font = `400 31px ${CANVAS_SANS_STACK}`
-  const quoteLines = wrapLinesCJK(ctx, payload.persona_quote || '', innerW, 2)
-  for (const line of quoteLines) {
-    ctx.fillText(line, padX, cursorY)
-    cursorY += 46
-  }
-
-  // 5. 2x2 脱敏核心战绩对账区
-  const statsTopY = 1318
-  ctx.beginPath()
-  ctx.moveTo(padX, statsTopY)
-  ctx.lineTo(W - padX, statsTopY)
-  ctx.strokeStyle = pal.line
-  ctx.lineWidth = 1.5
-  ctx.stroke()
-
-  const stats = (payload.stats || []).slice(0, 4)
-  const colW = innerW / 2
-  const rowH = 148
-  for (let i = 0; i < stats.length; i++) {
-    const col = i % 2
-    const row = Math.floor(i / 2)
-    const sx = padX + col * colW
-    const sy = statsTopY + 32 + row * rowH
-
-    ctx.fillStyle = pal.ink
-    ctx.font = `600 54px ${CANVAS_SERIF_STACK}`
-    ctx.textAlign = 'left'
-    ctx.textBaseline = 'alphabetic'
-    const mainVal = stats[i].value || '—'
-    ctx.fillText(mainVal, sx, sy + 52)
-
-    if (stats[i].unit) {
-      const vw = ctx.measureText(mainVal).width
-      ctx.fillStyle = pal.sub
-      ctx.font = `400 28px ${CANVAS_SANS_STACK}`
-      ctx.fillText(stats[i].unit!, sx + vw + 10, sy + 50)
+    // Top 1 左下角磨砂角标
+    if (payload.hero_badge) {
+      ctx.font = `600 24px ${CANVAS_MONO_STACK}`
+      const bw = ctx.measureText(payload.hero_badge).width + 36
+      const bh = 46
+      const bx = padX + 22
+      const by = collageY + heroH - bh - 22
+      roundRectPath(ctx, bx, by, bw, bh, 12)
+      ctx.fillStyle = 'rgba(10, 10, 14, 0.82)'
+      ctx.fill()
+      ctx.strokeStyle = 'rgba(245, 230, 200, 0.28)'
+      ctx.lineWidth = 1.5
+      ctx.stroke()
+      ctx.fillStyle = '#F5E6C8'
+      ctx.textAlign = 'left'
+      ctx.textBaseline = 'middle'
+      ctx.fillText(payload.hero_badge, bx + 18, by + bh / 2 + 1)
     }
 
+    const quadStartX = padX + heroW + gap
+    for (let idx = 0; idx < 4; idx++) {
+      const col = idx % 2
+      const row = Math.floor(idx / 2)
+      const cx = quadStartX + col * (cellW + cellGap)
+      const cy = collageY + row * (cellH + cellGap)
+      drawCoverImageOrFallback(
+        ctx,
+        imgs[idx + 1],
+        hideTitles ? `NO.${idx + 2}` : posterTitles[idx + 1] || `TOP ${idx + 2}`,
+        cx,
+        cy,
+        cellW,
+        cellH,
+        20,
+        pal,
+      )
+    }
+
+    // 4. 年度观影/策展人格大标题与叙事判词
+    let cursorY = collageY + heroH + 62
+    const subtitleBanner = payload.companion_days && payload.companion_days > 0
+      ? `ANNUAL PERSONA · 并肩同行 ${payload.companion_days} 天`
+      : 'ANNUAL PERSONA · 年度光影人格'
+    ctx.fillStyle = pal.accent
+    ctx.font = `600 25px ${CANVAS_MONO_STACK}`
+    ctx.textAlign = 'left'
+    ctx.textBaseline = 'top'
+    ctx.fillText(subtitleBanner, padX, cursorY)
+
+    cursorY += 44
+    ctx.fillStyle = pal.ink
+    ctx.font = `700 68px ${titleFontStack}`
+    ctx.fillText(payload.persona_title || '午夜银幕守夜人', padX, cursorY)
+
+    cursorY += 92
+    const safeQuote = hideTitles
+      ? (payload.persona_quote || '').replace(/《[^》]+》/g, '「私藏佳作」')
+      : (payload.persona_quote || '')
     ctx.fillStyle = pal.sub
-    ctx.font = `400 26px ${CANVAS_SANS_STACK}`
-    ctx.fillText(stats[i].label || '', sx, sy + 92)
-  }
+    ctx.font = `400 30px ${CANVAS_SANS_STACK}`
+    const quoteLines = wrapLinesCJK(ctx, safeQuote, innerW, 2)
+    for (const line of quoteLines) {
+      ctx.fillText(line, padX, cursorY)
+      cursorY += 45
+    }
 
-  const statsBottomY = statsTopY + 326
-  ctx.beginPath()
-  ctx.moveTo(padX, statsBottomY)
-  ctx.lineTo(W - padX, statsBottomY)
-  ctx.strokeStyle = pal.line
-  ctx.lineWidth = 1.5
-  ctx.stroke()
+    // Story 画幅或有专属彩蛋时在战绩上方呈现彩蛋徽章条
+    if (isStory && payload.easter_egg_tag && payload.easter_egg_text) {
+      const eggY = cursorY + 14
+      const eggH = 66
+      roundRectPath(ctx, padX, eggY, innerW, eggH, 16)
+      ctx.fillStyle = skin === 'paper' ? 'rgba(140, 104, 58, 0.10)' : 'rgba(255, 255, 255, 0.055)'
+      ctx.fill()
+      ctx.strokeStyle = pal.line
+      ctx.lineWidth = 1.5
+      ctx.stroke()
 
-  // 6. 底部电影节票根署名与精密条码
-  const footerY = statsBottomY + 56
-  const colophon = privacyMaskActor
-    ? 'CURATED BY PRIVATE CINEMA · MP-NEO'
-    : (payload.colophon || 'CURATED BY MP-NEO')
-  ctx.fillStyle = pal.sub
-  ctx.font = `500 24px ${CANVAS_MONO_STACK}`
-  ctx.textAlign = 'left'
-  ctx.textBaseline = 'middle'
-  ctx.fillText(colophon.toUpperCase(), padX, footerY)
+      ctx.font = `600 22px ${CANVAS_MONO_STACK}`
+      const tagW = ctx.measureText(payload.easter_egg_tag).width + 26
+      roundRectPath(ctx, padX + 16, eggY + 15, tagW, 36, 9)
+      ctx.fillStyle = pal.stampBg
+      ctx.fill()
+      ctx.fillStyle = pal.stampFg
+      ctx.textAlign = 'center'
+      ctx.textBaseline = 'middle'
+      ctx.fillText(payload.easter_egg_tag, padX + 16 + tagW / 2, eggY + 34)
 
-  const barPattern = [6, 3, 9, 3, 6, 6, 3, 10, 3, 6, 4, 8, 3, 5]
-  let bx = W - padX
-  for (let i = barPattern.length - 1; i >= 0; i--) {
-    const bw = barPattern[i]
-    bx -= bw
+      ctx.fillStyle = pal.ink
+      ctx.font = `500 25px ${CANVAS_SANS_STACK}`
+      ctx.textAlign = 'left'
+      const eggLine = wrapLinesCJK(ctx, payload.easter_egg_text, innerW - tagW - 48, 1)[0] || ''
+      ctx.fillText(eggLine, padX + 30 + tagW, eggY + 34)
+    }
+
+    // 5. 2x2 脱敏核心战绩对账区
+    const statsTopY = isStory ? 1420 : 1318
+    ctx.beginPath()
+    ctx.moveTo(padX, statsTopY)
+    ctx.lineTo(W - padX, statsTopY)
+    ctx.strokeStyle = pal.line
+    ctx.lineWidth = 1.5
+    ctx.stroke()
+
+    const stats = (payload.stats || []).slice(0, 4)
+    const colW = innerW / 2
+    const rowH = 148
+    for (let i = 0; i < stats.length; i++) {
+      const col = i % 2
+      const row = Math.floor(i / 2)
+      const sx = padX + col * colW
+      const sy = statsTopY + 32 + row * rowH
+
+      ctx.fillStyle = pal.ink
+      ctx.font = `700 54px ${numFontStack}`
+      ctx.textAlign = 'left'
+      ctx.textBaseline = 'alphabetic'
+      const mainVal = stats[i].value || '—'
+      ctx.fillText(mainVal, sx, sy + 52)
+
+      if (stats[i].unit) {
+        const vw = ctx.measureText(mainVal).width
+        ctx.fillStyle = pal.sub
+        ctx.font = `400 28px ${CANVAS_SANS_STACK}`
+        ctx.fillText(stats[i].unit!, sx + vw + 10, sy + 50)
+      }
+
+      ctx.fillStyle = pal.sub
+      ctx.font = `400 26px ${CANVAS_SANS_STACK}`
+      ctx.fillText(stats[i].label || '', sx, sy + 92)
+    }
+
+    const statsBottomY = statsTopY + 326
+    ctx.beginPath()
+    ctx.moveTo(padX, statsBottomY)
+    ctx.lineTo(W - padX, statsBottomY)
+    ctx.strokeStyle = pal.line
+    ctx.lineWidth = 1.5
+    ctx.stroke()
+
+    // 6. 底部电影节票根署名与精密条码
+    const footerY = statsBottomY + 56
+    const colophon = privacyMaskActor
+      ? 'CURATED BY PRIVATE CINEMA · MP-NEO'
+      : (payload.colophon || 'CURATED BY MP-NEO')
     ctx.fillStyle = pal.sub
-    ctx.fillRect(bx, footerY - 20, bw, 40)
-    bx -= 6
-  }
+    ctx.font = `500 24px ${CANVAS_MONO_STACK}`
+    ctx.textAlign = 'left'
+    ctx.textBaseline = 'middle'
+    ctx.fillText(colophon.toUpperCase(), padX, footerY)
 
-  return new Promise<Blob>((resolve, reject) => {
-    canvas.toBlob(blob => {
-      if (blob) resolve(blob)
-      else reject(new Error('导出 PNG 图像流失败'))
-    }, 'image/png')
-  })
+    const barPattern = [6, 3, 9, 3, 6, 6, 3, 10, 3, 6, 4, 8, 3, 5]
+    let bx = W - padX
+    for (let i = barPattern.length - 1; i >= 0; i--) {
+      const bw = barPattern[i]
+      bx -= bw
+      ctx.fillStyle = pal.sub
+      ctx.fillRect(bx, footerY - 20, bw, 40)
+      bx -= 6
+    }
+
+    return await new Promise<Blob>((resolve, reject) => {
+      canvas.toBlob(blob => {
+        if (blob) resolve(blob)
+        else reject(new Error('导出 PNG 图像流失败'))
+      }, 'image/png')
+    })
+  } finally {
+    // 主动释放高分 Canvas 内存（防 iOS Safari / PWA 连续导图溢出 IOSurface）
+    canvas.width = 0
+    canvas.height = 0
+  }
 }
 
 export function triggerBlobDownload(blob: Blob, filename: string): void {

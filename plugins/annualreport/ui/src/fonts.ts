@@ -58,7 +58,10 @@ export async function waitForEditorialFontsReady(timeoutMs = 1400): Promise<void
 }
 
 export const CANVAS_SERIF_STACK =
-  '"Cormorant Garamond", "Noto Serif SC", "Source Han Serif SC", "Songti SC", "Iowan Old Style", Georgia, serif'
+  '"Noto Serif SC", "Source Han Serif SC", "Songti SC", "Iowan Old Style", Georgia, serif'
+
+export const CANVAS_NUM_SERIF_STACK =
+  '"Noto Serif SC", "Source Han Serif SC", "Songti SC", "Iowan Old Style", Georgia, serif'
 
 export const CANVAS_SANS_STACK =
   '"Plus Jakarta Sans", "Noto Sans SC", -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif'

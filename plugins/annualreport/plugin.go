@@ -35,7 +35,7 @@ func (p *AnnualReportPlugin) Manifest() pluginsdk.Manifest {
 		ID:               "AnnualReport",
 		StorageNamespace: "AnnualReport",
 		Name:             "光影年鉴 · 年度报告",
-		Version:          "1.0.0",
+		Version:          "1.1.0",
 		MinCoreVersion:   "1.0.11",
 		Binary:           "annualreport",
 		Permissions: []string{

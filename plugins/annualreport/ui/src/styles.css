@@ -5,7 +5,7 @@
    ========================================================================== */
 
 .ar-root {
-  --ar-serif: "Cormorant Garamond", "Noto Serif SC", "Source Han Serif SC", "Songti SC", "Iowan Old Style", Georgia, serif;
+  --ar-serif: "Noto Serif SC", "Source Han Serif SC", "Songti SC", "Iowan Old Style", Georgia, serif;
   --ar-sans: "Plus Jakarta Sans", "Noto Sans SC", -apple-system, BlinkMacSystemFont, "PingFang SC", "HarmonyOS Sans SC", sans-serif;
   --ar-mono: "JetBrains Mono", "SF Mono", Menlo, Consolas, "PingFang SC", "Noto Sans SC", ui-monospace, monospace;
   --ar-title-face: var(--ar-serif);
@@ -17,9 +17,11 @@
   color: var(--fg-primary, #F4F4F6);
   width: 100%;
   max-width: 1340px;
+  min-width: 0;
   margin: 0 auto;
   padding-bottom: 8px;
   box-sizing: border-box;
+  overflow-x: clip;
 }
 
 .ar-root[data-typo="modern"] {
@@ -1304,6 +1306,22 @@
     0 26px 56px -12px rgba(0, 0, 0, 0.85);
 }
 
+.share-poster-card[data-skin="nebula"] {
+  --p-bg: #0D0E14;
+  --p-ink: #F4F4F8;
+  --p-sub: rgba(244, 244, 248, 0.64);
+  --p-accent: #C4A8FF;
+  --p-line: rgba(196, 168, 255, 0.22);
+  --p-stamp: #8D51F9;
+  background:
+    radial-gradient(320px 220px at 85% 0%, rgba(141, 81, 249, 0.24), transparent 72%),
+    var(--p-bg);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.16),
+    0 0 0 1px rgba(196, 168, 255, 0.26),
+    0 26px 56px -12px rgba(7, 5, 18, 0.88);
+}
+
 .share-poster-card[data-skin="paper"] {
   --p-bg: #F2EFE9;
   --p-ink: #171715;
@@ -1395,7 +1413,7 @@
 }
 
 .sp-persona-title {
-  font-family: var(--ar-serif);
+  font-family: var(--ar-title-face);
   font-size: 26px;
   font-weight: 700;
   letter-spacing: -0.01em;
@@ -1418,7 +1436,7 @@
   border-bottom: 0.5px solid var(--p-line);
 }
 .sps-val {
-  font-family: var(--ar-serif);
+  font-family: var(--ar-title-face);
   font-size: 20px;
   font-weight: 700;
   letter-spacing: -0.02em;
@@ -1761,40 +1779,189 @@
 .hm-cell[data-lv="3"] { background: color-mix(in srgb, var(--dc-bar) 78%, transparent); }
 .hm-cell[data-lv="4"] { background: var(--dc-bar); }
 
-/* 影史跨度轴与标签云 */
-.span-timeline {
+/* 24H 极坐标午夜星盘 (Midnight Astrolabe，借鉴 mpv3) */
+.astrolabe-wrap {
   display: flex;
+  flex-direction: column;
   align-items: center;
-  justify-content: space-between;
-  gap: 14px;
+  gap: 8px;
+}
+.astrolabe-svg {
+  width: 100%;
+  max-width: 248px;
+  height: auto;
+  user-select: none;
+  overflow: visible;
+}
+.astrolabe-spoke {
+  cursor: pointer;
+  outline: none;
+}
+.astrolabe-spoke line.spoke-bar {
+  transition: stroke-width 0.16s ease, opacity 0.16s ease;
+}
+.astrolabe-spoke:hover line.spoke-bar,
+.astrolabe-spoke:focus-visible line.spoke-bar {
+  stroke-width: 8.5;
+  opacity: 1 !important;
+}
+.astrolabe-pulse {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: arAstrolabePulse 2.4s ease-out infinite;
+}
+@keyframes arAstrolabePulse {
+  0% { transform: scale(0.85); opacity: 0.85; }
+  70% { transform: scale(1.65); opacity: 0; }
+  100% { transform: scale(1.65); opacity: 0; }
+}
+.astrolabe-legend {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 12px;
+  font-size: 11px;
+  color: var(--dc-sub);
+}
+.astrolabe-legend span {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.astrolabe-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  display: inline-block;
+}
+
+/* 同行跨度芯片、专属彩蛋条与片尾演职员表 */
+.companion-pill {
+  font-family: var(--ar-mono);
+  font-size: 11px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--dc-accent) 14%, transparent);
+  color: var(--dc-accent);
+  border: 0.5px solid color-mix(in srgb, var(--dc-accent) 32%, transparent);
+  white-space: nowrap;
+}
+.easter-egg-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 12px;
+  padding: 13px 16px;
+  border-radius: 15px;
+  background: color-mix(in srgb, var(--dc-accent) 9%, var(--dc-bg));
+  border: 0.5px solid color-mix(in srgb, var(--dc-accent) 28%, transparent);
+}
+.egg-tag {
+  font-family: var(--ar-mono);
+  font-size: 11px;
+  font-weight: 700;
+  padding: 3px 9px;
+  border-radius: 6px;
+  background: #B83929;
+  color: #FAF7F2;
+  letter-spacing: 0.04em;
+  flex-shrink: 0;
+}
+.egg-copy {
+  font-size: 13px;
+  color: var(--dc-ink);
+  line-height: 1.55;
+}
+.egg-copy b {
+  font-family: var(--ar-title-face);
+  color: var(--dc-accent);
+  font-weight: 600;
+}
+.credits-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px 18px;
+}
+.credit-row {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: var(--dc-track);
+}
+.credit-lbl {
+  font-size: 11px;
+  color: var(--dc-sub);
+}
+.credit-val {
+  font-family: var(--ar-title-face);
+  font-size: 15.5px;
+  font-weight: 600;
+  color: var(--dc-ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.poster-opt-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+/* 影史跨度轴与标签云（防长片名挤压折行穿线） */
+.span-timeline {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  align-items: center;
+  gap: 12px;
   padding: 12px 14px;
   border-radius: 12px;
   background: var(--dc-track);
   margin-bottom: 12px;
+}
+.st-endpoint {
+  min-width: 0;
 }
 .st-endpoint b {
   font-family: var(--ar-serif);
   font-size: 20px;
   color: var(--dc-accent);
   display: block;
+  line-height: 1.15;
 }
 .st-endpoint span {
+  display: block;
   font-size: 12px;
   color: var(--dc-ink);
+  margin-top: 2px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
-.st-line {
-  flex: 1;
+.st-mid {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.st-hairline {
+  width: 14px;
   height: 1px;
   background: var(--dc-border);
-  position: relative;
-  text-align: center;
+  flex-shrink: 0;
 }
 .st-badge {
-  position: relative;
-  top: -10px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  white-space: nowrap;
+  flex-shrink: 0;
   font-family: var(--ar-mono);
   font-size: 11px;
-  padding: 2px 9px;
+  line-height: 1;
+  padding: 5px 10px;
   border-radius: 999px;
   background: var(--dc-bg);
   border: 1px solid var(--dc-border);
@@ -1974,6 +2141,7 @@ select.ar-input {
   .poster-workbench { grid-template-columns: 1fr; justify-items: center; }
   .apple-poster-row { grid-template-columns: repeat(3, 1fr); }
   .dc-grid-2, .dc-grid-3 { grid-template-columns: 1fr; }
+  .credits-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .dock-bar { grid-template-columns: 1fr; }
 }
 

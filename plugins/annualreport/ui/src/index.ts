@@ -11,6 +11,7 @@ import type {
   HallMode,
   PluginConfig,
   PluginMountContext,
+  PosterFormat,
   PosterSkin,
   SourceEditionReport,
   SourceID,
@@ -283,6 +284,8 @@ interface AppState {
   lumiereIndex: number
   spatialTab: 'shelf' | 'journal'
   posterSkin: PosterSkin
+  posterFormat: PosterFormat
+  hidePosterTitles: boolean
   typo: TypographyMood
   privacy: boolean
   periodKey: string
@@ -318,6 +321,8 @@ class AnnualReportController {
       lumiereIndex: 0,
       spatialTab: 'shelf',
       posterSkin: hostTheme === 'light' ? 'paper' : 'noir',
+      posterFormat: 'poster',
+      hidePosterTitles: false,
       typo: 'editorial',
       privacy: false,
       periodKey: '',
@@ -511,9 +516,15 @@ class AnnualReportController {
         ed.share_poster,
         this.state.posterSkin,
         this.state.privacy,
+        {
+          format: this.state.posterFormat,
+          hideTitles: this.state.hidePosterTitles,
+          typo: this.state.typo,
+        },
       )
       const periodSlug = (this.state.bundle?.period.key || 'annual').replace(':', '-')
-      const filename = `AnnualReport-${ed.source}-${periodSlug}-${this.state.posterSkin}.png`
+      const fmtSlug = this.state.posterFormat === 'story' ? 'story' : 'poster'
+      const filename = `AnnualReport-${ed.source}-${periodSlug}-${this.state.posterSkin}-${fmtSlug}.png`
       triggerBlobDownload(blob, filename)
       this.ctx.toast?.success('高清年度长海报已生成下载', filename)
     } catch (err) {
@@ -533,9 +544,23 @@ class AnnualReportController {
         scope: this.state.viewerSelection === 'global' ? 'global' : 'member',
       }
       const sel = this.state.viewerSelection
-      if (sel.startsWith('mp:')) payload.mp_user = sel.slice(3)
-      else if (sel.startsWith('emby:')) payload.emby_user_id = sel.split(':')[1] || ''
-      else if (sel.startsWith('plex:')) payload.plex_account = sel.split(':')[1] || ''
+      if (sel.startsWith('mp:')) {
+        payload.mp_user = sel.slice(3)
+      } else if (sel.startsWith('emby:')) {
+        const [, uid, uname] = sel.split(':')
+        if (uid) payload.emby_user_id = uid
+        if (uname) {
+          payload.emby_user = uname
+          payload.mp_user = uname
+        }
+      } else if (sel.startsWith('plex:')) {
+        const [, aid, uname] = sel.split(':')
+        if (aid) payload.plex_account = aid
+        if (uname) {
+          payload.plex_user = uname
+          payload.mp_user = uname
+        }
+      }
 
       const resp = await this.ctx.fetch('/admin/push-digest', {
         method: 'POST',
@@ -853,7 +878,7 @@ class AnnualReportController {
             attrs: { type: 'button', role: 'tab', 'aria-selected': String(this.state.lumiereTab === 'spotlight') },
             onClick: () => this.setState({ lumiereTab: 'spotlight' }),
           },
-          '巨幕焦点（点击海报切换流光）',
+          '巨幕焦点',
         ),
         el(
           'button',
@@ -984,16 +1009,7 @@ class AnnualReportController {
           'div',
           { className: 'dock-bar' },
           dockItems.length > 0
-            ? el(
-                'div',
-                null,
-                el(
-                  'div',
-                  { style: { fontSize: '11px', color: 'rgba(245,245,247,0.52)', marginBottom: '9px' } },
-                  '点击海报船坞切换代表作与影厅漫反射环境光',
-                ),
-                el('div', { className: 'poster-dock' }, dockItems),
-              )
+            ? el('div', { className: 'poster-dock' }, dockItems)
             : el('div'),
           strip,
         ),
@@ -1006,7 +1022,14 @@ class AnnualReportController {
       el(
         'div',
         null,
-        el('div', { className: 'lpr-title' }, ed.persona.title),
+        el(
+          'div',
+          { style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '10px' } },
+          el('div', { className: 'lpr-title' }, ed.persona.title),
+          ed.companion && ed.companion.days > 0
+            ? el('span', { className: 'companion-pill', title: `最早可溯日期 ${ed.companion.since_date}` }, `并肩同行 ${ed.companion.days} 天`)
+            : null,
+        ),
         el('div', { className: 'lpr-summary' }, ed.persona.summary),
       ),
       el(
@@ -1104,7 +1127,7 @@ class AnnualReportController {
       ),
       el(
         'div',
-        { className: 'poster-fan-stage', title: '悬停展开年度前三甲立体海报扇面' },
+        { className: 'poster-fan-stage' },
         renderFanCard(c1, 'fan-left'),
         renderFanCard(c2, 'fan-right'),
         renderFanCard(c0, 'fan-center'),
@@ -1187,6 +1210,7 @@ class AnnualReportController {
     const posters = sp.posters || []
     const pTitles = sp.poster_titles || []
 
+    const dimLabel = this.state.posterFormat === 'story' ? '1080 × 1920 手机全屏 Story' : '1080 × 1800 典藏长海报'
     const deskBar = el(
       'div',
       { className: 'desk-bar' },
@@ -1194,7 +1218,7 @@ class AnnualReportController {
         'div',
         { className: 'desk-label' },
         el('span', { className: 'gold-dot' }),
-        el('span', null, `「${ed.brand_pill}」1080 × 1800 视网膜级脱敏分享长海报工坊`),
+        el('span', null, `「${ed.brand_pill}」${dimLabel}工坊`),
       ),
       el(
         'div',
@@ -1206,7 +1230,16 @@ class AnnualReportController {
             attrs: { type: 'button', role: 'tab', 'aria-selected': String(this.state.posterSkin === 'noir') },
             onClick: () => this.setState({ posterSkin: 'noir' }),
           },
-          '曜石黑金典藏版',
+          '曜石黑金',
+        ),
+        el(
+          'button',
+          {
+            className: 'skin-btn',
+            attrs: { type: 'button', role: 'tab', 'aria-selected': String(this.state.posterSkin === 'nebula') },
+            onClick: () => this.setState({ posterSkin: 'nebula' }),
+          },
+          '星云鸢尾',
         ),
         el(
           'button',
@@ -1215,12 +1248,16 @@ class AnnualReportController {
             attrs: { type: 'button', role: 'tab', 'aria-selected': String(this.state.posterSkin === 'paper') },
             onClick: () => this.setState({ posterSkin: 'paper' }),
           },
-          '美术馆和纸画册版',
+          '美术馆和纸',
         ),
       ),
     )
 
     const colophonDisplay = this.state.privacy ? 'CURATED BY PRIVATE CINEMA · MP-NEO' : sp.colophon
+    const hideTitles = this.state.hidePosterTitles
+    const previewQuote = hideTitles
+      ? (sp.persona_quote || '').replace(/《[^》]+》/g, '「私藏佳作」')
+      : sp.persona_quote
 
     const posterCard = el(
       'div',
@@ -1237,19 +1274,25 @@ class AnnualReportController {
         el(
           'div',
           { className: 'collage-hero' },
-          renderPosterImage(posters[0], pTitles[0] || 'NO.1'),
+          hideTitles ? makePosterFallback('NO.1 · PRIVATE', false) : renderPosterImage(posters[0], pTitles[0] || 'NO.1'),
           sp.hero_badge ? el('span', { className: 'collage-badge' }, sp.hero_badge) : null,
         ),
         el(
           'div',
           { className: 'collage-quad' },
           [1, 2, 3, 4].map(idx =>
-            el('div', { className: 'collage-cell' }, renderPosterImage(posters[idx], pTitles[idx] || `TOP ${idx + 1}`, true)),
+            el(
+              'div',
+              { className: 'collage-cell' },
+              hideTitles
+                ? makePosterFallback(`NO.${idx + 1}`, true)
+                : renderPosterImage(posters[idx], pTitles[idx] || `TOP ${idx + 1}`, true),
+            ),
           ),
         ),
       ),
       el('div', { className: 'sp-persona-title' }, sp.persona_title),
-      el('p', { className: 'sp-persona-quote' }, sp.persona_quote),
+      el('p', { className: 'sp-persona-quote' }, previewQuote),
       el(
         'div',
         { className: 'sp-stats-grid' },
@@ -1274,6 +1317,44 @@ class AnnualReportController {
       ),
     )
 
+    const formatSwitch = el(
+      'div',
+      { className: 'poster-opt-bar' },
+      el(
+        'div',
+        { className: 'skin-switch', attrs: { role: 'tablist', 'aria-label': '导出画幅切换' } },
+        el(
+          'button',
+          {
+            className: 'skin-btn',
+            attrs: { type: 'button', role: 'tab', 'aria-selected': String(this.state.posterFormat === 'poster') },
+            onClick: () => this.setState({ posterFormat: 'poster' }),
+          },
+          '典藏长海报 (3:5)',
+        ),
+        el(
+          'button',
+          {
+            className: 'skin-btn',
+            attrs: { type: 'button', role: 'tab', 'aria-selected': String(this.state.posterFormat === 'story') },
+            onClick: () => this.setState({ posterFormat: 'story' }),
+          },
+          '手机 Story (9:16)',
+        ),
+      ),
+      el(
+        'button',
+        {
+          className: `ar-action-btn${hideTitles ? ' is-toggled' : ''}`,
+          title: '开启后在预览与导出 PNG 中自动隐藏具体片名与海报，放心发群晒图',
+          attrs: { type: 'button', 'aria-pressed': String(hideTitles) },
+          onClick: () => this.setState({ hidePosterTitles: !hideTitles }),
+        },
+        iconSvg(hideTitles ? 'eyeOff' : 'eye'),
+        hideTitles ? '已隐藏片名' : '隐藏片名',
+      ),
+    )
+
     const exportBtn = el(
       'button',
       {
@@ -1283,7 +1364,11 @@ class AnnualReportController {
         onClick: () => void this.handleExportPoster(ed),
       },
       iconSvg('download', 14),
-      this.state.exportingPoster ? '正在渲染 1080×1800 海报…' : '导出高清 PNG 分享长海报',
+      this.state.exportingPoster
+        ? '正在渲染高清海报…'
+        : this.state.posterFormat === 'story'
+          ? '导出 1080×1920 Story PNG'
+          : '导出 1080×1800 长海报 PNG',
     )
 
     const pushCurrentBtn = isSuperuser
@@ -1320,7 +1405,7 @@ class AnnualReportController {
       el(
         'div',
         { className: 'mf-head' },
-        el('span', null, '四季代表作胶片印记（按各季度峰值自动遴选封面）'),
+        el('span', null, '四季胶片印记'),
         el('span', { className: 'ar-mono' }, 'Q1 — Q4'),
       ),
       el(
@@ -1349,13 +1434,14 @@ class AnnualReportController {
       el(
         'div',
         null,
-        el('h3', { className: 'ed-title' }, '原生 Canvas 矢量直出 · 物理脱敏社交藏票'),
+        el('h3', { className: 'ed-title' }, '年度藏票 · 分享海报工坊'),
         el(
           'p',
           { className: 'ed-desc' },
-          '海报随当前选中的 MoviePilot / Emby / Plex 频道自动切换刊头、朱砂印章、代表作封面与专属人格。所有图片均经宿主同源短时签名渲染，导出 PNG 物理剔除 PT 站点域名、服务器内网 IP 与磁盘路径。',
+          '支持多款纸感皮肤与 3:5 / 9:16 双画幅直出，自动剔除站点域名与内网地址。',
         ),
       ),
+      el('div', { className: 'ed-cta-row' }, formatSwitch),
       el('div', { className: 'ed-cta-row' }, exportBtn, pushCurrentBtn, pushAllBtn),
       filmstrip,
     )
@@ -1374,6 +1460,23 @@ class AnnualReportController {
     const wrap = el('div', { className: 'deep-chronicle' })
     if (!ed.available) return wrap
 
+    if (ed.easter_egg) {
+      const egg = ed.easter_egg
+      const copyNodes: ChildNodeLike[] = []
+      if (egg.title) {
+        copyNodes.push(el('b', null, `《${egg.title}》`), ' · ')
+      }
+      copyNodes.push(egg.text)
+      wrap.appendChild(
+        el(
+          'div',
+          { className: 'easter-egg-bar' },
+          el('span', { className: 'egg-tag' }, egg.tag),
+          el('div', { className: 'egg-copy' }, copyNodes),
+        ),
+      )
+    }
+
     if (ed.tickets && ed.tickets.length > 0) {
       wrap.appendChild(this.renderTicketsRow(ed.tickets))
     }
@@ -1384,6 +1487,33 @@ class AnnualReportController {
       this.appendEmbyChronicle(wrap, ed)
     } else if (ed.source === 'plex' && ed.plex_detail) {
       this.appendPlexChronicle(wrap, ed)
+    }
+
+    if (ed.credits && ed.credits.length > 0) {
+      wrap.appendChild(
+        el(
+          'div',
+          { className: 'dc-panel' },
+          el(
+            'h4',
+            { className: 'dc-heading' },
+            '年度片尾演职员表',
+            el('small', null, ed.companion && ed.companion.days > 0 ? `自 ${ed.companion.since_date} 并肩同行 ${ed.companion.days} 天` : 'END CREDITS'),
+          ),
+          el(
+            'div',
+            { className: 'credits-grid' },
+            ed.credits.map(cr =>
+              el(
+                'div',
+                { className: 'credit-row' },
+                el('span', { className: 'credit-lbl' }, cr.label),
+                el('span', { className: `credit-val${cr.privacy ? ' ar-privacy' : ''}`, title: cr.value }, cr.value),
+              ),
+            ),
+          ),
+        ),
+      )
     }
 
     return wrap
@@ -1487,41 +1617,256 @@ class AnnualReportController {
     )
   }
 
-  private renderCircadianPanel(ed: SourceEditionReport): HTMLElement | null {
+  // 24 小时极坐标午夜星盘 SVG（借鉴 mpv3 MidnightAstrolabe，Emby 观影与 MP 凌晨值守双频道通用）
+  private renderCircadianPanel(ed: SourceEditionReport, panelTitle?: string, actionUnit = '场放映'): HTMLElement | null {
     const cir = ed.circadian
     if (!cir) return null
-    const hrs = cir.hourly_sessions || []
+    const hrs = Array.from({ length: 24 }, (_, h) => Math.max(0, Number(cir.hourly_sessions?.[h] || 0)))
     const maxH = Math.max(1, ...hrs)
+
+    const isMP = ed.source === 'moviepilot'
     const weekNames = ['周一', '周二', '周三', '周四', '周五', '周六', '周日']
     const wk = cir.weekday_sessions || []
-    let bestWkIdx = 0
-    for (let i = 1; i < wk.length; i++) {
-      if (wk[i] > (wk[bestWkIdx] || 0)) bestWkIdx = i
+    let bestWkIdx = -1
+    let bestWkVal = 0
+    for (let i = 0; i < wk.length; i++) {
+      if (wk[i] > bestWkVal) {
+        bestWkVal = wk[i]
+        bestWkIdx = i
+      }
     }
+
+    const headingTitle = panelTitle || (isMP ? '24 小时自动化午夜星盘' : '24 小时银幕昼夜星盘')
+    const noteParts = [
+      `黄金时刻 ${String(cir.prime_hour).padStart(2, '0')}:00`,
+      `${isMP ? '凌晨值守' : '深夜占比'} ${cir.night_owl_pct}%`,
+    ]
+    if (bestWkIdx >= 0) {
+      noteParts.push(`偏爱${weekNames[bestWkIdx]}`)
+    }
+
+    const svgEl = <K extends keyof SVGElementTagNameMap>(
+      tag: K,
+      attrs: Record<string, string | number>,
+      text?: string,
+    ): SVGElementTagNameMap[K] => {
+      const node = document.createElementNS(SVG_NS, tag)
+      for (const [k, v] of Object.entries(attrs)) {
+        node.setAttribute(k, String(v))
+      }
+      if (text !== undefined) node.textContent = text
+      return node
+    }
+
+    const cx = 180
+    const cy = 180
+    const innerR = 54
+    const maxBarR = 130
+    const polar = (hourFloat: number, radius: number) => {
+      const angle = ((hourFloat / 24) * 360 - 90) * (Math.PI / 180)
+      return { x: cx + Math.cos(angle) * radius, y: cy + Math.sin(angle) * radius }
+    }
+
+    const isLight = this.state.hall === 'cupertino'
+    const cNight = isLight ? '#2E5E4E' : '#E5CFA8'
+    const cEvening = isLight ? '#C96B4B' : '#F472B6'
+    const cDay = isLight ? '#5B8EA8' : '#60A5FA'
+    const cFaint = isLight ? 'rgba(29,29,31,0.14)' : 'rgba(255,255,255,0.16)'
+    const cRing = isLight ? 'rgba(29,29,31,0.11)' : 'rgba(255,255,255,0.12)'
+    const cCoreBg = isLight ? '#F8F9FB' : '#0E1016'
+    const cInk = isLight ? '#1D1D1F' : '#F5F5F7'
+    const cSub = isLight ? '#5E5E63' : 'rgba(245,245,247,0.62)'
+
+    const svg = svgEl('svg', {
+      viewBox: '-16 -12 392 384',
+      class: 'astrolabe-svg',
+      role: 'img',
+      'aria-label': headingTitle,
+    })
+
+    // 00:00–05:00 凌晨高亮扇区
+    const gradId = `ar-moon-${ed.source}-${this.state.hall}`
+    const defs = svgEl('defs', {})
+    const rg = svgEl('radialGradient', { id: gradId, cx: '50%', cy: '50%', r: '55%' })
+    rg.appendChild(svgEl('stop', { offset: '0%', 'stop-color': cNight, 'stop-opacity': '0.04' }))
+    rg.appendChild(svgEl('stop', { offset: '65%', 'stop-color': cNight, 'stop-opacity': '0.20' }))
+    rg.appendChild(svgEl('stop', { offset: '100%', 'stop-color': cNight, 'stop-opacity': '0.03' }))
+    defs.appendChild(rg)
+    svg.appendChild(defs)
+
+    const pStart = polar(0, maxBarR + 10)
+    const pEnd = polar(5, maxBarR + 10)
+    svg.appendChild(
+      svgEl('path', {
+        d: `M ${cx} ${cy} L ${pStart.x.toFixed(1)} ${pStart.y.toFixed(1)} A ${maxBarR + 10} ${maxBarR + 10} 0 0 1 ${pEnd.x.toFixed(1)} ${pEnd.y.toFixed(1)} Z`,
+        fill: `url(#${gradId})`,
+      }),
+    )
+
+    // 同心刻度虚线环
+    for (const [idx, r] of [innerR, 82, 108, maxBarR].entries()) {
+      svg.appendChild(
+        svgEl('circle', {
+          cx,
+          cy,
+          r,
+          fill: 'none',
+          stroke: idx === 3 ? cNight : cRing,
+          'stroke-opacity': idx === 3 ? '0.32' : '1',
+          'stroke-width': idx === 0 || idx === 3 ? '1.1' : '0.8',
+          ...(idx === 1 || idx === 2 ? { 'stroke-dasharray': '2 5' } : {}),
+        }),
+      )
+    }
+
+    // 中心动态读数（悬停任意时辰切换为该时段实时读数）
+    const centerTop = svgEl(
+      'text',
+      { x: cx, y: cy - 12, 'text-anchor': 'middle', fill: cSub, 'font-size': '10.5', 'letter-spacing': '0.8' },
+      isMP ? '凌晨值守' : '深夜占比',
+    )
+    const centerMid = svgEl(
+      'text',
+      { x: cx, y: cy + 12, 'text-anchor': 'middle', fill: cInk, 'font-size': '22', 'font-weight': '700' },
+      `${cir.night_owl_pct}%`,
+    )
+    const latestClock = cir.latest_night_ticket?.clock || ''
+    const defaultFoot = latestClock ? `最晚 ${latestClock}` : `峰值 ${String(cir.prime_hour).padStart(2, '0')}:00`
+    const centerFoot = svgEl(
+      'text',
+      { x: cx, y: cy + 29, 'text-anchor': 'middle', fill: cNight, 'font-size': '10.5', 'font-weight': '600' },
+      defaultFoot,
+    )
+
+    const setCenterDefault = () => {
+      centerTop.textContent = isMP ? '凌晨值守' : '深夜占比'
+      centerMid.textContent = `${cir.night_owl_pct}%`
+      centerFoot.textContent = defaultFoot
+    }
+    const setCenterHour = (hour: number, count: number) => {
+      centerTop.textContent = `${String(hour).padStart(2, '0')}:00`
+      centerMid.textContent = String(count)
+      centerFoot.textContent = actionUnit
+    }
+
+    // 24 根极坐标时辰辐射线
+    for (let h = 0; h < 24; h++) {
+      const cnt = hrs[h]
+      const ratio = cnt > 0 ? Math.max(0.14, cnt / maxH) : 0.05
+      const r2 = innerR + ratio * (maxBarR - innerR)
+      const p1 = polar(h + 0.5, innerR + 3)
+      const p2 = polar(h + 0.5, r2)
+      const pHit = polar(h + 0.5, maxBarR + 10)
+      const stroke = h < 5 ? cNight : h >= 19 ? cEvening : cnt > 0 ? cDay : cFaint
+
+      const grp = svgEl('g', {
+        class: 'astrolabe-spoke',
+        role: 'button',
+        tabindex: '0',
+        'aria-label': `${String(h).padStart(2, '0')}:00 ${cnt} ${actionUnit}`,
+      })
+      grp.appendChild(
+        svgEl('line', {
+          class: 'spoke-bar',
+          x1: p1.x.toFixed(1),
+          y1: p1.y.toFixed(1),
+          x2: p2.x.toFixed(1),
+          y2: p2.y.toFixed(1),
+          stroke,
+          'stroke-width': cnt > 0 ? '6' : '3',
+          'stroke-linecap': 'round',
+          opacity: cnt > 0 ? '0.92' : '0.32',
+        }),
+      )
+      grp.appendChild(
+        svgEl('line', {
+          x1: p1.x.toFixed(1),
+          y1: p1.y.toFixed(1),
+          x2: pHit.x.toFixed(1),
+          y2: pHit.y.toFixed(1),
+          stroke: 'transparent',
+          'stroke-width': '13',
+        }),
+      )
+      grp.addEventListener('mouseenter', () => setCenterHour(h, cnt))
+      grp.addEventListener('focus', () => setCenterHour(h, cnt))
+      grp.addEventListener('mouseleave', setCenterDefault)
+      grp.addEventListener('blur', setCenterDefault)
+      grp.addEventListener('click', () => setCenterHour(h, cnt))
+      svg.appendChild(grp)
+    }
+
+    // 4 个正点刻度标签
+    for (const [h, lbl] of [
+      [0, '00:00'],
+      [6, '06:00'],
+      [12, '12:00'],
+      [18, '18:00'],
+    ] as const) {
+      const pos = polar(h, maxBarR + 22)
+      svg.appendChild(
+        svgEl(
+          'text',
+          {
+            x: pos.x.toFixed(1),
+            y: pos.y.toFixed(1),
+            'text-anchor': 'middle',
+            'dominant-baseline': 'central',
+            fill: h === 0 ? cNight : cSub,
+            'font-size': '11',
+            'font-weight': h === 0 ? '600' : '400',
+          },
+          lbl,
+        ),
+      )
+    }
+
+    // 最晚深夜时刻脉冲星标
+    if (latestClock && /^\d{2}:\d{2}$/.test(latestClock)) {
+      const [hh, mm] = latestClock.split(':').map(Number)
+      const pt = polar((hh + mm / 60) % 24, maxBarR + 3)
+      svg.appendChild(
+        svgEl('circle', {
+          cx: pt.x.toFixed(1),
+          cy: pt.y.toFixed(1),
+          r: '7.5',
+          fill: 'none',
+          stroke: cNight,
+          'stroke-width': '1.5',
+          class: 'astrolabe-pulse',
+        }),
+      )
+      svg.appendChild(
+        svgEl('circle', {
+          cx: pt.x.toFixed(1),
+          cy: pt.y.toFixed(1),
+          r: '4.2',
+          fill: '#FFF8DC',
+          stroke: cNight,
+          'stroke-width': '1.5',
+        }),
+      )
+    }
+
+    // 中心圆盘
+    svg.appendChild(svgEl('circle', { cx, cy, r: innerR - 3, fill: cCoreBg, stroke: cRing, 'stroke-width': '1' }))
+    svg.appendChild(centerTop)
+    svg.appendChild(centerMid)
+    svg.appendChild(centerFoot)
+
+    const legend = el(
+      'div',
+      { className: 'astrolabe-legend' },
+      el('span', null, el('i', { className: 'astrolabe-dot', style: { background: cNight } }), '00–05 凌晨'),
+      el('span', null, el('i', { className: 'astrolabe-dot', style: { background: cDay } }), '05–19 日间'),
+      el('span', null, el('i', { className: 'astrolabe-dot', style: { background: cEvening } }), '19–24 黄金晚间'),
+    )
 
     return el(
       'div',
       { className: 'dc-panel' },
-      el(
-        'h4',
-        { className: 'dc-heading' },
-        '24 小时昼夜银幕光栅',
-        el('small', null, `黄金时刻 ${String(cir.prime_hour).padStart(2, '0')}:00 · 深夜占比 ${cir.night_owl_pct}% · 偏爱${weekNames[bestWkIdx]}`),
-      ),
-      el(
-        'div',
-        { className: 'bar-chart-24' },
-        Array.from({ length: 24 }, (_, h) => {
-          const v = hrs[h] || 0
-          const pct = Math.max(5, Math.round((v / maxH) * 100))
-          return el(
-            'div',
-            { className: 'bc-col', title: `${String(h).padStart(2, '0')}:00 — 点亮 ${v} 次` },
-            el('div', { className: 'bc-fill', style: { height: `${pct}%` } }),
-            el('span', { className: 'bc-lbl' }, h % 3 === 0 ? String(h).padStart(2, '0') : ''),
-          )
-        }),
-      ),
+      el('h4', { className: 'dc-heading' }, headingTitle, el('small', null, noteParts.join(' · '))),
+      el('div', { className: 'astrolabe-wrap' }, svg, legend),
     )
   }
 
@@ -1538,9 +1883,25 @@ class AnnualReportController {
         ? el(
             'div',
             { className: 'span-timeline' },
-            el('div', { className: 'st-endpoint' }, el('b', null, String(taste!.oldest_year)), el('span', null, taste!.oldest_title || '最早经典')),
-            el('div', { className: 'st-line' }, el('span', { className: 'st-badge' }, `横跨 ${taste!.span_years || 0} 年影史`)),
-            el('div', { className: 'st-endpoint', style: { textAlign: 'right' } }, el('b', null, String(taste!.newest_year)), el('span', null, taste!.newest_title || '最新院线')),
+            el(
+              'div',
+              { className: 'st-endpoint' },
+              el('b', null, String(taste!.oldest_year)),
+              el('span', { title: taste!.oldest_title || '最早经典' }, taste!.oldest_title || '最早经典'),
+            ),
+            el(
+              'div',
+              { className: 'st-mid' },
+              el('span', { className: 'st-hairline' }),
+              el('span', { className: 'st-badge' }, `横跨 ${taste!.span_years || 0} 年影史`),
+              el('span', { className: 'st-hairline' }),
+            ),
+            el(
+              'div',
+              { className: 'st-endpoint', style: { textAlign: 'right' } },
+              el('b', null, String(taste!.newest_year)),
+              el('span', { title: taste!.newest_title || '最新院线' }, taste!.newest_title || '最新院线'),
+            ),
           )
         : null,
       directors.length > 0
@@ -1615,15 +1976,18 @@ class AnnualReportController {
     const st = mp.sites
 
     if (tr) {
+      const leftChart = ed.circadian
+        ? this.renderCircadianPanel(ed, '24 小时自动化午夜星盘', '次自动动作')
+        : this.renderHeatmapPanel(
+            '365 天自动化归档热力矩阵',
+            `活跃 ${tr.active_days} 天 · 最长连续 ${tr.max_streak_days} 天${tr.peak_day ? ` · 峰值 ${tr.peak_day} (${tr.peak_day_count})` : ''}`,
+            tr.daily_counts,
+          )
       wrap.appendChild(
         el(
           'div',
           { className: 'dc-grid-2' },
-          this.renderHeatmapPanel(
-            '365 天自动化归档热力矩阵',
-            `活跃 ${tr.active_days} 天 · 最长连续 ${tr.max_streak_days} 天${tr.peak_day ? ` · 峰值 ${tr.peak_day} (${tr.peak_day_count})` : ''}`,
-            tr.daily_counts,
-          ),
+          leftChart,
           this.renderMonthlyChartPanel(
             '12 个月整理入库吞吐曲线',
             `电影 ${tr.movie_count} · 剧集文件 ${tr.tv_file_count} · 共 ${formatBytesText(tr.total_bytes)}`,
@@ -1632,6 +1996,15 @@ class AnnualReportController {
           ),
         ),
       )
+      if (ed.circadian) {
+        wrap.appendChild(
+          this.renderHeatmapPanel(
+            '365 天自动化归档热力矩阵',
+            `活跃 ${tr.active_days} 天 · 最长连续 ${tr.max_streak_days} 天${tr.peak_day ? ` · 峰值 ${tr.peak_day} (${tr.peak_day_count})` : ''}`,
+            tr.daily_counts,
+          ),
+        )
+      }
     }
 
     const row2: HTMLElement[] = []
@@ -1656,22 +2029,30 @@ class AnnualReportController {
           it => formatBytesText(it.bytes),
         ),
       )
-    } else if (tr?.storage_flows?.length) {
+    }
+    if (tr?.storage_flows?.length) {
       row2.push(
-        this.renderNamedRankPanel('多云存储归档流向', '目标存储占比', tr.storage_flows, it => `${it.count} (${formatBytesText(it.bytes)})`),
+        this.renderNamedRankPanel('多云存储归档流向', '源 → 目标流转', tr.storage_flows, it => `${it.count} (${formatBytesText(it.bytes)})`),
       )
+    }
+    if (tr?.top_modes?.length) {
+      row2.push(this.renderNamedRankPanel('整理方式流派分布', '自动整理模式占比', tr.top_modes))
+    }
+    if (tr?.top_categories?.length) {
+      row2.push(this.renderNamedRankPanel('片库二级分类偏好', '按归档频次排行', tr.top_categories))
     } else if (dl?.channel_requests?.length) {
       row2.push(this.renderNamedRankPanel('求片与订阅触发渠道', '来源分布', dl.channel_requests))
     }
 
-    if (row2.length > 0) {
-      wrap.appendChild(el('div', { className: row2.length >= 3 ? 'dc-grid-3' : 'dc-grid-2' }, row2))
+    for (let i = 0; i < row2.length; i += 3) {
+      const chunk = row2.slice(i, i + 3)
+      wrap.appendChild(el('div', { className: chunk.length >= 3 ? 'dc-grid-3' : 'dc-grid-2' }, chunk))
     }
   }
 
   private appendEmbyChronicle(wrap: HTMLElement, ed: SourceEditionReport): void {
     const em = ed.emby_detail!
-    const cirPanel = this.renderCircadianPanel(ed)
+    const cirPanel = this.renderCircadianPanel(ed, '24 小时银幕昼夜星盘', '场放映')
     const monthPanel = this.renderMonthlyChartPanel(
       '12 个月银幕驻留曲线',
       `活跃 ${em.watch_overview.active_days} 天 · 连刷 ${em.watch_overview.max_streak_days} 天`,
@@ -1680,20 +2061,16 @@ class AnnualReportController {
     )
     wrap.appendChild(el('div', { className: 'dc-grid-2' }, cirPanel, monthPanel))
 
-    const techItems: AnnualNamedCount[] = [
-      { name: 'DirectPlay 原画直放', count: em.playback_tech.direct_play_count },
-      { name: 'DirectStream 无损直封装', count: em.playback_tech.direct_stream_count },
-      { name: 'Transcode 实时转码', count: em.playback_tech.transcode_count },
-    ].filter(x => x.count > 0)
-
-    const clientsMerged = [...(em.playback_tech.top_clients || []), ...techItems].slice(0, 8)
+    // Emby 观影页纯粹展示影迷最常相伴的播放终端（彻底移除 DirectPlay / DirectStream / 无损直连遥测等运维指标）
+    const clientItems = (em.playback_tech.top_clients || []).slice(0, 6)
+    const topClientName = clientItems[0]?.name || '私人放映终端'
 
     wrap.appendChild(
       el(
         'div',
         { className: 'dc-grid-3' },
         this.renderNamedRankPanel('观影流派审美基因', '按点亮作品分布', ed.taste?.top_genres),
-        this.renderNamedRankPanel('播放终端与无损链路遥测', `无损直连率 ${em.playback_tech.direct_rate_pct}%`, clientsMerged),
+        this.renderNamedRankPanel('最常相伴的观影终端', `主力设备 ${topClientName}`, clientItems),
         this.renderTasteAndCreditsPanel(ed.taste, `馆藏 ${em.library_summary.movie_total} 影 · ${em.library_summary.series_total} 剧`),
       ),
     )

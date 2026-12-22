@@ -129,6 +129,45 @@ func formatStorageDisplayName(raw string) string {
 	}
 }
 
+func formatStorageFlowLabel(raw string) string {
+	s := strings.TrimSpace(raw)
+	if parts := strings.Split(s, " -> "); len(parts) == 2 {
+		return formatStorageDisplayName(parts[0]) + " → " + formatStorageDisplayName(parts[1])
+	}
+	return formatStorageDisplayName(s)
+}
+
+func formatTransferModeLabel(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "move":
+		return "移动"
+	case "copy":
+		return "复制"
+	case "link", "hardlink":
+		return "硬链接"
+	case "softlink", "symlink":
+		return "软链接"
+	case "rapid_115":
+		return "115 秒传"
+	case "upload_115":
+		return "115 上传"
+	case "rapid_139":
+		return "移动云盘秒传"
+	case "upload_139":
+		return "移动云盘上传"
+	case "cloud_rename_move":
+		return "云端整理"
+	case "rclone_move":
+		return "Rclone 移动"
+	case "rclone_copy":
+		return "Rclone 复制"
+	case "strm":
+		return "生成 STRM"
+	default:
+		return strings.TrimSpace(raw)
+	}
+}
+
 func collectTopPosters(works []pluginsdk.AnnualMediaPosterItem, limit int) (urls []string, titles []string) {
 	for _, w := range works {
 		if len(urls) >= limit {
@@ -187,15 +226,63 @@ func compileMoviePilotEdition(mp *pluginsdk.MPAnnualStatsResponse, period Period
 			ft.Client = formatStorageDisplayName(ft.Client)
 			ed.Tickets = append(ed.Tickets, ft)
 		}
+		if mp.Transfer.LatestNightTransfer != nil {
+			nt := *mp.Transfer.LatestNightTransfer
+			nt.Client = formatStorageDisplayName(nt.Client)
+			ed.Tickets = append(ed.Tickets, nt)
+		}
 		if mp.Transfer.LatestTransfer != nil {
 			lt := *mp.Transfer.LatestTransfer
 			lt.Client = formatStorageDisplayName(lt.Client)
 			ed.Tickets = append(ed.Tickets, lt)
 		}
 		for i := range mp.Transfer.StorageFlows {
-			mp.Transfer.StorageFlows[i].Name = formatStorageDisplayName(mp.Transfer.StorageFlows[i].Name)
+			mp.Transfer.StorageFlows[i].Name = formatStorageFlowLabel(mp.Transfer.StorageFlows[i].Name)
+		}
+		for i := range mp.Transfer.TopModes {
+			mp.Transfer.TopModes[i].Name = formatTransferModeLabel(mp.Transfer.TopModes[i].Name)
+		}
+
+		// 汇总 24H 自动化昼夜节律（合并整理 + 抓种），驱动前端「午夜星盘」SVG
+		var hourly [24]int
+		var totalActs, nightActs int
+		for h := 0; h < 24; h++ {
+			v := mp.Transfer.HourlyCounts[h]
+			if mp.Download != nil {
+				v += mp.Download.HourlyCounts[h]
+			}
+			hourly[h] = v
+			totalActs += v
+			if h < 5 {
+				nightActs += v
+			}
+		}
+		if totalActs > 0 {
+			bestHr, bestCnt := 0, -1
+			for h := 0; h < 24; h++ {
+				if hourly[h] > bestCnt {
+					bestCnt = hourly[h]
+					bestHr = h
+				}
+			}
+			ed.Circadian = &pluginsdk.AnnualCircadianProfile{
+				HourlySessions:    hourly,
+				NightOwlPct:       math.Round(float64(nightActs)*1000.0/float64(totalActs)) / 10.0,
+				PrimeHour:         bestHr,
+				LatestNightTicket: mp.Transfer.LatestNightTransfer,
+				FirstWatchTicket:  mp.Transfer.FirstTransfer,
+				LastWatchTicket:   mp.Transfer.LatestTransfer,
+			}
 		}
 	}
+	if mp.Ecosystem != nil && mp.Ecosystem.CompanionDays > 0 {
+		ed.Companion = &CompanionSpan{
+			SinceDate: mp.Ecosystem.CompanionSince,
+			Days:      mp.Ecosystem.CompanionDays,
+		}
+	}
+	ed.EasterEgg = deriveMoviePilotEasterEgg(mp)
+	ed.Credits = collectMoviePilotCredits(mp, isMember)
 	if mp.Download != nil {
 		grabs = mp.Download.TotalGrabs
 		washCnt += mp.Download.WashGrabs
@@ -362,6 +449,13 @@ func compileMoviePilotEdition(mp *pluginsdk.MPAnnualStatsResponse, period Period
 		Stats:        ed.StripMetrics,
 		Colophon:     buildColophonText(cfg, actor, !isMember, "MP-NEO"),
 	}
+	if ed.EasterEgg != nil {
+		ed.SharePoster.EasterEggTag = ed.EasterEgg.Tag
+		ed.SharePoster.EasterEggText = ed.EasterEgg.Text
+	}
+	if ed.Companion != nil {
+		ed.SharePoster.CompanionDays = ed.Companion.Days
+	}
 	return ed
 }
 
@@ -394,6 +488,8 @@ func compileEmbyEdition(em *pluginsdk.EmbyAnnualStatsResponse, period PeriodOpti
 	ed.MonthlySeries = em.WatchOverview.Monthly
 	ed.Circadian = &em.Circadian
 	ed.Taste = &em.Taste
+	ed.EasterEgg = deriveEmbyEasterEgg(em)
+	ed.Credits = collectEmbyCredits(em)
 
 	if em.Circadian.FirstWatchTicket != nil {
 		ed.Tickets = append(ed.Tickets, *em.Circadian.FirstWatchTicket)
@@ -409,20 +505,19 @@ func compileEmbyEdition(em *pluginsdk.EmbyAnnualStatsResponse, period PeriodOpti
 	ed.HeroNumber = hrsStr
 	ed.HeroUnit = "小时银幕驻留"
 
-	topClient := "主力终端"
+	topClient := "私人放映终端"
 	if len(em.PlaybackTech.TopClients) > 0 {
 		topClient = em.PlaybackTech.TopClients[0].Name
 	}
 	if ed.HasActivity {
 		ed.HeroProse = fmt.Sprintf(
-			"在 %s 累计点亮 %s 次放映会话，完播/追看 %d 部电影与 %d 部剧集（%d 集），主力终端 %s 以 %.1f%% 无损直放呈现。",
+			"在 %s 累计点亮 %s 次放映会话，完播/追看 %d 部电影与 %d 部剧集（%s 集），最常在 %s 上开启光影之旅。",
 			period.Label,
 			formatIntComma(int64(em.WatchOverview.TotalSessions)),
 			em.WatchOverview.UniqueMovies,
 			em.WatchOverview.UniqueSeries,
-			em.WatchOverview.WatchedEpisodes,
+			formatIntComma(int64(em.WatchOverview.WatchedEpisodes)),
 			topClient,
-			em.PlaybackTech.DirectRatePct,
 		)
 	} else {
 		ed.ModeNote = "本时间窗暂无播放会话"
@@ -435,10 +530,14 @@ func compileEmbyEdition(em *pluginsdk.EmbyAnnualStatsResponse, period PeriodOpti
 		)
 	}
 
+	thirdStrip := MetricCell{Value: fmt.Sprintf("%d 天", em.WatchOverview.ActiveDays), Label: "活跃观影天数"}
+	if em.WatchOverview.WatchedEpisodes > 0 {
+		thirdStrip = MetricCell{Value: formatIntComma(int64(em.WatchOverview.WatchedEpisodes)), Unit: "集", Label: "全年追看剧集"}
+	}
 	ed.StripMetrics = []MetricCell{
 		{Value: hrsStr, Unit: "小时", Label: "全年银幕沉浸时长"},
 		{Value: fmt.Sprintf("%d影 · %d剧", em.WatchOverview.UniqueMovies, em.WatchOverview.UniqueSeries), Label: "点亮影视作品"},
-		{Value: fmt.Sprintf("%.1f%%", em.PlaybackTech.DirectRatePct), Label: "无损直连起播率"},
+		thirdStrip,
 		{Value: fmt.Sprintf("%d 天", em.WatchOverview.MaxStreakDays), Label: "最长连续观影打卡"},
 	}
 
@@ -467,29 +566,43 @@ func compileEmbyEdition(em *pluginsdk.EmbyAnnualStatsResponse, period PeriodOpti
 			metaParts = append(metaParts, strings.Join(w.Genres[:gMax], " / "))
 		}
 
-		specs := append([]string(nil), w.Specs...)
-		if w.DirectPlayPct >= 95 {
-			specs = append(specs, "DirectPlay 无损直放")
+		// Emby 观影页只呈现影迷视角标签（年代/流派/常伴终端），不堆砌直放/码率等运维词汇
+		var specs []string
+		if w.MediaType == "movie" {
+			specs = append(specs, "电影院线")
+		} else {
+			specs = append(specs, "剧集追更")
 		}
-		if topClient != "主力终端" && len(specs) < 4 {
+		for _, g := range w.Genres {
+			if len(specs) < 3 {
+				specs = append(specs, g)
+			}
+		}
+		if topClient != "私人放映终端" && len(specs) < 4 {
 			specs = append(specs, topClient)
 		}
 
 		wHrs := formatHoursHuman(w.WatchSeconds)
 		var story string
+		var thirdMetric MetricCell
 		if w.MediaType == "tv" {
 			epNote := ""
 			if w.EpisodeCount > 0 {
 				epNote = fmt.Sprintf("走过 %d 集剧情，", w.EpisodeCount)
+				thirdMetric = MetricCell{Value: strconv.Itoa(w.EpisodeCount), Unit: "集", Label: "累计追看集数"}
+			} else {
+				avgMin := int(math.Max(1, math.Round(float64(w.WatchSeconds)/60.0/float64(maxInt(1, w.PlayCount)))))
+				thirdMetric = MetricCell{Value: strconv.Itoa(avgMin), Unit: "分钟", Label: "场均银幕停留"}
 			}
-			story = fmt.Sprintf("累计点播 %d 次会话，%s倾注 %s 小时银幕时光（%.0f%% 无损直放），成为本周期最长情的剧集陪伴。",
-				w.PlayCount, epNote, wHrs, w.DirectPlayPct)
+			story = fmt.Sprintf("累计点播 %d 次会话，%s倾注 %s 小时银幕时光，成为本周期最长情的剧集陪伴。",
+				w.PlayCount, epNote, wHrs)
 		} else {
-			story = fmt.Sprintf("在私人银幕沉浸放映 %s 小时（点亮 %d 次会话，%.0f%% 原画直连），光影细节在暗房中悉数绽放。",
-				wHrs, w.PlayCount, w.DirectPlayPct)
+			avgMin := int(math.Max(1, math.Round(float64(w.WatchSeconds)/60.0/float64(maxInt(1, w.PlayCount)))))
+			thirdMetric = MetricCell{Value: strconv.Itoa(avgMin), Unit: "分钟", Label: "场均银幕停留"}
+			story = fmt.Sprintf("在私人银幕沉浸放映 %s 小时（点亮 %d 次会话），把客厅变成专属的暗房影院。",
+				wHrs, w.PlayCount)
 		}
 
-		thirdVal := fmt.Sprintf("%.0f", w.DirectPlayPct)
 		ed.Spotlights = append(ed.Spotlights, SpotlightSlide{
 			RankBadge:    rankLabels[i],
 			Title:        w.Title,
@@ -501,7 +614,7 @@ func compileEmbyEdition(em *pluginsdk.EmbyAnnualStatsResponse, period PeriodOpti
 			InlineMetrics: []MetricCell{
 				{Value: wHrs, Unit: "小时", Label: "单片累计沉浸"},
 				{Value: strconv.Itoa(w.PlayCount), Unit: "次", Label: "点亮放映会话"},
-				{Value: thirdVal, Unit: "%", Label: "DirectPlay 直放"},
+				thirdMetric,
 			},
 		})
 	}
@@ -511,7 +624,7 @@ func compileEmbyEdition(em *pluginsdk.EmbyAnnualStatsResponse, period PeriodOpti
 		ed.Journals = append(ed.Journals, JournalCard{
 			Tag:         fmt.Sprintf("年度最长情陪伴 · %d 次点亮", top0.PlayCount),
 			Title:       fmt.Sprintf("《%s》与 %02d:00 的私人黄金档", top0.Title, em.Circadian.PrimeHour),
-			Description: fmt.Sprintf("你最常在 %02d:00 时段打开 %s，为这部作品驻留 %s 小时，零妥协享受每一帧原画。", em.Circadian.PrimeHour, topClient, formatHoursHuman(top0.WatchSeconds)),
+			Description: fmt.Sprintf("你最常在 %02d:00 时段打开 %s，为这部作品驻留 %s 小时，沉浸在专属的光影节奏里。", em.Circadian.PrimeHour, topClient, formatHoursHuman(top0.WatchSeconds)),
 			BackdropURL: top0.BackdropURL,
 			PosterURL:   top0.PosterURL,
 		})
@@ -544,6 +657,10 @@ func compileEmbyEdition(em *pluginsdk.EmbyAnnualStatsResponse, period PeriodOpti
 		Stats:        ed.StripMetrics,
 		Colophon:     buildColophonText(cfg, actor, !isMember && em.TargetUserName == "", "EMBY"),
 	}
+	if ed.EasterEgg != nil {
+		ed.SharePoster.EasterEggTag = ed.EasterEgg.Tag
+		ed.SharePoster.EasterEggText = ed.EasterEgg.Text
+	}
 	return ed
 }
 
@@ -570,6 +687,8 @@ func compilePlexEdition(px *pluginsdk.PlexAnnualStatsResponse, period PeriodOpti
 	ed.ServerName = px.ServerName
 	ed.TargetAccount = px.TargetUserName
 	ed.Taste = &px.Taste
+	ed.EasterEgg = derivePlexEasterEgg(px)
+	ed.Credits = collectPlexCredits(px)
 	hasWatch := px.WatchOverview.TotalSessions > 0
 	totalWorks := px.LibrarySummary.MovieTotal + px.LibrarySummary.SeriesTotal
 	ed.HasActivity = hasWatch || totalWorks > 0
@@ -743,6 +862,10 @@ func compilePlexEdition(px *pluginsdk.PlexAnnualStatsResponse, period PeriodOpti
 		Stats:        ed.StripMetrics,
 		Colophon:     buildColophonText(cfg, actor, !isMember && px.TargetUserName == "", "PLEX"),
 	}
+	if ed.EasterEgg != nil {
+		ed.SharePoster.EasterEggTag = ed.EasterEgg.Tag
+		ed.SharePoster.EasterEggText = ed.EasterEgg.Text
+	}
 	return ed
 }
 
@@ -839,7 +962,7 @@ func (p *AnnualReportPlugin) buildAnnualReportBundle(ctx context.Context, actor 
 		}, nil
 	}
 
-	cacheKey := fmt.Sprintf("annual_v3|%s|super:%t|scope:%s|mp:%s|es:%s|eu:%s:%s|ps:%s|pu:%s:%s",
+	cacheKey := fmt.Sprintf("annual_v4|%s|super:%t|scope:%s|mp:%s|es:%s|eu:%s:%s|ps:%s|pu:%s:%s",
 		period.Key, isSuperuser, qp.Scope, strings.ToLower(qp.MPUser),
 		strings.ToLower(qp.EmbyServer), qp.EmbyUserID, strings.ToLower(qp.EmbyUser),
 		strings.ToLower(qp.PlexServer), qp.PlexAccount, strings.ToLower(qp.PlexUser),

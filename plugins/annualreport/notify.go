@@ -13,8 +13,12 @@ type pushDigestRequest struct {
 	Source      string `json:"source"` // all | moviepilot | emby | plex
 	Scope       string `json:"scope"`
 	MPUser      string `json:"mp_user,omitempty"`
+	EmbyServer  string `json:"emby_server,omitempty"`
 	EmbyUserID  string `json:"emby_user_id,omitempty"`
+	EmbyUser    string `json:"emby_user,omitempty"`
+	PlexServer  string `json:"plex_server,omitempty"`
 	PlexAccount string `json:"plex_account,omitempty"`
+	PlexUser    string `json:"plex_user,omitempty"`
 	Channel     string `json:"channel,omitempty"`
 }
 
@@ -25,6 +29,13 @@ func formatEditionDigestBlock(label string, ed *SourceEditionReport) string {
 	var sb strings.Builder
 	sb.WriteString(fmt.Sprintf("【%s · %s】\n", label, ed.Persona.Title))
 	sb.WriteString(fmt.Sprintf("▸ 核心战绩：%s %s\n", ed.HeroNumber, ed.HeroUnit))
+	if ed.Companion != nil && ed.Companion.Days > 0 {
+		sb.WriteString(fmt.Sprintf("▸ 同行跨度：相伴 %d 天", ed.Companion.Days))
+		if ed.Companion.SinceDate != "" {
+			sb.WriteString(fmt.Sprintf("（始于 %s）", ed.Companion.SinceDate))
+		}
+		sb.WriteString("\n")
+	}
 	if len(ed.StripMetrics) > 0 {
 		var parts []string
 		for i, m := range ed.StripMetrics {
@@ -45,6 +56,13 @@ func formatEditionDigestBlock(label string, ed *SourceEditionReport) string {
 			topNames = append(topNames, fmt.Sprintf("《%s》", s.Title))
 		}
 		sb.WriteString("▸ 年度代表：" + strings.Join(topNames, "、") + "\n")
+	}
+	if ed.EasterEgg != nil && strings.TrimSpace(ed.EasterEgg.Text) != "" {
+		if strings.TrimSpace(ed.EasterEgg.Title) != "" {
+			sb.WriteString(fmt.Sprintf("▸ %s：《%s》%s\n", nonEmptyStr(ed.EasterEgg.Tag, "年度彩蛋"), ed.EasterEgg.Title, ed.EasterEgg.Text))
+		} else {
+			sb.WriteString(fmt.Sprintf("▸ %s：%s\n", nonEmptyStr(ed.EasterEgg.Tag, "年度彩蛋"), ed.EasterEgg.Text))
+		}
 	}
 	return sb.String()
 }
@@ -79,8 +97,12 @@ func (p *AnnualReportPlugin) sendAnnualDigestNotification(ctx context.Context, a
 		PeriodKey:   req.PeriodKey,
 		Scope:       nonEmptyStr(req.Scope, "global"),
 		MPUser:      req.MPUser,
+		EmbyServer:  req.EmbyServer,
 		EmbyUserID:  req.EmbyUserID,
+		EmbyUser:    req.EmbyUser,
+		PlexServer:  req.PlexServer,
 		PlexAccount: req.PlexAccount,
+		PlexUser:    req.PlexUser,
 	})
 	if err != nil {
 		return err
@@ -126,7 +148,7 @@ func (p *AnnualReportPlugin) sendAnnualDigestNotification(ctx context.Context, a
 		return fmt.Errorf("所选报告源暂无可用统计数据")
 	}
 
-	text := strings.Join(blocks, "\n") + "\n登录 MoviePilot Neo「发现 → 年度报告」即可体验流光巨幕、珠光画廊并导出 1080×1800 典藏长海报。"
+	text := strings.Join(blocks, "\n") + "\n登录 MoviePilot Neo「发现 → 年度报告」即可体验流光巨幕、珠光画廊并导出 1080×1800 / 9:16 典藏海报。"
 	ch := strings.TrimSpace(req.Channel)
 	if ch == "" {
 		ch = cfg.NotifyChannel
@@ -134,7 +156,7 @@ func (p *AnnualReportPlugin) sendAnnualDigestNotification(ctx context.Context, a
 
 	res, err := host.SendMessage(ctx, pluginsdk.NotifyMessageRequest{
 		Channel: ch,
-		MType:   "系统通知",
+		MType:   "插件",
 		Title:   title,
 		Text:    text,
 		Image:   pickBestCoverImageURL(bundle, bundle.Viewer.RecommendedSource),
@@ -143,8 +165,11 @@ func (p *AnnualReportPlugin) sendAnnualDigestNotification(ctx context.Context, a
 	if err != nil {
 		return err
 	}
-	if res != nil && !res.Success && res.Message != "" {
-		return fmt.Errorf("%s", res.Message)
+	if res != nil && !res.Success {
+		if strings.TrimSpace(res.Message) != "" {
+			return fmt.Errorf("%s", res.Message)
+		}
+		return fmt.Errorf("通知渠道未送达，请检查通知配置及「插件」分类开关")
 	}
 	return nil
 }

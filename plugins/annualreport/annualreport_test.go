@@ -325,4 +325,33 @@ func TestAnnualReportPlugin_PushDigestUsesPluginMTypeAndReportsFailure(t *testin
 	if env2.Success || !strings.Contains(env2.Message, "没有匹配的可发送通知渠道") {
 		t.Fatalf("expected explicit delivery failure, got: %+v", env2)
 	}
+
+	// 3. 携带前端生成的海报图片 Base64 时，必须纯图片直推（Title/Text 为空、ImageData 有字节、ForcePlain=true、MType=插件）
+	rec.mu.Lock()
+	rec.notifyReject = false
+	rec.notifyReqs = nil
+	rec.mu.Unlock()
+	const samplePNGB64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a8b8AAAAASUVORK5CYII="
+	pushImgReq := httptest.NewRequest(http.MethodPost, "/admin/push-digest", strings.NewReader(`{"source":"emby","image_base64":"data:image/png;base64,`+samplePNGB64+`","image_name":"AnnualReport-emby-2026.png"}`))
+	pushImgReq.Header.Set(pluginsdk.HeaderActor, "admin")
+	pushImgReq.Header.Set(pluginsdk.HeaderRole, "admin")
+	pushImgReq.Header.Set(pluginsdk.HeaderIsSuperuser, "true")
+	pushImgRR := httptest.NewRecorder()
+	plug.ServeProxyHTTP(pushImgRR, pushImgReq)
+
+	var env3 pluginsdk.APIResponse
+	if err := json.Unmarshal(pushImgRR.Body.Bytes(), &env3); err != nil || !env3.Success {
+		t.Fatalf("expected image push success, got status=%d body=%s", pushImgRR.Code, pushImgRR.Body.String())
+	}
+	rec.mu.Lock()
+	if len(rec.notifyReqs) != 1 {
+		rec.mu.Unlock()
+		t.Fatalf("expected 1 image notify request, got %d", len(rec.notifyReqs))
+	}
+	imgGot := rec.notifyReqs[0]
+	rec.mu.Unlock()
+	if imgGot.MType != "插件" || imgGot.Title != "" || imgGot.Text != "" || !imgGot.ForcePlain || len(imgGot.ImageData) == 0 || imgGot.ImageName != "AnnualReport-emby-2026.png" {
+		t.Fatalf("expected pure image push without text, got: mtype=%q title=%q text=%q forcePlain=%v bytes=%d name=%q",
+			imgGot.MType, imgGot.Title, imgGot.Text, imgGot.ForcePlain, len(imgGot.ImageData), imgGot.ImageName)
+	}
 }

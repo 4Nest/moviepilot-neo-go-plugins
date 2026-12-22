@@ -503,17 +503,40 @@ export async function renderAnnualSharePosterBlob(
       bx -= 6
     }
 
-    return await new Promise<Blob>((resolve, reject) => {
+    const pngBlob = await new Promise<Blob>((resolve, reject) => {
       canvas.toBlob(blob => {
         if (blob) resolve(blob)
         else reject(new Error('导出 PNG 图像流失败'))
       }, 'image/png')
     })
+    // 若单张 PNG 体积超过 4.5MB（罕见超高频复杂纹理），回退高质量 JPEG 0.94 保证推送秒传不超限
+    if (pngBlob.size > 4.5 * 1024 * 1024) {
+      const jpgBlob = await new Promise<Blob | null>(resolve => {
+        canvas.toBlob(blob => resolve(blob), 'image/jpeg', 0.94)
+      })
+      if (jpgBlob && jpgBlob.size > 0) {
+        return jpgBlob
+      }
+    }
+    return pngBlob
   } finally {
     // 主动释放高分 Canvas 内存（防 iOS Safari / PWA 连续导图溢出 IOSurface）
     canvas.width = 0
     canvas.height = 0
   }
+}
+
+export function blobToBase64(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onloadend = () => {
+      const result = typeof reader.result === 'string' ? reader.result : ''
+      const comma = result.indexOf(',')
+      resolve(comma >= 0 ? result.slice(comma + 1) : result)
+    }
+    reader.onerror = () => reject(new Error('读取海报图片流失败'))
+    reader.readAsDataURL(blob)
+  })
 }
 
 export function triggerBlobDownload(blob: Blob, filename: string): void {

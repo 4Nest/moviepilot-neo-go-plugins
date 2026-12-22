@@ -35,7 +35,7 @@ func (p *AnnualReportPlugin) Manifest() pluginsdk.Manifest {
 		ID:               "AnnualReport",
 		StorageNamespace: "AnnualReport",
 		Name:             "光影年鉴 · 年度报告",
-		Version:          "1.1.0",
+		Version:          "1.1.1",
 		MinCoreVersion:   "1.0.11",
 		Binary:           "annualreport",
 		Permissions: []string{
@@ -315,7 +315,7 @@ func (p *AnnualReportPlugin) ServeProxyHTTP(w http.ResponseWriter, r *http.Reque
 			writeProxyJSON(w, http.StatusForbidden, pluginsdk.APIResponse{Success: false, Message: "需要管理员权限"})
 			return
 		}
-		raw, _ := io.ReadAll(io.LimitReader(r.Body, 256<<10))
+		raw, _ := io.ReadAll(io.LimitReader(r.Body, 8<<20))
 		var pushReq pushDigestRequest
 		if len(raw) > 0 {
 			_ = json.Unmarshal(raw, &pushReq)
@@ -323,13 +323,13 @@ func (p *AnnualReportPlugin) ServeProxyHTTP(w http.ResponseWriter, r *http.Reque
 		if err := p.sendAnnualDigestNotification(r.Context(), actor, pushReq); err != nil {
 			writeProxyJSON(w, http.StatusOK, pluginsdk.APIResponse{
 				Success: false,
-				Message: "推送年度战报失败: " + err.Error(),
+				Message: "推送年度海报失败: " + err.Error(),
 			})
 			return
 		}
 		writeProxyJSON(w, http.StatusOK, pluginsdk.APIResponse{
 			Success: true,
-			Message: "年度战报已推送至通知渠道",
+			Message: "年度海报图片已推送至通知渠道",
 		})
 		return
 	}

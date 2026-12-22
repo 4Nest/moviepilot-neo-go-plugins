@@ -2,11 +2,14 @@ package main
 
 import (
 	"context"
+	"encoding/base64"
 	"fmt"
 	"strings"
 
 	"github.com/4Nest/moviepilot-neo-go/pkg/pluginsdk"
 )
+
+const maxPosterImageBytes = 8 << 20 // 8 MiB 单张海报上限
 
 type pushDigestRequest struct {
 	PeriodKey   string `json:"period"`
@@ -20,6 +23,29 @@ type pushDigestRequest struct {
 	PlexAccount string `json:"plex_account,omitempty"`
 	PlexUser    string `json:"plex_user,omitempty"`
 	Channel     string `json:"channel,omitempty"`
+	ImageBase64 string `json:"image_base64,omitempty"` // 前端生成的典藏长海报图片 Base64（支持纯 base64 或 data:image/... 前缀）
+	ImageName   string `json:"image_name,omitempty"`
+}
+
+func decodePosterImageBase64(raw string) ([]byte, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return nil, nil
+	}
+	if idx := strings.Index(s, ","); idx >= 0 && strings.HasPrefix(strings.ToLower(s[:idx]), "data:image/") {
+		s = s[idx+1:]
+	}
+	data, err := base64.StdEncoding.DecodeString(strings.TrimSpace(s))
+	if err != nil {
+		return nil, fmt.Errorf("解析海报图片编码失败: %w", err)
+	}
+	if len(data) == 0 {
+		return nil, fmt.Errorf("海报图片内容为空")
+	}
+	if len(data) > maxPosterImageBytes {
+		return nil, fmt.Errorf("海报图片过大（%d 字节），超过 8MB 上限", len(data))
+	}
+	return data, nil
 }
 
 func formatEditionDigestBlock(label string, ed *SourceEditionReport) string {
@@ -93,6 +119,43 @@ func (p *AnnualReportPlugin) sendAnnualDigestNotification(ctx context.Context, a
 		return fmt.Errorf("宿主连接尚未初始化")
 	}
 
+	ch := strings.TrimSpace(req.Channel)
+	if ch == "" {
+		ch = cfg.NotifyChannel
+	}
+
+	// 优先走纯图片直推（用户点击「推送当前海报 / 三源海报合集」时，直接发送工坊生成的高清海报图，不附带文字）
+	if strings.TrimSpace(req.ImageBase64) != "" {
+		imgBytes, err := decodePosterImageBase64(req.ImageBase64)
+		if err != nil {
+			return err
+		}
+		imgName := strings.TrimSpace(req.ImageName)
+		if imgName == "" {
+			imgName = "annual-report-poster.png"
+		}
+		res, err := host.SendMessage(ctx, pluginsdk.NotifyMessageRequest{
+			Channel:    ch,
+			MType:      "插件",
+			Title:      "",
+			Text:       "",
+			ImageData:  imgBytes,
+			ImageName:  imgName,
+			ForcePlain: true,
+			Source:     "AnnualReport",
+		})
+		if err != nil {
+			return err
+		}
+		if res != nil && !res.Success {
+			if strings.TrimSpace(res.Message) != "" {
+				return fmt.Errorf("%s", res.Message)
+			}
+			return fmt.Errorf("通知渠道未送达，请检查通知配置及「插件」分类开关")
+		}
+		return nil
+	}
+
 	bundle, err := p.buildAnnualReportBundle(ctx, actor, true, reportQueryParams{
 		PeriodKey:   req.PeriodKey,
 		Scope:       nonEmptyStr(req.Scope, "global"),
@@ -149,10 +212,6 @@ func (p *AnnualReportPlugin) sendAnnualDigestNotification(ctx context.Context, a
 	}
 
 	text := strings.Join(blocks, "\n") + "\n登录 MoviePilot Neo「发现 → 年度报告」即可体验流光巨幕、珠光画廊并导出 1080×1800 / 9:16 典藏海报。"
-	ch := strings.TrimSpace(req.Channel)
-	if ch == "" {
-		ch = cfg.NotifyChannel
-	}
 
 	res, err := host.SendMessage(ctx, pluginsdk.NotifyMessageRequest{
 		Channel: ch,

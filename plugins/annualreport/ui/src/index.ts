@@ -1,6 +1,6 @@
 import './styles.css'
 import { ensureEditorialFontsLoaded } from './fonts'
-import { renderAnnualSharePosterBlob, triggerBlobDownload } from './posterCanvas'
+import { blobToBase64, renderAnnualSharePosterBlob, triggerBlobDownload } from './posterCanvas'
 import type {
   AnnualMediaPosterItem,
   AnnualMonthlyPoint,
@@ -536,44 +536,95 @@ class AnnualReportController {
 
   private async handlePushTelegram(sourceOverride?: string): Promise<void> {
     if (this.state.pushingDigest) return
+    const bundle = this.state.bundle
+    if (!bundle) return
+
+    const targets: SourceEditionReport[] = []
+    if (sourceOverride === 'all') {
+      const order: SourceID[] = ['emby', 'moviepilot', 'plex']
+      for (const sid of order) {
+        const ed = bundle.editions?.[sid]
+        if (ed && ed.available) {
+          targets.push(ed)
+        }
+      }
+    } else {
+      const sid = (sourceOverride as SourceID) || this.state.source
+      const ed = bundle.editions?.[sid]
+      if (ed && ed.available) {
+        targets.push(ed)
+      }
+    }
+
+    if (targets.length === 0) {
+      this.ctx.toast?.error('暂无可推送的年度海报')
+      return
+    }
+
     this.setState({ pushingDigest: true })
     try {
-      const payload: Record<string, string> = {
-        period: this.state.periodKey,
-        source: sourceOverride || this.state.source,
-        scope: this.state.viewerSelection === 'global' ? 'global' : 'member',
-      }
-      const sel = this.state.viewerSelection
-      if (sel.startsWith('mp:')) {
-        payload.mp_user = sel.slice(3)
-      } else if (sel.startsWith('emby:')) {
-        const [, uid, uname] = sel.split(':')
-        if (uid) payload.emby_user_id = uid
-        if (uname) {
-          payload.emby_user = uname
-          payload.mp_user = uname
+      const periodSlug = (bundle.period.key || 'annual').replace(':', '-')
+      const fmtSlug = this.state.posterFormat === 'story' ? 'story' : 'poster'
+      let sentCount = 0
+
+      for (const ed of targets) {
+        const blob = await renderAnnualSharePosterBlob(
+          ed.share_poster,
+          this.state.posterSkin,
+          this.state.privacy,
+          {
+            format: this.state.posterFormat,
+            hideTitles: this.state.hidePosterTitles,
+            typo: this.state.typo,
+          },
+        )
+        const base64 = await blobToBase64(blob)
+        const ext = blob.type === 'image/jpeg' ? 'jpg' : 'png'
+        const filename = `AnnualReport-${ed.source}-${periodSlug}-${this.state.posterSkin}-${fmtSlug}.${ext}`
+
+        const payload: Record<string, string> = {
+          period: this.state.periodKey,
+          source: ed.source,
+          scope: this.state.viewerSelection === 'global' ? 'global' : 'member',
+          image_base64: base64,
+          image_name: filename,
         }
-      } else if (sel.startsWith('plex:')) {
-        const [, aid, uname] = sel.split(':')
-        if (aid) payload.plex_account = aid
-        if (uname) {
-          payload.plex_user = uname
-          payload.mp_user = uname
+        const sel = this.state.viewerSelection
+        if (sel.startsWith('mp:')) {
+          payload.mp_user = sel.slice(3)
+        } else if (sel.startsWith('emby:')) {
+          const [, uid, uname] = sel.split(':')
+          if (uid) payload.emby_user_id = uid
+          if (uname) {
+            payload.emby_user = uname
+            payload.mp_user = uname
+          }
+        } else if (sel.startsWith('plex:')) {
+          const [, aid, uname] = sel.split(':')
+          if (aid) payload.plex_account = aid
+          if (uname) {
+            payload.plex_user = uname
+            payload.mp_user = uname
+          }
         }
+
+        const resp = await this.ctx.fetch('/admin/push-digest', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        })
+        const json = (await resp.json()) as { success?: boolean; message?: string }
+        if (!resp.ok || json.success === false) {
+          throw new Error(json.message || '推送海报失败')
+        }
+        sentCount++
       }
 
-      const resp = await this.ctx.fetch('/admin/push-digest', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      })
-      const json = (await resp.json()) as { success?: boolean; message?: string }
-      if (!resp.ok || json.success === false) {
-        throw new Error(json.message || '推送失败')
-      }
-      this.ctx.toast?.success(json.message || '年度战报已推送至通知渠道')
+      this.ctx.toast?.success(
+        sentCount > 1 ? `已将 ${sentCount} 张年度典藏海报图片推送至通知渠道` : '年度典藏海报图片已推送至通知渠道',
+      )
     } catch (err) {
-      this.ctx.toast?.error('推送年度战报失败', err instanceof Error ? err.message : String(err))
+      this.ctx.toast?.error('推送年度海报失败', err instanceof Error ? err.message : String(err))
     } finally {
       this.setState({ pushingDigest: false })
     }
@@ -1381,7 +1432,7 @@ class AnnualReportController {
             onClick: () => void this.handlePushTelegram(this.state.source),
           },
           iconSvg('send', 14),
-          this.state.pushingDigest ? '推送中…' : '推送当前分册至通知渠道',
+          this.state.pushingDigest ? '正在生成并推送海报…' : '推送当前海报至通知渠道',
         )
       : null
 
@@ -1395,7 +1446,7 @@ class AnnualReportController {
             onClick: () => void this.handlePushTelegram('all'),
           },
           iconSvg('send', 14),
-          '推送三源联名战报',
+          '推送三源海报合集',
         )
       : null
 

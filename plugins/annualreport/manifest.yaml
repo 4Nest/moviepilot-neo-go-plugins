@@ -3,7 +3,7 @@ runtime: binary
 id: AnnualReport
 storage_namespace: AnnualReport
 name: 光影年鉴 · 年度报告
-version: 1.1.0
+version: 1.1.1
 min_core_version: "1.0.11"
 description: 殿堂级三源光影年鉴（MoviePilot × Emby × Plex）：囊括「流光巨幕」「空间珠光画廊」「影展典藏画册 & 双皮肤分享长海报」三大美学展厅，为 MoviePilot 自动化中枢、Emby 私人放映室与 Plex 十二分区母带馆藏量身定制专属报告内容与观影人格，支持家庭成员物理隔离个人报告、1080×1800 视网膜 PNG 海报直出与 Telegram 年度战报推送。
 author: 4Nest

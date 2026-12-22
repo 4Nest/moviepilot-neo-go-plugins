@@ -1,0 +1,453 @@
+import {
+  CANVAS_MONO_STACK,
+  CANVAS_SANS_STACK,
+  CANVAS_SERIF_STACK,
+  waitForEditorialFontsReady,
+} from './fonts'
+import type { PosterSkin, SharePosterPayload } from './types'
+
+interface Palette {
+  bg: string
+  glow: string
+  ink: string
+  sub: string
+  accent: string
+  line: string
+  stampBg: string
+  stampFg: string
+  cardFallbackA: string
+  cardFallbackB: string
+  shadow: string
+}
+
+const PALETTES: Record<PosterSkin, Palette> = {
+  noir: {
+    bg: '#0B0B0E',
+    glow: 'rgba(214, 185, 140, 0.16)',
+    ink: '#F4F1EA',
+    sub: 'rgba(244, 241, 234, 0.60)',
+    accent: '#D6B98C',
+    line: 'rgba(214, 185, 140, 0.22)',
+    stampBg: '#B83929',
+    stampFg: '#FAF7F2',
+    cardFallbackA: '#1A1B22',
+    cardFallbackB: '#101116',
+    shadow: 'rgba(0, 0, 0, 0.45)',
+  },
+  paper: {
+    bg: '#F2EFE9',
+    glow: 'rgba(255, 255, 255, 0.92)',
+    ink: '#171715',
+    sub: '#635F59',
+    accent: '#8C683A',
+    line: 'rgba(23, 23, 21, 0.13)',
+    stampBg: '#B83929',
+    stampFg: '#FAF7F2',
+    cardFallbackA: '#E5DFD5',
+    cardFallbackB: '#D8D0C3',
+    shadow: 'rgba(23, 23, 21, 0.16)',
+  },
+}
+
+function roundRectPath(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  r: number,
+): void {
+  const rad = Math.min(r, w / 2, h / 2)
+  ctx.beginPath()
+  ctx.moveTo(x + rad, y)
+  ctx.arcTo(x + w, y, x + w, y + h, rad)
+  ctx.arcTo(x + w, y + h, x, y + h, rad)
+  ctx.arcTo(x, y + h, x, y, rad)
+  ctx.arcTo(x, y, x + w, y, rad)
+  ctx.closePath()
+}
+
+function loadImageSafe(url?: string, timeoutMs = 7000): Promise<HTMLImageElement | null> {
+  const clean = (url || '').trim()
+  if (!clean) return Promise.resolve(null)
+  return new Promise(resolve => {
+    const img = new Image()
+    img.crossOrigin = 'anonymous'
+    let settled = false
+    const timer = window.setTimeout(() => {
+      if (!settled) {
+        settled = true
+        resolve(null)
+      }
+    }, timeoutMs)
+    img.onload = () => {
+      if (!settled) {
+        settled = true
+        window.clearTimeout(timer)
+        resolve(img)
+      }
+    }
+    img.onerror = () => {
+      if (!settled) {
+        settled = true
+        window.clearTimeout(timer)
+        resolve(null)
+      }
+    }
+    img.src = clean
+  })
+}
+
+function drawCoverImageOrFallback(
+  ctx: CanvasRenderingContext2D,
+  img: HTMLImageElement | null,
+  fallbackTitle: string,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  radius: number,
+  pal: Palette,
+): void {
+  ctx.save()
+  ctx.shadowColor = pal.shadow
+  ctx.shadowBlur = 24
+  ctx.shadowOffsetY = 10
+  roundRectPath(ctx, x, y, w, h, radius)
+  ctx.fillStyle = pal.cardFallbackA
+  ctx.fill()
+  ctx.restore()
+
+  ctx.save()
+  roundRectPath(ctx, x, y, w, h, radius)
+  ctx.clip()
+
+  if (img && img.naturalWidth > 0 && img.naturalHeight > 0) {
+    const isLandscape = img.naturalWidth > img.naturalHeight * 1.12
+    if (isLandscape) {
+      // 上游封面为横图时：同源高斯柔光铺底 + contain 居中完整绘制，杜绝竖框硬裁横图
+      const bgScale = Math.max(w / img.naturalWidth, h / img.naturalHeight) * 1.12
+      const bgW = img.naturalWidth * bgScale
+      const bgH = img.naturalHeight * bgScale
+      ctx.save()
+      ctx.filter = 'blur(18px) brightness(0.55) saturate(150%)'
+      ctx.drawImage(img, x + (w - bgW) / 2, y + (h - bgH) / 2, bgW, bgH)
+      ctx.restore()
+
+      const fitScale = Math.min(w / img.naturalWidth, h / img.naturalHeight)
+      const dw = img.naturalWidth * fitScale
+      const dh = img.naturalHeight * fitScale
+      ctx.drawImage(img, x + (w - dw) / 2, y + (h - dh) / 2, dw, dh)
+    } else {
+      const scale = Math.max(w / img.naturalWidth, h / img.naturalHeight)
+      const dw = img.naturalWidth * scale
+      const dh = img.naturalHeight * scale
+      const dx = x + (w - dw) / 2
+      const dy = y + (h - dh) / 2
+      ctx.drawImage(img, dx, dy, dw, dh)
+    }
+  } else {
+    const grad = ctx.createLinearGradient(x, y, x + w, y + h)
+    grad.addColorStop(0, pal.cardFallbackA)
+    grad.addColorStop(1, pal.cardFallbackB)
+    ctx.fillStyle = grad
+    ctx.fillRect(x, y, w, h)
+
+    ctx.strokeStyle = pal.line
+    ctx.lineWidth = 2
+    roundRectPath(ctx, x + 14, y + 14, w - 28, h - 28, Math.max(8, radius - 8))
+    ctx.stroke()
+
+    const fontSize = Math.max(18, Math.round(w * 0.082))
+    ctx.fillStyle = pal.accent
+    ctx.font = `600 ${fontSize}px ${CANVAS_SERIF_STACK}`
+    ctx.textAlign = 'center'
+    ctx.textBaseline = 'middle'
+    const lines = wrapLinesCJK(ctx, fallbackTitle || 'CINEMA', Math.max(40, w - 44), 2)
+    const lineH = Math.round(fontSize * 1.38)
+    const startY = y + h / 2 - ((lines.length - 1) * lineH) / 2
+    for (let li = 0; li < lines.length; li++) {
+      ctx.fillText(lines[li], x + w / 2, startY + li * lineH)
+    }
+  }
+
+  // 细微封套边缘光泽框
+  roundRectPath(ctx, x, y, w, h, radius)
+  ctx.strokeStyle = 'rgba(255,255,255,0.16)'
+  ctx.lineWidth = 2
+  ctx.stroke()
+  ctx.restore()
+}
+
+function wrapLinesCJK(
+  ctx: CanvasRenderingContext2D,
+  text: string,
+  maxWidth: number,
+  maxLines: number,
+): string[] {
+  const chars = Array.from((text || '').trim())
+  if (chars.length === 0) return []
+  const lines: string[] = []
+  let current = ''
+
+  for (let i = 0; i < chars.length; i++) {
+    const next = current + chars[i]
+    if (ctx.measureText(next).width > maxWidth && current.length > 0) {
+      lines.push(current)
+      current = chars[i]
+      if (lines.length >= maxLines - 1) {
+        const rest = chars.slice(i).join('')
+        let tail = rest
+        while (tail.length > 1 && ctx.measureText(tail + '…').width > maxWidth) {
+          tail = tail.slice(0, -1)
+        }
+        lines.push(tail.length < rest.length ? tail + '…' : tail)
+        return lines
+      }
+    } else {
+      current = next
+    }
+  }
+  if (current) lines.push(current)
+  return lines.slice(0, maxLines)
+}
+
+/**
+ * 原生 Canvas 绘制 1080 × 1800 视网膜级双皮肤年度分享长海报（物理零敏感信息、零 html2canvas 污染）。
+ */
+export async function renderAnnualSharePosterBlob(
+  payload: SharePosterPayload,
+  skin: PosterSkin,
+  privacyMaskActor: boolean,
+): Promise<Blob> {
+  await waitForEditorialFontsReady()
+
+  const W = 1080
+  const H = 1800
+  const padX = 72
+  const innerW = W - padX * 2
+  const pal = PALETTES[skin]
+
+  const canvas = document.createElement('canvas')
+  canvas.width = W
+  canvas.height = H
+  const ctx = canvas.getContext('2d')
+  if (!ctx) {
+    throw new Error('当前浏览器不支持 Canvas 2D 绘图上下文')
+  }
+
+  // 1. 画册底色与顶部漫射柔光
+  ctx.fillStyle = pal.bg
+  ctx.fillRect(0, 0, W, H)
+
+  const radial = ctx.createRadialGradient(
+    skin === 'noir' ? W * 0.85 : W * 0.18,
+    0,
+    20,
+    skin === 'noir' ? W * 0.85 : W * 0.18,
+    0,
+    680,
+  )
+  radial.addColorStop(0, pal.glow)
+  radial.addColorStop(1, 'rgba(0,0,0,0)')
+  ctx.fillStyle = radial
+  ctx.fillRect(0, 0, W, 760)
+
+  // 外围画框细线
+  ctx.strokeStyle = pal.line
+  ctx.lineWidth = 2
+  roundRectPath(ctx, 24, 24, W - 48, H - 48, 36)
+  ctx.stroke()
+
+  // 2. 顶部刊头 Masthead + 朱砂方印
+  const mastY = 92
+  ctx.fillStyle = pal.accent
+  ctx.font = `600 28px ${CANVAS_MONO_STACK}`
+  ctx.textAlign = 'left'
+  ctx.textBaseline = 'middle'
+  ctx.fillText((payload.issue_header || 'PRIVATE CINEMA · 2026').toUpperCase(), padX, mastY)
+
+  const sealText = payload.seal_stamp || '年度藏票'
+  ctx.font = `600 26px ${CANVAS_SERIF_STACK}`
+  const sealW = Math.max(138, ctx.measureText(sealText).width + 36)
+  const sealH = 46
+  const sealX = W - padX - sealW
+  const sealY = mastY - sealH / 2
+  roundRectPath(ctx, sealX, sealY, sealW, sealH, 9)
+  ctx.fillStyle = pal.stampBg
+  ctx.fill()
+  ctx.fillStyle = pal.stampFg
+  ctx.textAlign = 'center'
+  ctx.fillText(sealText, sealX + sealW / 2, mastY + 1)
+
+  // 刊头分隔发丝线
+  const line1Y = 144
+  ctx.beginPath()
+  ctx.moveTo(padX, line1Y)
+  ctx.lineTo(W - padX, line1Y)
+  ctx.strokeStyle = pal.line
+  ctx.lineWidth = 1.5
+  ctx.stroke()
+
+  // 3. 并行预加载 Top 5 海报图并绘制左主冠 + 右四杰蒙太奇
+  const posterUrls = payload.posters || []
+  const posterTitles = payload.poster_titles || []
+  const imgs = await Promise.all(
+    [0, 1, 2, 3, 4].map(idx => loadImageSafe(posterUrls[idx])),
+  )
+
+  const collageY = 184
+  const gap = 24
+  const heroW = Math.round((innerW - gap) * 0.54)
+  const heroH = Math.round(heroW * 1.5) // 标准 2:3 比例 (约 492 x 738)
+  const quadW = innerW - gap - heroW
+  const cellGap = 18
+  const cellW = Math.floor((quadW - cellGap) / 2)
+  const cellH = Math.floor((heroH - cellGap) / 2)
+
+  drawCoverImageOrFallback(ctx, imgs[0], posterTitles[0] || 'NO.1', padX, collageY, heroW, heroH, 26, pal)
+
+  // Top 1 左下角磨砂黑金角标
+  if (payload.hero_badge) {
+    ctx.font = `600 24px ${CANVAS_MONO_STACK}`
+    const bw = ctx.measureText(payload.hero_badge).width + 36
+    const bh = 46
+    const bx = padX + 22
+    const by = collageY + heroH - bh - 22
+    roundRectPath(ctx, bx, by, bw, bh, 12)
+    ctx.fillStyle = 'rgba(10, 10, 14, 0.82)'
+    ctx.fill()
+    ctx.strokeStyle = 'rgba(245, 230, 200, 0.28)'
+    ctx.lineWidth = 1.5
+    ctx.stroke()
+    ctx.fillStyle = '#F5E6C8'
+    ctx.textAlign = 'left'
+    ctx.textBaseline = 'middle'
+    ctx.fillText(payload.hero_badge, bx + 18, by + bh / 2 + 1)
+  }
+
+  const quadStartX = padX + heroW + gap
+  for (let idx = 0; idx < 4; idx++) {
+    const col = idx % 2
+    const row = Math.floor(idx / 2)
+    const cx = quadStartX + col * (cellW + cellGap)
+    const cy = collageY + row * (cellH + cellGap)
+    drawCoverImageOrFallback(
+      ctx,
+      imgs[idx + 1],
+      posterTitles[idx + 1] || `TOP ${idx + 2}`,
+      cx,
+      cy,
+      cellW,
+      cellH,
+      20,
+      pal,
+    )
+  }
+
+  // 4. 年度观影/策展人格大标题与叙事判词
+  let cursorY = collageY + heroH + 66
+  ctx.fillStyle = pal.accent
+  ctx.font = `600 25px ${CANVAS_MONO_STACK}`
+  ctx.textAlign = 'left'
+  ctx.textBaseline = 'top'
+  ctx.fillText('ANNUAL PERSONA · 年度光影人格', padX, cursorY)
+
+  cursorY += 44
+  ctx.fillStyle = pal.ink
+  ctx.font = `700 70px ${CANVAS_SERIF_STACK}`
+  ctx.fillText(payload.persona_title || '午夜银幕守夜人', padX, cursorY)
+
+  cursorY += 94
+  ctx.fillStyle = pal.sub
+  ctx.font = `400 31px ${CANVAS_SANS_STACK}`
+  const quoteLines = wrapLinesCJK(ctx, payload.persona_quote || '', innerW, 2)
+  for (const line of quoteLines) {
+    ctx.fillText(line, padX, cursorY)
+    cursorY += 46
+  }
+
+  // 5. 2x2 脱敏核心战绩对账区
+  const statsTopY = 1318
+  ctx.beginPath()
+  ctx.moveTo(padX, statsTopY)
+  ctx.lineTo(W - padX, statsTopY)
+  ctx.strokeStyle = pal.line
+  ctx.lineWidth = 1.5
+  ctx.stroke()
+
+  const stats = (payload.stats || []).slice(0, 4)
+  const colW = innerW / 2
+  const rowH = 148
+  for (let i = 0; i < stats.length; i++) {
+    const col = i % 2
+    const row = Math.floor(i / 2)
+    const sx = padX + col * colW
+    const sy = statsTopY + 32 + row * rowH
+
+    ctx.fillStyle = pal.ink
+    ctx.font = `600 54px ${CANVAS_SERIF_STACK}`
+    ctx.textAlign = 'left'
+    ctx.textBaseline = 'alphabetic'
+    const mainVal = stats[i].value || '—'
+    ctx.fillText(mainVal, sx, sy + 52)
+
+    if (stats[i].unit) {
+      const vw = ctx.measureText(mainVal).width
+      ctx.fillStyle = pal.sub
+      ctx.font = `400 28px ${CANVAS_SANS_STACK}`
+      ctx.fillText(stats[i].unit!, sx + vw + 10, sy + 50)
+    }
+
+    ctx.fillStyle = pal.sub
+    ctx.font = `400 26px ${CANVAS_SANS_STACK}`
+    ctx.fillText(stats[i].label || '', sx, sy + 92)
+  }
+
+  const statsBottomY = statsTopY + 326
+  ctx.beginPath()
+  ctx.moveTo(padX, statsBottomY)
+  ctx.lineTo(W - padX, statsBottomY)
+  ctx.strokeStyle = pal.line
+  ctx.lineWidth = 1.5
+  ctx.stroke()
+
+  // 6. 底部电影节票根署名与精密条码
+  const footerY = statsBottomY + 56
+  const colophon = privacyMaskActor
+    ? 'CURATED BY PRIVATE CINEMA · MP-NEO'
+    : (payload.colophon || 'CURATED BY MP-NEO')
+  ctx.fillStyle = pal.sub
+  ctx.font = `500 24px ${CANVAS_MONO_STACK}`
+  ctx.textAlign = 'left'
+  ctx.textBaseline = 'middle'
+  ctx.fillText(colophon.toUpperCase(), padX, footerY)
+
+  const barPattern = [6, 3, 9, 3, 6, 6, 3, 10, 3, 6, 4, 8, 3, 5]
+  let bx = W - padX
+  for (let i = barPattern.length - 1; i >= 0; i--) {
+    const bw = barPattern[i]
+    bx -= bw
+    ctx.fillStyle = pal.sub
+    ctx.fillRect(bx, footerY - 20, bw, 40)
+    bx -= 6
+  }
+
+  return new Promise<Blob>((resolve, reject) => {
+    canvas.toBlob(blob => {
+      if (blob) resolve(blob)
+      else reject(new Error('导出 PNG 图像流失败'))
+    }, 'image/png')
+  })
+}
+
+export function triggerBlobDownload(blob: Blob, filename: string): void {
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = filename
+  document.body.appendChild(a)
+  a.click()
+  a.remove()
+  window.setTimeout(() => URL.revokeObjectURL(url), 5000)
+}

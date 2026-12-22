@@ -1,0 +1,56 @@
+api_version: 1
+runtime: binary
+id: AnnualReport
+storage_namespace: AnnualReport
+name: 光影年鉴 · 年度报告
+version: 1.0.0
+min_core_version: "1.0.11"
+description: 殿堂级三源光影年鉴（MoviePilot × Emby × Plex）：囊括「流光巨幕」「空间珠光画廊」「影展典藏画册 & 双皮肤分享长海报」三大美学展厅，为 MoviePilot 自动化中枢、Emby 私人放映室与 Plex 十二分区母带馆藏量身定制专属报告内容与观影人格，支持家庭成员物理隔离个人报告、1080×1800 视网膜 PNG 海报直出与 Telegram 年度战报推送。
+author: 4Nest
+author_url: https://github.com/4Nest/moviepilot-neo-go-plugins
+icon: icon.png
+label: 年度报告,统计,Emby,Plex,海报
+order: 25
+auth_level: 1
+binary: annualreport
+permissions:
+  - config:read
+  - config:write
+  - kv:read
+  - kv:write
+  - transfer:read
+  - subscribe:read
+  - site:read
+  - mediaserver:read
+  - user:read
+  - metadata:read
+  - notify:send
+  - ui:esm
+http_proxy:
+  enabled: true
+  max_body_mb: 8
+  max_concurrency: 12
+  routes:
+    - prefix: /report
+      min_role: user
+    - prefix: /admin
+      min_role: admin
+cron_jobs:
+  - id: year_end_digest
+    name: 年末光影年鉴自动快照与战报推送
+    expr: "0 21 31 12 *"
+resources:
+  max_memory_mb: 192
+sidebar_nav:
+  - nav_key: main
+    title: 年度报告
+    icon: sparkles
+    section: discover
+    permission: user
+    order: 25
+ui:
+  mode: hybrid
+  esm_entry: ui/dist/index.mjs
+  esm_css: ui/dist/style.css
+  iframe_entry: ui/dist/panel.html
+  mount_protocol: mount

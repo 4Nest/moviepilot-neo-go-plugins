@@ -1,0 +1,89 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>光影年鉴 · 年度报告</title>
+  <link rel="stylesheet" href="./style.css" />
+  <script src="/plugin-bridge.js"></script>
+  <style>
+    html, body {
+      margin: 0;
+      padding: 0;
+      height: auto;
+      min-height: 0;
+      background: transparent;
+      overflow-x: hidden;
+      overflow-y: hidden;
+    }
+    #annual-report-root {
+      display: flow-root;
+      width: 100%;
+    }
+  </style>
+</head>
+<body>
+  <div id="annual-report-root"></div>
+  <script type="module">
+    import { mount } from './index.mjs';
+
+    const root = document.getElementById('annual-report-root');
+    const bridge = window.mpPluginBridge;
+
+    const syncHeight = () => {
+      if (!bridge || !root) return;
+      const rectH = Math.ceil(root.getBoundingClientRect().height);
+      const scrollH = Math.ceil(root.scrollHeight);
+      const exactH = Math.max(rectH, scrollH);
+      if (exactH > 0) {
+        bridge.reportHeight(exactH + 4);
+      }
+    };
+
+    const ctx = {
+      pluginId: 'AnnualReport',
+      trustLevel: 'community',
+      portalRoot: document.body,
+      proxyBaseUrl: '/api/v1/plugin/proxy/AnnualReport',
+      fetch: async (input, init) => {
+        if (!bridge) throw new Error('mpPluginBridge 未就绪');
+        return bridge.fetch(input, init);
+      },
+      signUrl: async (path) => {
+        if (!bridge) return path;
+        return bridge.signUrl(path);
+      },
+      toast: {
+        success: (t, d) => bridge && bridge.toast('success', d ? `${t}：${d}` : t),
+        info: (t, d) => bridge && bridge.toast('info', d ? `${t}：${d}` : t),
+        warning: (t, d) => bridge && bridge.toast('warning', d ? `${t}：${d}` : t),
+        error: (t, d) => bridge && bridge.toast('error', d ? `${t}：${d}` : t),
+      },
+      navigate: (to) => bridge && bridge.navigate(to),
+      get theme() {
+        return document.documentElement.dataset.theme === 'light' ? 'light' : 'dark';
+      },
+      getTheme: () => (document.documentElement.dataset.theme === 'light' ? 'light' : 'dark'),
+      onThemeChange: (fn) => (bridge ? bridge.onThemeChange(fn) : () => {}),
+      openLogModal: (opts) => bridge && bridge.openLogModal(opts),
+    };
+
+    mount(root, ctx);
+    syncHeight();
+
+    if (typeof ResizeObserver !== 'undefined') {
+      const ro = new ResizeObserver(() => syncHeight());
+      ro.observe(root);
+    }
+    if (typeof MutationObserver !== 'undefined') {
+      const mo = new MutationObserver(() => requestAnimationFrame(syncHeight));
+      mo.observe(root, { childList: true, subtree: true });
+    }
+    root.addEventListener('load', () => syncHeight(), true);
+    window.addEventListener('load', () => syncHeight());
+    if (document.fonts && document.fonts.ready) {
+      document.fonts.ready.then(() => syncHeight()).catch(() => {});
+    }
+  </script>
+</body>
+</html>

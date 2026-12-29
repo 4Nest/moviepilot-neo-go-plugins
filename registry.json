@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "name": "MoviePilot 官方插件源",
-  "updated_at": "2026-12-22T16:20:32Z",
+  "updated_at": "2026-12-29T01:24:01Z",
   "plugins": [
     {
       "id": "AnnualReport",
@@ -33,23 +33,23 @@
       "artifacts": {
         "darwin/arm64": {
           "url": "https://github.com/4Nest/moviepilot-neo-go-plugins/releases/download/plugins-dist/AnnualReport-1.1.1-darwin-arm64.tar.gz",
-          "sha256": "bd8a024cce1a30312714474e0ea93984c9c976f7aadf874fb68617136d34a5e1",
-          "size": 3242020
+          "sha256": "343b0d16093c8678fc712a1dee18106de8ed2fc892a7a36caae258a16730da50",
+          "size": 3281662
         },
         "linux/amd64": {
           "url": "https://github.com/4Nest/moviepilot-neo-go-plugins/releases/download/plugins-dist/AnnualReport-1.1.1-linux-amd64.tar.gz",
-          "sha256": "0a5a4ee2fb98de02253a8236a315fe1a80040e66ae2aba4d72526e3c659cb18e",
-          "size": 3454293
+          "sha256": "ad1786cc3ba4828e60cef1b41a1a91ee6516df4701919ca0431f9b9b168eb6b9",
+          "size": 3499856
         },
         "linux/arm/v7": {
           "url": "https://github.com/4Nest/moviepilot-neo-go-plugins/releases/download/plugins-dist/AnnualReport-1.1.1-linux-armv7.tar.gz",
-          "sha256": "0be3487c648e3b0c195962283ba111142249d1282b7450c1af4412b1d156a439",
-          "size": 3343486
+          "sha256": "9568c51b266077cee7a9b277a254ea9b6cd54c66e5c39052c84fe07c28d6d9c8",
+          "size": 3386092
         },
         "linux/arm64": {
           "url": "https://github.com/4Nest/moviepilot-neo-go-plugins/releases/download/plugins-dist/AnnualReport-1.1.1-linux-arm64.tar.gz",
-          "sha256": "84be77dbc656fd07e56fcbc2afe897a04f8cd7452603743cfce45f925a568ff9",
-          "size": 3124515
+          "sha256": "7206d5b5c76ee64160d590b711490786ad30b5287d8bddb218a4ed2e18d32f01",
+          "size": 3163380
         }
       }
     },
@@ -79,30 +79,30 @@
       "artifacts": {
         "darwin/arm64": {
           "url": "https://github.com/4Nest/moviepilot-neo-go-plugins/releases/download/plugins-dist/AutoSignIn-1.2.3-darwin-arm64.tar.gz",
-          "sha256": "15f33ba8de95c3c356e660de095fa899f3373aa2d525e63b2a219f0d49d40b4f",
-          "size": 3567845
+          "sha256": "f31814f69773e87089cc8487859672ccb5cb17b6c8c8a1e1654aa8071f4390dc",
+          "size": 3599450
         },
         "linux/amd64": {
           "url": "https://github.com/4Nest/moviepilot-neo-go-plugins/releases/download/plugins-dist/AutoSignIn-1.2.3-linux-amd64.tar.gz",
-          "sha256": "53f2ed9615ffac78dc5ca34aacb02fdd4a65354de956e65ecd5fc8df073c59ef",
-          "size": 3785871
+          "sha256": "d7cd89ac9c549431ff108018443062bd3d0b6afd42ae0fa99406fd3af6eb56e1",
+          "size": 3814510
         },
         "linux/arm/v7": {
           "url": "https://github.com/4Nest/moviepilot-neo-go-plugins/releases/download/plugins-dist/AutoSignIn-1.2.3-linux-armv7.tar.gz",
-          "sha256": "1c4781d75de01f805c5b17da650bf5ff1c2372b0321950a1e96cbe005ce64123",
-          "size": 3659092
+          "sha256": "18e7621ec38674acfba77709d934a1e6702ae7e73417c2cb445c5d89c335405d",
+          "size": 3687174
         },
         "linux/arm64": {
           "url": "https://github.com/4Nest/moviepilot-neo-go-plugins/releases/download/plugins-dist/AutoSignIn-1.2.3-linux-arm64.tar.gz",
-          "sha256": "d53baf890c6177366ba1ab34e17ed0a6c1dee93c010b66f03f1e6b100b6ea52b",
-          "size": 3443059
+          "sha256": "552b63535964a9c1da92664f6f03cf8da4eae7587931938fc52896f29dd9d36c",
+          "size": 3470730
         }
       }
     },
     {
       "id": "CureTMDbAnime",
       "name": "番剧分季修正 (CTMDbA)",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "api_version": 1,
       "runtime": "binary",
       "description": "番剧多季拆分与季集映射修正（Go 原生移植）：内置轻量纯 Go TMDB 分季代理（兼容 v3 Key 与 v4 Bearer，亦支持对接外部 CureTMDbAnime 容器或免代理反向合并模式），结合 CureTMDb 规则库、本地自定义规则与 6 级级联决策引擎，通过 episode.remap Hook 无入侵完成搜索、RSS、订阅与整理全链路番剧季集修正与跨季拆分。",
@@ -110,13 +110,14 @@
       "author_url": "https://github.com/wikrin/MoviePilot-Plugins",
       "icon": "icon.png",
       "label": "动漫,番剧,TMDB,分季,季集修正",
-      "min_core_version": "1.0.0",
+      "min_core_version": "1.0.16",
       "permissions": [
         "config:read",
         "config:write",
         "kv:read",
         "kv:write",
         "metadata:read",
+        "net:fetch",
         "ui:esm"
       ],
       "hooks": [
@@ -125,24 +126,24 @@
       "requires": {},
       "artifacts": {
         "darwin/arm64": {
-          "url": "https://github.com/4Nest/moviepilot-neo-go-plugins/releases/download/plugins-dist/CureTMDbAnime-1.0.0-darwin-arm64.tar.gz",
-          "sha256": "a1b3b29f02220ce2f2014d86c49ed3fd9ccd1db16977cc72132e2bab926d4912",
-          "size": 3327146
+          "url": "https://github.com/4Nest/moviepilot-neo-go-plugins/releases/download/plugins-dist/CureTMDbAnime-1.0.1-darwin-arm64.tar.gz",
+          "sha256": "fca729389c958715db4282e80a90c3e82a1c8afc496543699e56a6bca19b6594",
+          "size": 3347062
         },
         "linux/amd64": {
-          "url": "https://github.com/4Nest/moviepilot-neo-go-plugins/releases/download/plugins-dist/CureTMDbAnime-1.0.0-linux-amd64.tar.gz",
-          "sha256": "c0dfdfa90fd8c1764ed7c987b172ca59028b35c2773a324b5d3a83b8080743a3",
-          "size": 3546259
+          "url": "https://github.com/4Nest/moviepilot-neo-go-plugins/releases/download/plugins-dist/CureTMDbAnime-1.0.1-linux-amd64.tar.gz",
+          "sha256": "84b7ae369ed92bce385f0391feeb95ac0f8ade831dc657c1f1ca94d2e40e5e87",
+          "size": 3566222
         },
         "linux/arm/v7": {
-          "url": "https://github.com/4Nest/moviepilot-neo-go-plugins/releases/download/plugins-dist/CureTMDbAnime-1.0.0-linux-armv7.tar.gz",
-          "sha256": "28eddd519044f124d13e4f4f37b4c2dd7d8219dc837da00b3e46534848f2537e",
-          "size": 3420463
+          "url": "https://github.com/4Nest/moviepilot-neo-go-plugins/releases/download/plugins-dist/CureTMDbAnime-1.0.1-linux-armv7.tar.gz",
+          "sha256": "4f378349cb0b0ec6a9211b4227eca5ac1dd8a8b29a294e60c41f288f11b481af",
+          "size": 3439019
         },
         "linux/arm64": {
-          "url": "https://github.com/4Nest/moviepilot-neo-go-plugins/releases/download/plugins-dist/CureTMDbAnime-1.0.0-linux-arm64.tar.gz",
-          "sha256": "e19909a5e3bc905709b5222eb0e7b00d6f91c765eee12f966ff96006e33e05d9",
-          "size": 3206399
+          "url": "https://github.com/4Nest/moviepilot-neo-go-plugins/releases/download/plugins-dist/CureTMDbAnime-1.0.1-linux-arm64.tar.gz",
+          "sha256": "20cd8f57eb7bcbd35ad569172e811957b851f577b5e9dc8868bef59c8ef71fab",
+          "size": 3226149
         }
       }
     },
@@ -174,23 +175,23 @@
       "artifacts": {
         "darwin/arm64": {
           "url": "https://github.com/4Nest/moviepilot-neo-go-plugins/releases/download/plugins-dist/DoubanRankPlus-2.0.0-darwin-arm64.tar.gz",
-          "sha256": "67e4abd673ea93372e44f798ab1037739e123f9c69d09d0bcb8c8d41f63682d0",
-          "size": 3691578
+          "sha256": "e9d23fd752c01cbe8723fea27dc45a1132fed7321161228bd9c034100b2f325f",
+          "size": 3715516
         },
         "linux/amd64": {
           "url": "https://github.com/4Nest/moviepilot-neo-go-plugins/releases/download/plugins-dist/DoubanRankPlus-2.0.0-linux-amd64.tar.gz",
-          "sha256": "18357c9206ca4ee198f9da789028d6040fe5ac2587ab594e256a1be7b818d5f8",
-          "size": 3897685
+          "sha256": "484442fd1bbdc802bd3ca50d5c5070ad8a5b09674c6ceeef264c82b3968d54a3",
+          "size": 3925539
         },
         "linux/arm/v7": {
           "url": "https://github.com/4Nest/moviepilot-neo-go-plugins/releases/download/plugins-dist/DoubanRankPlus-2.0.0-linux-armv7.tar.gz",
-          "sha256": "c14a196c2c9ee61b9dacf10da3cc272e2c59dc4bc921453d33295d5c2ddbf7f1",
-          "size": 3772303
+          "sha256": "54c0581f341ac5b37e223acec3e0b32eabca484c0f1050c899c5190e16a61772",
+          "size": 3800413
         },
         "linux/arm64": {
           "url": "https://github.com/4Nest/moviepilot-neo-go-plugins/releases/download/plugins-dist/DoubanRankPlus-2.0.0-linux-arm64.tar.gz",
-          "sha256": "f8d6f14333d4e43a3d552f67dcb11751c2eb7d1ddbd75962e5c7509e02e90863",
-          "size": 3560638
+          "sha256": "bfa9ee6ad1840b9690beb3e002f28f2a42eeb0a863046582e7e881093e805105",
+          "size": 3587288
         }
       }
     },
@@ -230,23 +231,23 @@
       "artifacts": {
         "darwin/arm64": {
           "url": "https://github.com/4Nest/moviepilot-neo-go-plugins/releases/download/plugins-dist/EmbyUserManager-2.0.0-darwin-arm64.tar.gz",
-          "sha256": "fe405ccbcbb97bae66415eeee79edf7c9cc928d597c877e6c4ee6d4ddf2201ab",
-          "size": 3179933
+          "sha256": "e8403e1ad684c5ff343238504cf3d0c48f6880feabacf14c3b5539d4415cc8be",
+          "size": 3236118
         },
         "linux/amd64": {
           "url": "https://github.com/4Nest/moviepilot-neo-go-plugins/releases/download/plugins-dist/EmbyUserManager-2.0.0-linux-amd64.tar.gz",
-          "sha256": "3d0ed6c2fc24ad14ad8cb53e5c004123ed123c5df01b0e3423bc83b7fe6ef3aa",
-          "size": 3389482
+          "sha256": "28d867cc775f078731a38b3a2ddce4aa4b0e6c95b661433c2447dc7aec5d9147",
+          "size": 3444208
         },
         "linux/arm/v7": {
           "url": "https://github.com/4Nest/moviepilot-neo-go-plugins/releases/download/plugins-dist/EmbyUserManager-2.0.0-linux-armv7.tar.gz",
-          "sha256": "a6db95f2ef6bc8aa81b0b62b4ea3e436315ef6320e667d6335a797e990f60a2b",
-          "size": 3278151
+          "sha256": "c89ea1e3fdf719e9f1d69a9cdc7eb00b78e249a4097f247c84f315a5e0e19af5",
+          "size": 3329681
         },
         "linux/arm64": {
           "url": "https://github.com/4Nest/moviepilot-neo-go-plugins/releases/download/plugins-dist/EmbyUserManager-2.0.0-linux-arm64.tar.gz",
-          "sha256": "ed655d7ce7326f7b65ca748fe78b4119beadc7be2df29940f8c1a3c07ac44445",
-          "size": 3063483
+          "sha256": "0c18c60647bcabe743019b79a14e41cc4edc4a18c1f4272bb4a407f1c9c82f80",
+          "size": 3110476
         }
       }
     },
@@ -278,30 +279,30 @@
       "artifacts": {
         "darwin/arm64": {
           "url": "https://github.com/4Nest/moviepilot-neo-go-plugins/releases/download/plugins-dist/FeishuWebhook-1.0.1-darwin-arm64.tar.gz",
-          "sha256": "a58bb7f68d5d8ee6afef0ec5d9d3ed98a16dbc08fa70ea46a223056bb9fedb50",
-          "size": 3214025
+          "sha256": "fe30675bcf4dee765161bdd8b92b4d0f55bca35275b3700cc6f7fa628252305c",
+          "size": 3243798
         },
         "linux/amd64": {
           "url": "https://github.com/4Nest/moviepilot-neo-go-plugins/releases/download/plugins-dist/FeishuWebhook-1.0.1-linux-amd64.tar.gz",
-          "sha256": "555c176bfe573b97910bfc38f0213c4ef59fce7abec7c458f454fad684c6407b",
-          "size": 3428228
+          "sha256": "9a47f27098dc2ed74c7a9343b639646c1709d3eb6d5a7ae5d7152faee959ac85",
+          "size": 3458491
         },
         "linux/arm/v7": {
           "url": "https://github.com/4Nest/moviepilot-neo-go-plugins/releases/download/plugins-dist/FeishuWebhook-1.0.1-linux-armv7.tar.gz",
-          "sha256": "bc8d2c54b81de939289f4a34b6d1cc2bacd35380e55363094bd3f642f95229d1",
-          "size": 3313572
+          "sha256": "d0b94989ff3dfdb8a8005619f49ec1a221fdb25cb11beefe27ca579e4fc46394",
+          "size": 3343409
         },
         "linux/arm64": {
           "url": "https://github.com/4Nest/moviepilot-neo-go-plugins/releases/download/plugins-dist/FeishuWebhook-1.0.1-linux-arm64.tar.gz",
-          "sha256": "dfbb7cd01e81f8c73fcb3898d05c15297b0248955d09fdb0b3efabec02c8773f",
-          "size": 3097138
+          "sha256": "4ae9399701973aac7635959c74a208da8b531dbf9b938ad6a0ae08cc8b51d283",
+          "size": 3126428
         }
       }
     },
     {
       "id": "RankSubscribe",
       "name": "榜单自动订阅助手",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "api_version": 1,
       "runtime": "binary",
       "description": "融合豆瓣、猫眼、Bangumi、Mikan、Netflix、AniList 与自定义 RSS 七大影视动漫榜单，提供独立 Cron 调度、防限流保护、严格季号与全季订阅、两级规则覆写、四重查重、黑名单与可视化工作台。",
@@ -309,7 +310,7 @@
       "author_url": "https://github.com/4Nest",
       "icon": "rss.png",
       "label": "订阅,榜单,豆瓣,猫眼,番剧,自动化",
-      "min_core_version": "1.0.0",
+      "min_core_version": "1.0.16",
       "permissions": [
         "kv:read",
         "kv:write",
@@ -324,29 +325,30 @@
         "subscribe:read",
         "subscribe:write",
         "notify:send",
+        "net:fetch",
         "ui:esm"
       ],
       "requires": {},
       "artifacts": {
         "darwin/arm64": {
-          "url": "https://github.com/4Nest/moviepilot-neo-go-plugins/releases/download/plugins-dist/RankSubscribe-1.0.0-darwin-arm64.tar.gz",
-          "sha256": "386bd0921bd31bdec6dcd24b041c3087ddddd3f4c1eaae9b928cb14c779d9108",
-          "size": 3356810
+          "url": "https://github.com/4Nest/moviepilot-neo-go-plugins/releases/download/plugins-dist/RankSubscribe-1.0.1-darwin-arm64.tar.gz",
+          "sha256": "2cb7548483c75298a59a491b25ffc27da7d24d556fe296664f7096260d61c663",
+          "size": 3387746
         },
         "linux/amd64": {
-          "url": "https://github.com/4Nest/moviepilot-neo-go-plugins/releases/download/plugins-dist/RankSubscribe-1.0.0-linux-amd64.tar.gz",
-          "sha256": "66a420a9e97f6034bbfc5f098596f0b986e5713894ad896e3cce1e59832c84a3",
-          "size": 3571668
+          "url": "https://github.com/4Nest/moviepilot-neo-go-plugins/releases/download/plugins-dist/RankSubscribe-1.0.1-linux-amd64.tar.gz",
+          "sha256": "afc02fbff4084077cfbc71238da120c0873ad0672e71d522ffc40e11bbef1eed",
+          "size": 3605312
         },
         "linux/arm/v7": {
-          "url": "https://github.com/4Nest/moviepilot-neo-go-plugins/releases/download/plugins-dist/RankSubscribe-1.0.0-linux-armv7.tar.gz",
-          "sha256": "51eb2659b332d53900b99a4ed5a4dde7ec9fb9f83bd86cd8e5f7c53b623aa547",
-          "size": 3448988
+          "url": "https://github.com/4Nest/moviepilot-neo-go-plugins/releases/download/plugins-dist/RankSubscribe-1.0.1-linux-armv7.tar.gz",
+          "sha256": "16b1692050f0cd807ef53fe3c6136f96178705a17a725c0940acbb810c2bec43",
+          "size": 3479166
         },
         "linux/arm64": {
-          "url": "https://github.com/4Nest/moviepilot-neo-go-plugins/releases/download/plugins-dist/RankSubscribe-1.0.0-linux-arm64.tar.gz",
-          "sha256": "940226b7bcb952f02afda83ffb56739e861d5477771b13c0a75ceb3ceb03ec67",
-          "size": 3232282
+          "url": "https://github.com/4Nest/moviepilot-neo-go-plugins/releases/download/plugins-dist/RankSubscribe-1.0.1-linux-arm64.tar.gz",
+          "sha256": "28b907f82c4fe98da160012d76b305d0bf562253df6b126c02562576cb6ec5b9",
+          "size": 3258663
         }
       }
     },
@@ -377,23 +379,23 @@
       "artifacts": {
         "darwin/arm64": {
           "url": "https://github.com/4Nest/moviepilot-neo-go-plugins/releases/download/plugins-dist/SeedCleaner-2.0.1-darwin-arm64.tar.gz",
-          "sha256": "2e583d0b25d446de3d8cf2e9b0ecefd4717a01076512fca7d313559f3ad2f87d",
-          "size": 3290442
+          "sha256": "0c2b431ee0a9bf05ff59ca898e9e232bd12d33282b1889b01b6b72481e692159",
+          "size": 3348108
         },
         "linux/amd64": {
           "url": "https://github.com/4Nest/moviepilot-neo-go-plugins/releases/download/plugins-dist/SeedCleaner-2.0.1-linux-amd64.tar.gz",
-          "sha256": "034f46426fc2232f668270eb322a2ee9c3e672367103dfab136c66e748d97a3a",
-          "size": 3511385
+          "sha256": "8db728998a871bfb859135fb30bc7d6c26b6d13f954add6a1dbc9ffafea95220",
+          "size": 3571649
         },
         "linux/arm/v7": {
           "url": "https://github.com/4Nest/moviepilot-neo-go-plugins/releases/download/plugins-dist/SeedCleaner-2.0.1-linux-armv7.tar.gz",
-          "sha256": "e8e96e38ee5de5b7b3034bc3f51adc99dbe6057adf4e4c743fb7e87b8b91766e",
-          "size": 3393156
+          "sha256": "4b274e444d26816185cf9d3bda4ac0d9a4d5775d747cb9e9b39084c827a9c29d",
+          "size": 3443561
         },
         "linux/arm64": {
           "url": "https://github.com/4Nest/moviepilot-neo-go-plugins/releases/download/plugins-dist/SeedCleaner-2.0.1-linux-arm64.tar.gz",
-          "sha256": "e6682e19bff8767fc6529a0ce81b262c8d45e0242b54766152365b5f1f5af3f9",
-          "size": 3174037
+          "sha256": "6e7956e8c1bf13bc097f0115bef70e3902e0250ecdd3f95687c2c26be588045b",
+          "size": 3222508
         }
       }
     },
@@ -423,23 +425,23 @@
       "artifacts": {
         "darwin/arm64": {
           "url": "https://github.com/4Nest/moviepilot-neo-go-plugins/releases/download/plugins-dist/SmartRename-2.0.2-darwin-arm64.tar.gz",
-          "sha256": "513c4f5648ea7f1b5cb940ea6ba8f2906d867dd6e9545e48994a872294a4aa3f",
-          "size": 3327286
+          "sha256": "3651eac85af59d44591047b86a6af69a5f96b24c9cc580f632aeab4a3b14d38f",
+          "size": 3362483
         },
         "linux/amd64": {
           "url": "https://github.com/4Nest/moviepilot-neo-go-plugins/releases/download/plugins-dist/SmartRename-2.0.2-linux-amd64.tar.gz",
-          "sha256": "6671cbfe8c4db374f8cbaa33b0aa801de040e06e19808af1a800dad3e6aa5f8d",
-          "size": 3550723
+          "sha256": "a6689c0520c2bfc9157f95c1c87acacb2c8ebc7ad6109c5d35569c6d10130a66",
+          "size": 3587907
         },
         "linux/arm/v7": {
           "url": "https://github.com/4Nest/moviepilot-neo-go-plugins/releases/download/plugins-dist/SmartRename-2.0.2-linux-armv7.tar.gz",
-          "sha256": "e96ce1db38504f8457dcd9b998748340a2d199313a9cf40b8c1936500eac322f",
-          "size": 3427842
+          "sha256": "2ece71e78965d7de06c3d4cb03afa4ae356a1e0b4663f5bb25984faa87b6bee4",
+          "size": 3461816
         },
         "linux/arm64": {
           "url": "https://github.com/4Nest/moviepilot-neo-go-plugins/releases/download/plugins-dist/SmartRename-2.0.2-linux-arm64.tar.gz",
-          "sha256": "1b14c16c6d00d3eb268a08bf33f6c8b2ac6257ce05a462348b6355d7cde36bc9",
-          "size": 3209241
+          "sha256": "694e04d8d79bbfd6679eada50cfeca049cf4ce9427d082b8175a649901f1c309",
+          "size": 3241754
         }
       }
     },
@@ -468,23 +470,23 @@
       "artifacts": {
         "darwin/arm64": {
           "url": "https://github.com/4Nest/moviepilot-neo-go-plugins/releases/download/plugins-dist/WeChatForward-2.8.0-darwin-arm64.tar.gz",
-          "sha256": "040347c19a0e5287813a6f730bba2093fc2abfb503d6fa195d04a07fa518ae7b",
-          "size": 3247738
+          "sha256": "5fc594e2c7c2e7f283aa6e6d493ea45e5f442d4e60131c1c09ea0b13db05aea7",
+          "size": 3276046
         },
         "linux/amd64": {
           "url": "https://github.com/4Nest/moviepilot-neo-go-plugins/releases/download/plugins-dist/WeChatForward-2.8.0-linux-amd64.tar.gz",
-          "sha256": "68538688370b88a37dcbf60117036fdc40af38499e47b78c674d768c9a1ae961",
-          "size": 3459536
+          "sha256": "ae30ceb1ddd755a8b74cac9c09a3297f765516ea92ace97caa56b49202ef33b9",
+          "size": 3491184
         },
         "linux/arm/v7": {
           "url": "https://github.com/4Nest/moviepilot-neo-go-plugins/releases/download/plugins-dist/WeChatForward-2.8.0-linux-armv7.tar.gz",
-          "sha256": "12b574634228e065bd4caa27c4659a18b0479b0023f47d6af609c0fcd951ac07",
-          "size": 3343854
+          "sha256": "2a928a808f84f6e9d005ea3ee4c22d933798200005dacb497292127c625966ce",
+          "size": 3375196
         },
         "linux/arm64": {
           "url": "https://github.com/4Nest/moviepilot-neo-go-plugins/releases/download/plugins-dist/WeChatForward-2.8.0-linux-arm64.tar.gz",
-          "sha256": "9eaff665ce0454792afe9ce29b65213eacc4836a0288b924944b78671d958c90",
-          "size": 3130679
+          "sha256": "a239c509e56b4938b48fe6f38b366351a16d2fbe69a06d513e141f46cde32567",
+          "size": 3159050
         }
       }
     }

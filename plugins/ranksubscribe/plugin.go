@@ -42,8 +42,8 @@ func (p *RankSubscribePlugin) Manifest() pluginsdk.Manifest {
 		ID:               "RankSubscribe",
 		StorageNamespace: "RankSubscribe",
 		Name:             "榜单自动订阅助手",
-		Version:          "1.0.0",
-		MinCoreVersion:   "2.0.0",
+		Version:          "1.0.1",
+		MinCoreVersion:   "1.0.16",
 		Description:      "融合豆瓣、猫眼、Bangumi、Mikan、Netflix、AniList 与自定义 RSS 七大影视动漫榜单，提供独立 Cron 调度、防限流、严格季号与全季订阅、两级规则覆写、四重查重与黑名单闭环。",
 		Author:           "4Nest",
 		AuthorURL:        "https://github.com/4Nest",
@@ -66,6 +66,7 @@ func (p *RankSubscribePlugin) Manifest() pluginsdk.Manifest {
 			pluginsdk.PermSubscribeRead,
 			pluginsdk.PermSubscribeWrite,
 			pluginsdk.PermNotifySend,
+			pluginsdk.PermNetFetch,
 			pluginsdk.PermUIESM,
 		},
 		Resources: pluginsdk.ResourcesSpec{MaxMemoryMB: 512},
@@ -631,7 +632,7 @@ func (p *RankSubscribePlugin) handleExportRules(body []byte) (int, any, error) {
 	}
 	return http.StatusOK, RuleShareBundle{
 		SourceID:      req.SourceID,
-		PluginVersion: "1.0.0",
+		PluginVersion: "1.0.1",
 		ExportedAt:    time.Now().Format("2006-01-02 15:04:05"),
 		Rules:         sc.Rules,
 	}, nil

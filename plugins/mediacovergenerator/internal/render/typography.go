@@ -19,15 +19,29 @@ import (
 )
 
 const (
-	textSupersample = 2
-	mainMinScale    = 0.56
+	textSupersample     = 2
+	mainMinScale        = 0.56
+	maxFontCacheEntries = 32
+	maxSubtitleLines    = 6
 )
 
 // ---------------------------------------------------------------- Thread-Safe Parsed Font Cache
 
+type fontCacheKey struct {
+	path    string
+	modTime int64
+	size    int64
+}
+
+type fontCacheEntry struct {
+	font     *opentype.Font
+	lastUsed uint64
+}
+
 var (
-	fontCacheMu sync.RWMutex
-	fontCache   = map[string]*opentype.Font{}
+	fontCacheMu   sync.Mutex
+	fontCache     = map[fontCacheKey]fontCacheEntry{}
+	fontCacheTick uint64
 )
 
 func loadParsedFont(path string) *opentype.Font {
@@ -35,12 +49,25 @@ func loadParsedFont(path string) *opentype.Font {
 	if path == "" {
 		return nil
 	}
-	fontCacheMu.RLock()
-	if f, ok := fontCache[path]; ok {
-		fontCacheMu.RUnlock()
-		return f
+	info, err := os.Stat(path)
+	if err != nil || info.IsDir() {
+		return nil
 	}
-	fontCacheMu.RUnlock()
+	key := fontCacheKey{
+		path:    path,
+		modTime: info.ModTime().UnixNano(),
+		size:    info.Size(),
+	}
+
+	fontCacheMu.Lock()
+	if entry, ok := fontCache[key]; ok {
+		fontCacheTick++
+		entry.lastUsed = fontCacheTick
+		fontCache[key] = entry
+		fontCacheMu.Unlock()
+		return entry.font
+	}
+	fontCacheMu.Unlock()
 
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -50,10 +77,52 @@ func loadParsedFont(path string) *opentype.Font {
 	if err != nil {
 		return nil
 	}
+
 	fontCacheMu.Lock()
-	fontCache[path] = f
+	// Evict any obsolete revisions for the same path.
+	for k := range fontCache {
+		if k.path == path && k != key {
+			delete(fontCache, k)
+		}
+	}
+	// Evict least-recently-used entry if cache is at capacity.
+	for len(fontCache) >= maxFontCacheEntries {
+		var oldestKey fontCacheKey
+		var oldestTick uint64
+		first := true
+		for k, v := range fontCache {
+			if first || v.lastUsed < oldestTick {
+				oldestKey = k
+				oldestTick = v.lastUsed
+				first = false
+			}
+		}
+		delete(fontCache, oldestKey)
+	}
+	fontCacheTick++
+	fontCache[key] = fontCacheEntry{
+		font:     f,
+		lastUsed: fontCacheTick,
+	}
 	fontCacheMu.Unlock()
 	return f
+}
+
+// clampTextLayerDims caps intermediate text layer dimensions to <= 4*canvasW x <= 4*canvasH.
+func clampTextLayerDims(w, h, canvasW, canvasH int) (int, int) {
+	maxW := max(64, canvasW*4)
+	maxH := max(64, canvasH*4)
+	if w < 1 {
+		w = 1
+	} else if w > maxW {
+		w = maxW
+	}
+	if h < 1 {
+		h = 1
+	} else if h > maxH {
+		h = maxH
+	}
+	return w, h
 }
 
 func discoverBundledFont(names ...string) string {
@@ -311,7 +380,7 @@ func (gf *glyphFace) drawLine(dst *image.NRGBA, x, baseline float64, text string
 
 	// Ultimate fallback: render basicfont.Face7x13 into a small RGBA buffer and scale up.
 	scale := math.Max(1.0, gf.size/13.0)
-	bw := max(1, len(runes)*8+4)
+	bw := min(max(1, len(runes)*8+4), max(64, dst.Bounds().Dx()*2))
 	bh := 18
 	tmp := image.NewNRGBA(image.Rect(0, 0, bw, bh))
 	d := &font.Drawer{
@@ -321,8 +390,7 @@ func (gf *glyphFace) drawLine(dst *image.NRGBA, x, baseline float64, text string
 		Dot:  fixed.Point26_6{X: fixed.I(1), Y: fixed.I(13)},
 	}
 	d.DrawString(text)
-	sw := max(1, int(math.Round(float64(bw)*scale)))
-	sh := max(1, int(math.Round(float64(bh)*scale)))
+	sw, sh := clampTextLayerDims(int(math.Round(float64(bw)*scale)), int(math.Round(float64(bh)*scale)), dst.Bounds().Dx(), dst.Bounds().Dy())
 	scaled := scaleNRGBA(tmp, sw, sh, false)
 	compositeOver(dst, scaled, int(math.Round(x)), int(math.Round(baseline-13.0*scale)))
 }
@@ -390,6 +458,9 @@ func wrapSubtitle(gf *glyphFace, text string, tracking, maxW float64) []string {
 	if cur != "" {
 		lines = append(lines, cur)
 	}
+	if len(lines) > maxSubtitleLines {
+		lines = lines[:maxSubtitleLines]
+	}
 	return lines
 }
 
@@ -427,18 +498,20 @@ type titleLayout struct {
 
 func newTitleLayout(mainTitle, subTitle string, fonts fontSet, spec typeSpec, scale, maxWidth float64, part string, sizeFactor float64) *titleLayout {
 	ss := float64(textSupersample)
+	clampedSpacing := clampF(spec.spacing, float64(minTitleSpacing), float64(maxTitleSpacing)*maxTitleScale)
+	clampedLineGap := clampF(spec.subLineGap, float64(minTitleSpacing), float64(maxTitleSpacing)*maxTitleScale)
 	tl := &titleLayout{
 		lineHeight: spec.lineHeight,
-		spacingSS:  math.Max(0, spec.spacing) * scale * ss,
-		lineGapSS:  math.Max(0, spec.subLineGap) * scale * ss,
-		offsetY:    spec.offsetY * scale,
+		spacingSS:  math.Max(0, clampedSpacing) * scale * ss,
+		lineGapSS:  math.Max(0, clampedLineGap) * scale * ss,
+		offsetY:    clampF(spec.offsetY, float64(minFontOffset), float64(maxFontOffset)) * scale,
 		maxWidthSS: math.Max(20.0, maxWidth) * ss,
 	}
 	if part != "sub" {
-		tl.mainText = strings.TrimSpace(mainTitle)
+		tl.mainText = truncateRunes(mainTitle, maxTitleRunes)
 	}
 	if part != "main" {
-		tl.subText = strings.TrimSpace(subTitle)
+		tl.subText = truncateRunes(subTitle, maxTitleRunes)
 	}
 	mainCJK := isCJKText(tl.mainText)
 	if spec.mainUpper && !mainCJK {
@@ -671,6 +744,7 @@ func (tl *titleLayout) measure() {
 
 func (tl *titleLayout) render(w, h int, x, y float64, align string, mainFill, subFill color.NRGBA, shadow *textShadowSpec) *image.NRGBA {
 	ss := textSupersample
+	w, h = clampTextLayerDims(w, h, 1920, 1080)
 	y += tl.offsetY
 	maxFont := tl.mainFace.size
 	if tl.subFace.size > maxFont {
@@ -686,8 +760,9 @@ func (tl *titleLayout) render(w, h int, x, y float64, align string, mainFill, su
 	if right <= left || bottom <= top {
 		return full
 	}
-	rw, rh := right-left, bottom-top
-	hi := image.NewNRGBA(image.Rect(0, 0, rw*ss, rh*ss))
+	rw, rh := clampTextLayerDims(right-left, bottom-top, w, h)
+	hiW, hiH := clampTextLayerDims(rw*ss, rh*ss, w, h)
+	hi := image.NewNRGBA(image.Rect(0, 0, hiW, hiH))
 	xOrigin := (x - float64(left)) * float64(ss)
 	yOrigin := (y - float64(top)) * float64(ss)
 

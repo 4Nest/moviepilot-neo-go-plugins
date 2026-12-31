@@ -2,7 +2,9 @@ package plugin
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 
 	"github.com/4Nest/moviepilot-neo-go/pkg/pluginsdk"
@@ -10,33 +12,84 @@ import (
 	"github.com/4Nest/moviepilot-neo-go-plugins/plugins/mediacovergenerator/internal/render"
 )
 
+func actionError(status int, msg string, data ...any) *pluginsdk.ActionResponse {
+	resp := pluginsdk.APIResponse{
+		Success: false,
+		Message: msg,
+	}
+	if len(data) > 0 {
+		resp.Data = data[0]
+	}
+	return pluginsdk.JSON(status, resp)
+}
+
+func requireActionMethod(req *pluginsdk.ActionRequest, allowed ...string) *pluginsdk.ActionResponse {
+	m := strings.ToUpper(strings.TrimSpace(req.Method))
+	if m == "" {
+		return nil
+	}
+	for _, a := range allowed {
+		if m == a {
+			return nil
+		}
+	}
+	return actionError(http.StatusMethodNotAllowed, fmt.Sprintf("不支持的 HTTP 方法 %s（仅支持 %s）", m, strings.Join(allowed, "/")))
+}
+
 // HandleAction handles /action/* endpoints including dashboard widget, long actions, and MCP tools.
 func (p *Plugin) HandleAction(ctx context.Context, req *pluginsdk.ActionRequest) *pluginsdk.ActionResponse {
 	if req == nil {
-		return pluginsdk.Fail("empty action request")
+		return actionError(http.StatusBadRequest, "empty action request")
 	}
 	action := "/" + strings.TrimPrefix(strings.TrimSpace(req.Action), "/")
 	switch action {
 	case "/dashboard":
+		if errResp := requireActionMethod(req, http.MethodGet, http.MethodHead); errResp != nil {
+			return errResp
+		}
 		return p.handleActionDashboard(ctx)
 	case "/generate":
+		if errResp := requireActionMethod(req, http.MethodPost); errResp != nil {
+			return errResp
+		}
 		return p.handleActionGenerate(ctx, req)
 	case "/rotate":
+		if errResp := requireActionMethod(req, http.MethodPost); errResp != nil {
+			return errResp
+		}
 		return p.handleActionRotate(ctx, req)
 	case "/mcp/mcg_get_status":
+		if errResp := requireActionMethod(req, http.MethodGet, http.MethodPost); errResp != nil {
+			return errResp
+		}
 		return p.handleMCPGetStatus(ctx, req)
 	case "/mcp/mcg_set_style":
+		if errResp := requireActionMethod(req, http.MethodPost); errResp != nil {
+			return errResp
+		}
 		return p.handleMCPSetStyle(ctx, req)
 	case "/mcp/mcg_generate_cover":
+		if errResp := requireActionMethod(req, http.MethodPost); errResp != nil {
+			return errResp
+		}
 		return p.handleMCPGenerateCover(ctx, req)
 	case "/mcp/mcg_manage_history":
+		if errResp := requireActionMethod(req, http.MethodPost); errResp != nil {
+			return errResp
+		}
 		return p.handleMCPManageHistory(ctx, req)
 	case "/mcp/mcg_update_config":
+		if errResp := requireActionMethod(req, http.MethodPost); errResp != nil {
+			return errResp
+		}
 		return p.handleMCPUpdateConfig(ctx, req)
 	case "/mcp/mcg_maintain":
+		if errResp := requireActionMethod(req, http.MethodPost); errResp != nil {
+			return errResp
+		}
 		return p.handleMCPMaintain(ctx, req)
 	default:
-		return pluginsdk.Fail("未知动作路径: " + action)
+		return actionError(http.StatusNotFound, "未知动作路径: "+action)
 	}
 }
 
@@ -91,6 +144,7 @@ func (p *Plugin) handleActionDashboard(ctx context.Context) *pluginsdk.ActionRes
 		"encoder_summary":     encoderSummary,
 		"cache_summary":       cacheSummary,
 		"last_updated":        lastUpdated,
+		"discovery_error":     state.DiscoveryError,
 	})
 }
 
@@ -100,16 +154,24 @@ func (p *Plugin) handleActionGenerate(ctx context.Context, req *pluginsdk.Action
 		Force       bool     `json:"force"`
 		Async       bool     `json:"async"`
 	}
-	_ = req.DecodeJSON(&body)
+	if err := decodeStrictJSONBytes(req.Body, &body, true); err != nil {
+		return actionError(http.StatusBadRequest, "参数格式无效: "+err.Error())
+	}
 	if body.Async {
 		st, err := p.StartGenerateJob("action:generate", body.LibraryKeys, body.Force)
 		if err != nil {
+			if errors.Is(err, errJobBusy) {
+				return actionError(http.StatusConflict, err.Error(), st)
+			}
 			return pluginsdk.Fail(err.Error(), st)
 		}
 		return pluginsdk.OK(st, "已启动封面生成任务")
 	}
 	st, err := p.RunGenerateSync(ctx, "action:generate", body.LibraryKeys, body.Force)
 	if err != nil {
+		if errors.Is(err, errJobBusy) {
+			return actionError(http.StatusConflict, err.Error(), st)
+		}
 		return pluginsdk.Fail(err.Error(), st)
 	}
 	return pluginsdk.OK(st, st.Message)
@@ -121,13 +183,18 @@ func (p *Plugin) handleActionRotate(ctx context.Context, req *pluginsdk.ActionRe
 		RotateStyles []int    `json:"rotate_styles"`
 		Generate     *bool    `json:"generate"`
 	}
-	_ = req.DecodeJSON(&body)
+	if err := decodeStrictJSONBytes(req.Body, &body, true); err != nil {
+		return actionError(http.StatusBadRequest, "参数格式无效: "+err.Error())
+	}
 	gen := true
 	if body.Generate != nil {
 		gen = *body.Generate
 	}
 	rotated, st, err := p.RotateStyles(ctx, body.LibraryKeys, body.RotateStyles, gen)
 	if err != nil {
+		if errors.Is(err, errJobBusy) {
+			return actionError(http.StatusConflict, err.Error(), map[string]any{"rotated": rotated, "task": st})
+		}
 		return pluginsdk.Fail(err.Error(), map[string]any{"rotated": rotated, "task": st})
 	}
 	return pluginsdk.OK(map[string]any{"rotated": rotated, "task": st}, fmt.Sprintf("已轮换 %d 个媒体库风格", len(rotated)))
@@ -137,7 +204,9 @@ func (p *Plugin) handleMCPGetStatus(ctx context.Context, req *pluginsdk.ActionRe
 	var body struct {
 		IncludeHistory bool `json:"include_history"`
 	}
-	_ = req.DecodeJSON(&body)
+	if err := decodeStrictJSONBytes(req.Body, &body, true); err != nil {
+		return actionError(http.StatusBadRequest, "参数格式无效: "+err.Error())
+	}
 	return pluginsdk.OK(p.buildStatePayload(ctx, body.IncludeHistory))
 }
 
@@ -148,54 +217,64 @@ func (p *Plugin) handleMCPSetStyle(ctx context.Context, req *pluginsdk.ActionReq
 		LibraryKey string `json:"library_key"`
 		Clear      bool   `json:"clear"`
 	}
-	if err := req.DecodeJSON(&body); err != nil {
-		return pluginsdk.Fail("参数格式无效: " + err.Error())
+	if err := decodeStrictJSONBytes(req.Body, &body, false); err != nil {
+		return actionError(http.StatusBadRequest, "参数格式无效: "+err.Error())
 	}
-	cfg := p.getConfig()
-	libKey := p.resolveLibraryKeyByNameOrKey(ctx, body.LibraryKey)
+	libKey, err := p.resolveLibraryKeyByNameOrKey(ctx, body.LibraryKey)
+	if err != nil {
+		return actionError(http.StatusBadRequest, err.Error())
+	}
 
 	if body.Clear && libKey != "" {
-		if ov, ok := cfg.LibraryOverrides[libKey]; ok {
-			ov.StyleID = ""
-			ov.Normalize()
-			cfg.LibraryOverrides[libKey] = ov
-		}
-		if err := p.saveConfig(ctx, cfg); err != nil {
+		cfg, err := p.mutateConfig(ctx, func(c *config.Config) error {
+			if ov, ok := c.LibraryOverrides[libKey]; ok {
+				ov.StyleID = ""
+				ov.Normalize()
+				c.LibraryOverrides[libKey] = ov
+			}
+			return nil
+		})
+		if err != nil {
 			return pluginsdk.Fail(err.Error())
 		}
 		return pluginsdk.OK(cfg, "已清除自定义风格并恢复全局默认")
 	}
 
-	defAnim := cfg.CoverStyleVariant == "animated"
-	if body.Animated != nil {
-		defAnim = *body.Animated
-	}
-	normStyle, baseID, anim, ok := config.ParseStyleID(body.StyleID, defAnim)
-	if !ok {
-		return pluginsdk.Fail("无效的 style_id（支持 animated_1..16 / static_1..16 / 1..16）")
-	}
-	if body.Animated != nil {
-		anim = *body.Animated
-		normStyle = render.NormalizeStyleID(baseID, anim)
-	}
-	if libKey == "" {
-		cfg.CoverStyle = normStyle
-		cfg.CoverStyleBase = baseID
-		if anim {
-			cfg.CoverStyleVariant = "animated"
-		} else {
-			cfg.CoverStyleVariant = "static"
+	var appliedStyle string
+	_, err = p.mutateConfig(ctx, func(c *config.Config) error {
+		defAnim := c.CoverStyleVariant == "animated"
+		if body.Animated != nil {
+			defAnim = *body.Animated
 		}
-	} else {
-		ov := cfg.LibraryOverrides[libKey]
-		ov.StyleID = normStyle
-		ov.Normalize()
-		cfg.LibraryOverrides[libKey] = ov
+		normStyle, baseID, anim, ok := config.ParseStyleID(body.StyleID, defAnim)
+		if !ok {
+			return errors.New("无效的 style_id（支持 animated_1..16 / static_1..16 / 1..16）")
+		}
+		if body.Animated != nil {
+			anim = *body.Animated
+			normStyle = render.NormalizeStyleID(baseID, anim)
+		}
+		appliedStyle = normStyle
+		if libKey == "" {
+			c.CoverStyle = normStyle
+			c.CoverStyleBase = baseID
+			if anim {
+				c.CoverStyleVariant = "animated"
+			} else {
+				c.CoverStyleVariant = "static"
+			}
+		} else {
+			ov := c.LibraryOverrides[libKey]
+			ov.StyleID = normStyle
+			ov.Normalize()
+			c.LibraryOverrides[libKey] = ov
+		}
+		return nil
+	})
+	if err != nil {
+		return actionError(http.StatusBadRequest, err.Error())
 	}
-	if err := p.saveConfig(ctx, cfg); err != nil {
-		return pluginsdk.Fail(err.Error())
-	}
-	return pluginsdk.OK(map[string]any{"style_id": normStyle, "library_key": libKey}, "风格设置成功")
+	return pluginsdk.OK(map[string]any{"style_id": appliedStyle, "library_key": libKey}, "风格设置成功")
 }
 
 func (p *Plugin) handleMCPGenerateCover(ctx context.Context, req *pluginsdk.ActionRequest) *pluginsdk.ActionResponse {
@@ -204,16 +283,24 @@ func (p *Plugin) handleMCPGenerateCover(ctx context.Context, req *pluginsdk.Acti
 		Force       bool     `json:"force"`
 		Wait        bool     `json:"wait"`
 	}
-	_ = req.DecodeJSON(&body)
+	if err := decodeStrictJSONBytes(req.Body, &body, true); err != nil {
+		return actionError(http.StatusBadRequest, "参数格式无效: "+err.Error())
+	}
 	if body.Wait {
 		st, err := p.RunGenerateSync(ctx, "mcp:generate", body.LibraryKeys, body.Force)
 		if err != nil {
+			if errors.Is(err, errJobBusy) {
+				return actionError(http.StatusConflict, err.Error(), st)
+			}
 			return pluginsdk.Fail(err.Error(), st)
 		}
 		return pluginsdk.OK(st, st.Message)
 	}
 	st, err := p.StartGenerateJob("mcp:generate", body.LibraryKeys, body.Force)
 	if err != nil {
+		if errors.Is(err, errJobBusy) {
+			return actionError(http.StatusConflict, err.Error(), st)
+		}
 		return pluginsdk.Fail(err.Error(), st)
 	}
 	return pluginsdk.OK(st, "已异步启动封面生成任务")
@@ -226,36 +313,57 @@ func (p *Plugin) handleMCPManageHistory(ctx context.Context, req *pluginsdk.Acti
 		LibraryKey string `json:"library_key"`
 		Scope      string `json:"scope"`
 	}
-	if err := req.DecodeJSON(&body); err != nil {
-		return pluginsdk.Fail("参数格式无效: " + err.Error())
+	if err := decodeStrictJSONBytes(req.Body, &body, false); err != nil {
+		return actionError(http.StatusBadRequest, "参数格式无效: "+err.Error())
 	}
 	svc := p.getMediaService()
-	libKey := p.resolveLibraryKeyByNameOrKey(ctx, body.LibraryKey)
+	libKey, err := p.resolveLibraryKeyByNameOrKey(ctx, body.LibraryKey)
+	if err != nil {
+		return actionError(http.StatusBadRequest, err.Error())
+	}
 
 	switch strings.ToLower(strings.TrimSpace(body.Operation)) {
 	case "list":
 		return pluginsdk.OK(svc.Storage().ListHistory(libKey, p.getConfig().CoversPageHistoryLimit))
 	case "apply":
+		if strings.TrimSpace(body.File) == "" {
+			return actionError(http.StatusBadRequest, "file 不能为空")
+		}
 		if err := p.ApplySavedCover(ctx, body.File, "", "", libKey); err != nil {
+			if errors.Is(err, errInvalidTargetLibrary) {
+				return actionError(http.StatusBadRequest, err.Error())
+			}
 			return pluginsdk.Fail(err.Error())
 		}
 		return pluginsdk.OK(map[string]any{"file": body.File}, "已重新应用历史封面")
 	case "delete":
+		if strings.TrimSpace(body.File) == "" {
+			return actionError(http.StatusBadRequest, "file 不能为空")
+		}
 		if err := svc.Storage().DeleteSavedCover(body.File); err != nil {
 			return pluginsdk.Fail(err.Error())
 		}
+		p.clearDeletedCoverFromStatus(body.File)
 		return pluginsdk.OK(map[string]any{"deleted": body.File}, "历史封面已删除")
 	case "clean":
-		removed, err := svc.Storage().CleanCache(body.Scope, libKey)
+		scope, err := validateCleanCacheScope(body.Scope)
+		if err != nil {
+			return actionError(http.StatusBadRequest, err.Error())
+		}
+		removed, err := svc.Storage().CleanCache(scope, libKey)
 		if err != nil {
 			return pluginsdk.Fail(err.Error())
 		}
+		if scope == "history" || scope == "all" {
+			p.clearLibraryStatusFiles(libKey)
+		}
 		return pluginsdk.OK(map[string]any{
 			"removed": removed,
+			"scope":   scope,
 			"cache":   svc.Storage().Stats(p.getConfig().MaxCacheMB, svc.Fonts()),
 		}, fmt.Sprintf("已清理 %d 个文件", removed))
 	default:
-		return pluginsdk.Fail("不支持的 operation（支持 list/apply/delete/clean）")
+		return actionError(http.StatusBadRequest, "不支持的 operation（支持 list/apply/delete/clean）")
 	}
 }
 
@@ -263,22 +371,25 @@ func (p *Plugin) handleMCPUpdateConfig(ctx context.Context, req *pluginsdk.Actio
 	var body struct {
 		Patch map[string]any `json:"patch"`
 	}
-	if err := req.DecodeJSON(&body); err != nil {
-		return pluginsdk.Fail("参数格式无效: " + err.Error())
+	if err := decodeStrictJSONBytes(req.Body, &body, false); err != nil {
+		return actionError(http.StatusBadRequest, "参数格式无效: "+err.Error())
 	}
 	if len(body.Patch) == 0 {
 		m, err := decodeJSONMap(req.Body)
-		if err != nil {
-			return pluginsdk.Fail("patch 不能为空")
+		if err != nil || len(m) == 0 {
+			return actionError(http.StatusBadRequest, "patch 不能为空")
+		}
+		delete(m, "patch")
+		if len(m) == 0 {
+			return actionError(http.StatusBadRequest, "patch 不能为空")
 		}
 		body.Patch = m
 	}
-	cfg := p.getConfig()
-	if err := cfg.ApplyPatch(body.Patch); err != nil {
-		return pluginsdk.Fail("配置无效: " + err.Error())
-	}
-	if err := p.saveConfig(ctx, cfg); err != nil {
-		return pluginsdk.Fail(err.Error())
+	cfg, err := p.mutateConfig(ctx, func(c *config.Config) error {
+		return c.ApplyPatch(body.Patch)
+	})
+	if err != nil {
+		return actionError(http.StatusBadRequest, "配置无效: "+err.Error())
 	}
 	return pluginsdk.OK(cfg, "配置已更新")
 }
@@ -289,19 +400,25 @@ func (p *Plugin) handleMCPMaintain(ctx context.Context, req *pluginsdk.ActionReq
 		Animated  *bool  `json:"animated"`
 		Generate  bool   `json:"generate"`
 	}
-	if err := req.DecodeJSON(&body); err != nil {
-		return pluginsdk.Fail("参数格式无效: " + err.Error())
+	if err := decodeStrictJSONBytes(req.Body, &body, false); err != nil {
+		return actionError(http.StatusBadRequest, "参数格式无效: "+err.Error())
 	}
 	switch strings.ToLower(strings.TrimSpace(body.Operation)) {
 	case "assign_styles":
 		cfg, st, err := p.AssignStylesSequential(ctx, body.Animated, nil, body.Generate)
 		if err != nil {
+			if errors.Is(err, errJobBusy) {
+				return actionError(http.StatusConflict, err.Error(), map[string]any{"config": cfg, "task": st})
+			}
 			return pluginsdk.Fail(err.Error(), map[string]any{"config": cfg, "task": st})
 		}
 		return pluginsdk.OK(map[string]any{"config": cfg, "task": st}, "已顺序分配 01-16 风格")
 	case "rotate_styles":
 		rotated, st, err := p.RotateStyles(ctx, nil, nil, body.Generate)
 		if err != nil {
+			if errors.Is(err, errJobBusy) {
+				return actionError(http.StatusConflict, err.Error(), map[string]any{"rotated": rotated, "task": st})
+			}
 			return pluginsdk.Fail(err.Error(), map[string]any{"rotated": rotated, "task": st})
 		}
 		return pluginsdk.OK(map[string]any{"rotated": rotated, "task": st}, "已完成风格轮换")
@@ -310,30 +427,44 @@ func (p *Plugin) handleMCPMaintain(ctx context.Context, req *pluginsdk.ActionReq
 	case "export_preset":
 		return pluginsdk.OK(p.getConfig().ExportPreset())
 	default:
-		return pluginsdk.Fail("不支持的 operation（支持 assign_styles/rotate_styles/stop_task/export_preset）")
+		return actionError(http.StatusBadRequest, "不支持的 operation（支持 assign_styles/rotate_styles/stop_task/export_preset）")
 	}
 }
 
-func (p *Plugin) resolveLibraryKeyByNameOrKey(ctx context.Context, raw string) string {
+// resolveLibraryKeyByNameOrKey strictly resolves an explicit library key/name/ID.
+// When raw is empty, returns ("", nil). When raw is non-empty and cannot be matched, returns an error
+// rather than silently passing through an invalid target.
+func (p *Plugin) resolveLibraryKeyByNameOrKey(ctx context.Context, raw string) (string, error) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
-		return ""
-	}
-	if _, _, ok := config.ParseLibraryKey(s); ok {
-		return s
+		return "", nil
 	}
 	svc := p.getMediaService()
 	if svc == nil {
-		return s
+		if _, _, ok := config.ParseLibraryKey(s); ok {
+			return s, nil
+		}
+		return "", fmt.Errorf("%w: 媒体服务未就绪，无法解析目标媒体库 %q", errInvalidTargetLibrary, s)
 	}
 	_, libs, err := svc.DiscoverServersAndLibraries(ctx, nil, nil)
 	if err != nil {
-		return s
+		if _, _, ok := config.ParseLibraryKey(s); ok {
+			return s, nil
+		}
+		return "", fmt.Errorf("%w: 无法验证目标媒体库 %q（媒体库发现失败: %v）", errInvalidTargetLibrary, s, err)
+	}
+	if _, _, ok := config.ParseLibraryKey(s); ok {
+		for _, lib := range libs {
+			if lib.Key == s {
+				return lib.Key, nil
+			}
+		}
+		return "", fmt.Errorf("%w: 目标媒体库不存在或不可用: %s", errInvalidTargetLibrary, s)
 	}
 	for _, lib := range libs {
 		if strings.EqualFold(lib.Name, s) || lib.LibraryID == s {
-			return lib.Key
+			return lib.Key, nil
 		}
 	}
-	return s
+	return "", fmt.Errorf("%w: 未找到目标媒体库: %s", errInvalidTargetLibrary, s)
 }

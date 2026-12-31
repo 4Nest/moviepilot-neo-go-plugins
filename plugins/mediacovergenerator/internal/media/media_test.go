@@ -3,6 +3,10 @@ package media
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"hash/crc32"
 	"image"
 	"image/color"
 	"image/jpeg"
@@ -11,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sync"
 	"testing"
 
 	"github.com/4Nest/moviepilot-neo-go/pkg/pluginsdk"
@@ -170,10 +175,31 @@ func TestStorageHistoryMaterialsAndRecentPicks(t *testing.T) {
 		t.Fatalf("unexpected penalties: %+v", pens)
 	}
 
-	// Clean cache.
-	removed, err := st.CleanCache("all", "")
-	if err != nil || removed < 3 {
-		t.Fatalf("CleanCache unexpected: removed=%d err=%v", removed, err)
+	// CleanCache("all") clears history + recent picks ONLY (preserves uploaded original materials!).
+	st.RecordPicks("emby::2", []string{"otherItem"})
+	removed, err := st.CleanCache("all", "emby::1")
+	if err != nil || removed != 2 {
+		t.Fatalf("CleanCache(all, emby::1) unexpected: removed=%d err=%v", removed, err)
+	}
+	if st.MaterialCount("emby::1") != 1 {
+		t.Fatalf("CleanCache(all) must NOT delete uploaded materials, got count=%d", st.MaterialCount("emby::1"))
+	}
+	if len(st.RecentPenalties("emby::1")) != 0 {
+		t.Fatalf("expected emby::1 recent picks cleared")
+	}
+	if len(st.RecentPenalties("emby::2")) == 0 {
+		t.Fatalf("expected emby::2 recent picks preserved when cleaning emby::1")
+	}
+
+	// CleanCache("materials") explicitly removes uploaded materials.
+	removedMat, err := st.CleanCache("materials", "emby::1")
+	if err != nil || removedMat != 1 || st.MaterialCount("emby::1") != 0 {
+		t.Fatalf("CleanCache(materials) unexpected: removed=%d count=%d err=%v", removedMat, st.MaterialCount("emby::1"), err)
+	}
+
+	// Unknown scope must return an error.
+	if _, err := st.CleanCache("bogus", ""); err == nil {
+		t.Fatalf("expected error for invalid CleanCache scope")
 	}
 }
 
@@ -326,4 +352,283 @@ func TestDualAspectFetchesAlternateImages(t *testing.T) {
 	if len(mat.Images) != 2 || len(mat.AltImages) != 2 {
 		t.Fatalf("expected 2 primary and 2 alt images for dual aspect (styles 04 & 16), got %d / %d", len(mat.Images), len(mat.AltImages))
 	}
+}
+
+// makeMinimalPNGHeader crafts a valid PNG signature + IHDR chunk declaring w x h
+// without allocating an actual w x h pixel buffer in memory (simulating an image bomb).
+func makeMinimalPNGHeader(w, h uint32) []byte {
+	var buf bytes.Buffer
+	buf.Write([]byte{0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A})
+	var ihdr [13]byte
+	binary.BigEndian.PutUint32(ihdr[0:4], w)
+	binary.BigEndian.PutUint32(ihdr[4:8], h)
+	ihdr[8] = 8 // bit depth
+	ihdr[9] = 6 // RGBA
+	var lenBuf [4]byte
+	binary.BigEndian.PutUint32(lenBuf[:], uint32(len(ihdr)))
+	buf.Write(lenBuf[:])
+	buf.WriteString("IHDR")
+	buf.Write(ihdr[:])
+	crc := crc32.NewIEEE()
+	_, _ = crc.Write([]byte("IHDR"))
+	_, _ = crc.Write(ihdr[:])
+	var crcBuf [4]byte
+	binary.BigEndian.PutUint32(crcBuf[:], crc.Sum32())
+	buf.Write(crcBuf[:])
+	return buf.Bytes()
+}
+
+func TestImageBombRejectionAndPixelBudget(t *testing.T) {
+	// 16000x16000 PNG bomb must be rejected by DecodeConfig preflight before allocating pixels.
+	bomb := makeMinimalPNGHeader(16000, 16000)
+	if _, err := DecodeImage(bomb); !errors.Is(err, ErrImageTooLarge) {
+		t.Fatalf("expected ErrImageTooLarge for 16000x16000 PNG bomb, got %v", err)
+	}
+	// 6000x6000 = 36M pixels (> 24M limit even though dim <= 8192) must also be rejected.
+	bigPixels := makeMinimalPNGHeader(6000, 6000)
+	if _, err := DecodeImage(bigPixels); !errors.Is(err, ErrImageTooLarge) {
+		t.Fatalf("expected ErrImageTooLarge for 6000x6000 pixel count, got %v", err)
+	}
+
+	// SaveMaterial must reject image bombs too.
+	st := NewStorage(t.TempDir())
+	if _, _, err := st.SaveMaterial("emby::1", "bomb.png", bomb); err == nil {
+		t.Fatal("expected SaveMaterial to reject PNG bomb")
+	}
+
+	// Aggregate PixelBudget stops accepting images once exhausted.
+	jpg := makeTestJPEG(200, 200, true) // 40,000 pixels
+	pb := NewPixelBudget(90_000)
+	if _, err := pb.DecodeBounded(jpg, DefaultMaxImagePixels, DefaultMaxImageDim, 200); err != nil {
+		t.Fatalf("1st decode should fit budget: %v", err)
+	}
+	if _, err := pb.DecodeBounded(jpg, DefaultMaxImagePixels, DefaultMaxImageDim, 200); err != nil {
+		t.Fatalf("2nd decode should fit budget: %v", err)
+	}
+	if _, err := pb.DecodeBounded(jpg, DefaultMaxImagePixels, DefaultMaxImageDim, 200); !errors.Is(err, ErrImageTooLarge) {
+		t.Fatalf("3rd decode should exceed aggregate budget, got %v", err)
+	}
+}
+
+func TestFetchLibraryMaterialsErrorsWhenZeroImages(t *testing.T) {
+	lib := DiscoveredLibrary{Key: "emby1::lib1", ServerID: "emby1", LibraryID: "lib1", Name: "空库"}
+
+	// Case 1: empty library
+	mhEmpty := &mockHost{items: map[string][]pluginsdk.MediaServerLibraryItem{"lib1": {}}}
+	svcEmpty := NewService(mhEmpty, NewStorage(t.TempDir()), nil)
+	if _, err := svcEmpty.FetchLibraryMaterials(context.Background(), MaterialRequest{Library: lib, Slots: 4}); err == nil {
+		t.Fatal("expected error for empty library")
+	}
+
+	// Case 2: items exist but image decoding fails for all candidates
+	mhBadImg := &mockHost{
+		items: map[string][]pluginsdk.MediaServerLibraryItem{
+			"lib1": {{ID: "bad1", Name: "Corrupt", HasPrimary: true}},
+		},
+		images: map[string][]byte{
+			"bad1:Primary": []byte("corrupt-not-an-image"),
+		},
+	}
+	svcBad := NewService(mhBadImg, NewStorage(t.TempDir()), nil)
+	if _, err := svcBad.FetchLibraryMaterials(context.Background(), MaterialRequest{Library: lib, Slots: 4}); err == nil {
+		t.Fatal("expected error when all candidate image decodes fail")
+	}
+}
+
+func TestDualAspectPreservesNilAltSlots(t *testing.T) {
+	jpgPoster := makeTestJPEG(400, 600, true)
+	jpgWide := makeTestJPEG(640, 360, true)
+	lib := DiscoveredLibrary{Key: "emby1::lib1", ServerID: "emby1", LibraryID: "lib1", Name: "电影"}
+
+	// m1 is pinned (always selected first) and has NO Backdrop; m2 has both Primary and Backdrop.
+	mh := &mockHost{
+		items: map[string][]pluginsdk.MediaServerLibraryItem{
+			"lib1": {
+				{ID: "m1", Name: "NoBackdrop", HasPrimary: true},
+				{ID: "m2", Name: "HasBoth", HasPrimary: true, BackdropCount: 1, BackdropTag: "b2"},
+			},
+		},
+		images: map[string][]byte{
+			"m1:Primary":  jpgPoster,
+			"m2:Primary":  jpgPoster,
+			"m2:Backdrop": jpgWide,
+		},
+	}
+	svc := NewService(mh, NewStorage(t.TempDir()), nil)
+	mat, err := svc.FetchLibraryMaterials(context.Background(), MaterialRequest{
+		Library:       lib,
+		DesiredAspect: "dual",
+		Slots:         2,
+		Override: config.LibraryOverride{
+			PinnedItems: []config.ItemRef{{ID: "m1", Name: "NoBackdrop"}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("FetchLibraryMaterials failed: %v", err)
+	}
+	if len(mat.Images) != 2 || len(mat.AltImages) != 2 {
+		t.Fatalf("expected aligned slices len=2, got images=%d alt=%d", len(mat.Images), len(mat.AltImages))
+	}
+	if mat.ItemIDs[0] != "m1" || mat.ItemIDs[1] != "m2" {
+		t.Fatalf("unexpected item ordering: %v", mat.ItemIDs)
+	}
+	if mat.AltImages[0] != nil {
+		t.Fatalf("expected nil alt slot for item m1 lacking backdrop")
+	}
+	if mat.AltImages[1] == nil {
+		t.Fatalf("expected non-nil alt slot for item m2 with backdrop")
+	}
+}
+
+type pagedMockHost struct {
+	mockHost
+	mu          sync.Mutex
+	allItems    []pluginsdk.MediaServerLibraryItem
+	seenQueries []pluginsdk.MediaServerLibraryItemsQuery
+}
+
+func (p *pagedMockHost) ListMediaServerLibraryItems(ctx context.Context, server, libraryID string, q pluginsdk.MediaServerLibraryItemsQuery) (*pluginsdk.MediaServerLibraryItemsResponse, error) {
+	p.mu.Lock()
+	p.seenQueries = append(p.seenQueries, q)
+	p.mu.Unlock()
+
+	total := len(p.allItems)
+	start := q.Start
+	if start < 0 {
+		start = 0
+	}
+	if start >= total {
+		return &pluginsdk.MediaServerLibraryItemsResponse{LibraryID: libraryID, Total: total, SortBy: q.SortBy, Items: []pluginsdk.MediaServerLibraryItem{}}, nil
+	}
+	end := start + q.Limit
+	if end > total {
+		end = total
+	}
+	return &pluginsdk.MediaServerLibraryItemsResponse{
+		LibraryID: libraryID,
+		Total:     total,
+		SortBy:    q.SortBy,
+		Items:     p.allItems[start:end],
+	}, nil
+}
+
+func TestMultiPageSearchLibraryItems(t *testing.T) {
+	items := make([]pluginsdk.MediaServerLibraryItem, 450)
+	for i := range items {
+		name := fmt.Sprintf("Movie %03d", i)
+		if i == 10 || i == 250 || i == 440 {
+			name = fmt.Sprintf("Interstellar Part %03d", i)
+		}
+		items[i] = pluginsdk.MediaServerLibraryItem{ID: fmt.Sprintf("id-%03d", i), Name: name}
+	}
+	pm := &pagedMockHost{allItems: items}
+	svc := NewService(pm, NewStorage(t.TempDir()), nil)
+
+	resp, err := svc.ListLibraryItems(context.Background(), "emby1", "lib1", "movies", "Random", "interstellar", 1, 2)
+	if err != nil {
+		t.Fatalf("ListLibraryItems search failed: %v", err)
+	}
+	if resp.Total != 3 {
+		t.Fatalf("expected 3 matches across all 3 pages, got total=%d", resp.Total)
+	}
+	if len(resp.Items) != 2 || resp.Items[0].ID != "id-250" || resp.Items[1].ID != "id-440" {
+		t.Fatalf("unexpected paged search slice: %+v", resp.Items)
+	}
+	if len(pm.seenQueries) != 3 {
+		t.Fatalf("expected 3 page fetches for 450 items, got %d", len(pm.seenQueries))
+	}
+	for _, q := range pm.seenQueries {
+		if q.SortBy == "Random" {
+			t.Fatalf("search pagination must not use Random sort")
+		}
+	}
+}
+
+func TestAggregateQuotaIncludesMaterialsAndFonts(t *testing.T) {
+	_, file, _, _ := runtime.Caller(0)
+	pluginDir := filepath.Clean(filepath.Join(filepath.Dir(file), "..", ".."))
+	dataDir := t.TempDir()
+	st := NewStorage(dataDir)
+	fm := NewFontManager(pluginDir, dataDir)
+	svc := NewService(nil, st, fm)
+	svc.SetMaxCacheMB(1) // 1 MiB strict aggregate cap
+
+	// Create a ~450 KiB valid JPEG by encoding noise-like pattern.
+	bigJPG := makeTestJPEG(1200, 900, true)
+	if len(bigJPG) < 100_000 {
+		t.Fatalf("test JPEG unexpectedly small: %d bytes", len(bigJPG))
+	}
+
+	// Fill with materials until close to 1 MiB; subsequent upload must fail cleanly.
+	var uploaded int
+	var quotaErr error
+	for i := 0; i < 20; i++ {
+		_, _, err := st.SaveMaterial("emby::1", fmt.Sprintf("m%d.jpg", i), bigJPG)
+		if err != nil {
+			quotaErr = err
+			break
+		}
+		uploaded++
+	}
+	if quotaErr == nil || uploaded == 0 {
+		t.Fatalf("expected material uploads to hit 1 MiB quota after some uploads, uploaded=%d err=%v", uploaded, quotaErr)
+	}
+
+	// Uploading a ~2.5 MiB font (smiley.ttf) must also be rejected under 1 MiB quota.
+	fontBytes, err := os.ReadFile(filepath.Join(pluginDir, "assets", "fonts", "smiley.ttf"))
+	if err != nil {
+		t.Fatalf("read smiley.ttf: %v", err)
+	}
+	if _, err := fm.SaveUploadedFont("smiley_copy.ttf", fontBytes); err == nil {
+		t.Fatal("expected SaveUploadedFont to reject upload exceeding 1 MiB aggregate quota")
+	}
+}
+
+func TestServiceSetHostRaceSafe(t *testing.T) {
+	jpg := makeTestJPEG(320, 480, true)
+	makeHost := func() *mockHost {
+		return &mockHost{
+			servers: []pluginsdk.MediaServerSummary{
+				{ID: "emby1", Name: "Emby", Type: "emby", Enabled: true},
+			},
+			libraries: map[string][]pluginsdk.MediaServerLibrary{
+				"emby1": {{ID: "lib1", Name: "电影", CollectionType: "movies"}},
+			},
+			items: map[string][]pluginsdk.MediaServerLibraryItem{
+				"lib1": {{ID: "m1", Name: "Film", HasPrimary: true}},
+			},
+			images: map[string][]byte{
+				"m1:Primary": jpg,
+			},
+		}
+	}
+	svc := NewService(makeHost(), NewStorage(t.TempDir()), nil)
+	lib := DiscoveredLibrary{Key: "emby1::lib1", ServerID: "emby1", LibraryID: "lib1", Name: "电影"}
+
+	var wg sync.WaitGroup
+	// Writer goroutine repeatedly hot-reloading host.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 60; i++ {
+			svc.SetHost(makeHost())
+		}
+	}()
+	// Concurrent readers exercising discovery, item list, and material fetch.
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 15; i++ {
+				_, _, _ = svc.DiscoverServersAndLibraries(context.Background(), nil, nil)
+				_, _ = svc.ListLibraryItems(context.Background(), "emby1", "lib1", "movies", "Random", "", 0, 10)
+				_, _ = svc.FetchLibraryMaterials(context.Background(), MaterialRequest{
+					Library:       lib,
+					DesiredAspect: "poster",
+					Slots:         1,
+				})
+			}
+		}()
+	}
+	wg.Wait()
 }

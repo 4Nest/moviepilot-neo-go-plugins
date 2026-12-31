@@ -1912,13 +1912,15 @@ type verticalTitleSpec struct {
 	step      float64
 	gap       float64
 	height    float64
+	boundW    int
+	boundH    int
 	fonts     fontSet
 }
 
 func newVerticalTitleSpec(title, subtitle string, fonts fontSet, spec typeSpec, scale, maxW, maxH float64) verticalTitleSpec {
-	cleanedMain := strings.Join(strings.Fields(title), "")
+	cleanedMain := strings.Join(strings.Fields(truncateRunes(title, maxTitleRunes)), "")
 	runes := []rune(cleanedMain)
-	sub := strings.ToUpper(strings.Join(strings.Fields(subtitle), " "))
+	sub := strings.ToUpper(strings.Join(strings.Fields(truncateRunes(subtitle, maxTitleRunes)), " "))
 
 	baseSize := math.Max(10.0, spec.mainSize*scale)
 	size := baseSize
@@ -1973,6 +1975,8 @@ func newVerticalTitleSpec(title, subtitle string, fonts fontSet, spec typeSpec, 
 		step:      step,
 		gap:       gap,
 		height:    float64(maxRows) * step,
+		boundW:    max(64, int(math.Ceil(maxW*4))),
+		boundH:    max(64, int(math.Ceil(maxH*4))),
 		fonts:     fonts,
 	}
 }
@@ -1999,8 +2003,7 @@ func (vt verticalTitleSpec) render(mainFill, subFill rgb) (*image.NRGBA, float64
 		tracking := subSize * float64(ss) * 0.16
 		tw := gf.trackedWidth(vt.subText, tracking)
 		top, bot := gf.inkVertical(vt.subText)
-		sw := max(2, int(math.Ceil(tw+subSize*float64(ss)*1.2)))
-		sh := max(2, int(math.Ceil(subSize*float64(ss)*1.8)))
+		sw, sh := clampTextLayerDims(max(2, int(math.Ceil(tw+subSize*float64(ss)*1.2))), max(2, int(math.Ceil(subSize*float64(ss)*1.8))), vt.boundW, vt.boundH)
 		hi := image.NewNRGBA(image.Rect(0, 0, sw, sh))
 		baseline := float64(sh)/2.0 - (top+bot)/2.0
 		gf.drawLine(hi, subSize*float64(ss)*0.6, baseline, vt.subText, tracking, ghostWhite.rgba(255))
@@ -2022,6 +2025,7 @@ func (vt verticalTitleSpec) render(mainFill, subFill rgb) (*image.NRGBA, float64
 			outH = needH
 		}
 	}
+	outW, outH = clampTextLayerDims(outW, outH, vt.boundW/2, vt.boundH/2)
 
 	mainPrimary, mainFallback := vt.fonts.zh, vt.fonts.en
 	if !isCJKText(string(vt.mainRunes)) {
@@ -2036,7 +2040,8 @@ func (vt verticalTitleSpec) render(mainFill, subFill rgb) (*image.NRGBA, float64
 	gf := newGlyphFace(mainPrimary, mainFallback, size*float64(ss))
 	defer gf.close()
 
-	hi := image.NewNRGBA(image.Rect(0, 0, outW*ss, outH*ss))
+	hiW, hiH := clampTextLayerDims(outW*ss, outH*ss, vt.boundW, vt.boundH)
+	hi := image.NewNRGBA(image.Rect(0, 0, hiW, hiH))
 	for ci, col := range vt.columns {
 		cx := (colW - float64(ci)*(vt.step+vt.gap) - vt.step/2.0) * float64(ss)
 		for ri, r := range col {

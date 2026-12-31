@@ -2,13 +2,23 @@ import { DEFAULT_CONFIG, DEFAULT_STYLES, isAnimatedStyle, SIGN_TTL_MS } from './
 import type {
   DirectoryPickerListResult,
   HistoryEntry,
+  HostCapabilities,
   LibraryItem,
+  LibraryItemsPage,
   LibraryView,
   LivePreviewResult,
   TaskState,
   WorkshopConfig,
   WorkshopState,
 } from './types'
+
+const MAX_SIGNED_CACHE_ENTRIES = 256
+
+function numOr(val: unknown, fallback: number): number {
+  if (val === null || val === undefined || val === '') return fallback
+  const n = Number(val)
+  return Number.isFinite(n) ? n : fallback
+}
 
 interface SignedCacheEntry {
   url: string
@@ -54,7 +64,8 @@ export function normalizeTask(raw: any): TaskState {
 
 export function normalizeLibrary(lib: any, cfg: WorkshopConfig): LibraryView {
   const key = lib.key || `${lib.server_id || ''}::${lib.library_id || lib.id || ''}`
-  const override = lib.override || cfg?.library_overrides?.[key] || {}
+  const rawOverride = lib.override || cfg?.library_overrides?.[key] || {}
+  const rawTitleColor = String(rawOverride.title_color || rawOverride.color_hex || '')
   const lastStatusObj = typeof lib.last_status === 'object' && lib.last_status ? lib.last_status : null
   const statusStr =
     typeof lib.last_status === 'string'
@@ -76,28 +87,28 @@ export function normalizeLibrary(lib: any, cfg: WorkshopConfig): LibraryView {
     effective_style: effectiveStyle,
     effective_animated: lib.effective_animated ?? isAnimatedStyle(effectiveStyle),
     custom_style: lib.custom_style || '',
-    locked: Boolean(lib.locked ?? override.locked),
-    title: lib.title ?? override.title ?? '',
-    subtitle: lib.subtitle ?? override.subtitle ?? '',
-    title_color: lib.title_color ?? override.title_color ?? override.color_hex ?? '',
+    locked: Boolean(lib.locked ?? rawOverride.locked),
+    title: String(lib.title ?? rawOverride.title ?? ''),
+    subtitle: String(lib.subtitle ?? rawOverride.subtitle ?? ''),
+    title_color: String(lib.title_color ?? rawTitleColor),
     latest_cover_file: lib.latest_cover_file || lib.current_cover_file || lastStatusObj?.file || '',
     last_status: statusStr,
     last_error: lib.last_error || lastStatusObj?.message || '',
     last_updated: lib.last_updated || lastStatusObj?.time || '',
     material_count: Number(lib.material_count ?? 0),
     override: {
-      style_id: lib.custom_style || override.style_id || '',
-      title: lib.title ?? override.title ?? '',
-      subtitle: lib.subtitle ?? override.subtitle ?? '',
-      title_color: lib.title_color ?? override.title_color ?? override.color_hex ?? '',
-      color_hex: lib.title_color ?? override.title_color ?? override.color_hex ?? '',
-      sort_by: override.sort_by || '',
-      bg_color: override.bg_color || '',
-      locked: Boolean(lib.locked ?? override.locked),
-      custom_dir: override.custom_dir || '',
-      rotate_styles: Array.isArray(override.rotate_styles) ? override.rotate_styles.map(Number) : [],
-      pinned_items: Array.isArray(override.pinned_items) ? override.pinned_items : [],
-      excluded_items: Array.isArray(override.excluded_items) ? override.excluded_items : [],
+      style_id: String(rawOverride.style_id ?? lib.custom_style ?? ''),
+      title: String(rawOverride.title ?? ''),
+      subtitle: String(rawOverride.subtitle ?? ''),
+      title_color: rawTitleColor,
+      color_hex: rawTitleColor,
+      sort_by: String(rawOverride.sort_by || ''),
+      bg_color: String(rawOverride.bg_color || ''),
+      locked: Boolean(rawOverride.locked ?? lib.locked),
+      custom_dir: String(rawOverride.custom_dir || ''),
+      rotate_styles: Array.isArray(rawOverride.rotate_styles) ? rawOverride.rotate_styles.map(Number) : [],
+      pinned_items: Array.isArray(rawOverride.pinned_items) ? rawOverride.pinned_items : [],
+      excluded_items: Array.isArray(rawOverride.excluded_items) ? rawOverride.excluded_items : [],
     },
   }
 }
@@ -121,15 +132,36 @@ export function normalizeHistoryItem(item: any): HistoryEntry {
 
 export function normalizeState(raw: any): WorkshopState {
   const data = raw || {}
+  const rawCfg = data.config || {}
   const config: WorkshopConfig = {
     ...DEFAULT_CONFIG,
-    ...(data.config || {}),
-    rotate_styles: Array.isArray(data.config?.rotate_styles)
-      ? data.config.rotate_styles.map(Number)
+    ...rawCfg,
+    blur_size: numOr(rawCfg.blur_size, DEFAULT_CONFIG.blur_size),
+    color_ratio: numOr(rawCfg.color_ratio, DEFAULT_CONFIG.color_ratio),
+    title_scale: numOr(rawCfg.title_scale, DEFAULT_CONFIG.title_scale),
+    delay: numOr(rawCfg.delay, DEFAULT_CONFIG.delay),
+    zh_font_size: numOr(rawCfg.zh_font_size, DEFAULT_CONFIG.zh_font_size),
+    en_font_size: numOr(rawCfg.en_font_size, DEFAULT_CONFIG.en_font_size),
+    zh_font_offset: numOr(rawCfg.zh_font_offset, DEFAULT_CONFIG.zh_font_offset),
+    title_spacing: numOr(rawCfg.title_spacing, DEFAULT_CONFIG.title_spacing),
+    en_line_spacing: numOr(rawCfg.en_line_spacing, DEFAULT_CONFIG.en_line_spacing),
+    zh_letter_spacing: numOr(rawCfg.zh_letter_spacing, DEFAULT_CONFIG.zh_letter_spacing),
+    en_letter_spacing: numOr(rawCfg.en_letter_spacing, DEFAULT_CONFIG.en_letter_spacing),
+    animation_duration: numOr(rawCfg.animation_duration, DEFAULT_CONFIG.animation_duration),
+    animation_fps: numOr(rawCfg.animation_fps, DEFAULT_CONFIG.animation_fps),
+    animation_image_count: numOr(rawCfg.animation_image_count, DEFAULT_CONFIG.animation_image_count),
+    covers_history_limit_per_library: numOr(
+      rawCfg.covers_history_limit_per_library,
+      DEFAULT_CONFIG.covers_history_limit_per_library,
+    ),
+    covers_page_history_limit: numOr(rawCfg.covers_page_history_limit, DEFAULT_CONFIG.covers_page_history_limit),
+    max_cache_mb: numOr(rawCfg.max_cache_mb, DEFAULT_CONFIG.max_cache_mb),
+    rotate_styles: Array.isArray(rawCfg.rotate_styles)
+      ? rawCfg.rotate_styles.map(Number)
       : [...DEFAULT_CONFIG.rotate_styles],
-    selected_servers: Array.isArray(data.config?.selected_servers) ? data.config.selected_servers : [],
-    include_libraries: Array.isArray(data.config?.include_libraries) ? data.config.include_libraries : [],
-    library_overrides: data.config?.library_overrides || {},
+    selected_servers: Array.isArray(rawCfg.selected_servers) ? rawCfg.selected_servers : [],
+    include_libraries: Array.isArray(rawCfg.include_libraries) ? rawCfg.include_libraries : [],
+    library_overrides: rawCfg.library_overrides || {},
   }
 
   const styles =
@@ -158,6 +190,19 @@ export function normalizeState(raw: any): WorkshopState {
     supports_webp: Boolean(data.capabilities?.supports_webp),
     ffmpeg_path: String(data.capabilities?.ffmpeg_path || ''),
   }
+  const rawHostCaps =
+    data.host_capabilities && typeof data.host_capabilities === 'object' ? data.host_capabilities : null
+  const hostCapabilities: HostCapabilities = {
+    core_version: String(rawHostCaps?.core_version || ''),
+    mediaserver_library_media: rawHostCaps ? rawHostCaps.mediaserver_library_media !== false : true,
+    mediaserver_artwork_write: rawHostCaps ? rawHostCaps.mediaserver_artwork_write !== false : true,
+    media_exists_libraries: rawHostCaps ? rawHostCaps.media_exists_libraries !== false : true,
+    event_media_scraped_details: rawHostCaps ? rawHostCaps.event_media_scraped_details !== false : true,
+    ui_directory_picker: rawHostCaps
+      ? rawHostCaps.ui_directory_picker !== false && rawHostCaps['ui.directory_picker.v1'] !== false
+      : true,
+  }
+  const discoveryError = String(data.discovery_error || '')
   const rawCache = data.cache || data.storage || {}
   const totalBytes = Number(rawCache.total_bytes ?? rawCache.cache_bytes ?? 0)
   const cache = {
@@ -178,6 +223,8 @@ export function normalizeState(raw: any): WorkshopState {
     history,
     fonts,
     capabilities,
+    hostCapabilities,
+    discoveryError,
     cache,
     task,
     builtinSubtitles,
@@ -201,6 +248,19 @@ export function createWorkshopClient(pluginId: string, api: any) {
     return unwrapProxyResponse<T>(res)
   }
 
+  function pruneSignedCache(now: number) {
+    for (const [k, entry] of signedCache.entries()) {
+      if (!entry.promise && entry.exp > 0 && entry.exp <= now) {
+        signedCache.delete(k)
+      }
+    }
+    while (signedCache.size >= MAX_SIGNED_CACHE_ENTRIES) {
+      const oldestKey = signedCache.keys().next().value
+      if (oldestKey === undefined) break
+      signedCache.delete(oldestKey)
+    }
+  }
+
   async function getSignedUrl(rawPath: string, forceRefresh = false): Promise<string> {
     const rel = cleanRelPath(rawPath)
     const now = Date.now()
@@ -209,6 +269,10 @@ export function createWorkshopClient(pluginId: string, api: any) {
       if (cached.url && cached.exp > now) return cached.url
       if (cached.promise) return cached.promise
     }
+    if (forceRefresh) {
+      signedCache.delete(rel)
+    }
+    pruneSignedCache(now)
 
     const fallbackUrl = `/api/v1/${proxyPrefix}/${rel}`
     const promise = Promise.resolve()
@@ -229,11 +293,14 @@ export function createWorkshopClient(pluginId: string, api: any) {
         } else {
           resolved = fallbackUrl
         }
+        pruneSignedCache(Date.now())
         signedCache.set(rel, { url: resolved, exp: Date.now() + SIGN_TTL_MS })
         return resolved
       })
       .catch(() => {
-        signedCache.delete(rel)
+        if (signedCache.get(rel)?.promise === promise) {
+          signedCache.delete(rel)
+        }
         return fallbackUrl
       })
 
@@ -301,7 +368,7 @@ export function createWorkshopClient(pluginId: string, api: any) {
     },
 
     async rotateStyles(generate: boolean) {
-      return proxyPost<{ rotated: string[]; task: TaskState }>('rotate_styles', {
+      return proxyPost<{ rotated: Record<string, string>; task: TaskState }>('rotate_styles', {
         generate,
       })
     },
@@ -315,15 +382,36 @@ export function createWorkshopClient(pluginId: string, api: any) {
       })
     },
 
-    async listLibraryItems(serverId: string, libraryId: string, query: string): Promise<LibraryItem[]> {
+    async listLibraryItems(
+      serverId: string,
+      libraryId: string,
+      query: string,
+      opts?: { start?: number; limit?: number; sortBy?: string; collectionType?: string },
+    ): Promise<LibraryItemsPage> {
+      const start = Math.max(0, Number(opts?.start ?? 0))
+      const limit = Math.max(1, Number(opts?.limit ?? 60))
       const { data } = await proxyGet<any>('library_items', {
         server_id: serverId,
         library_id: libraryId,
         q: query,
+        start,
+        limit,
+        sort_by: opts?.sortBy || undefined,
+        collection_type: opts?.collectionType || undefined,
       })
-      if (Array.isArray(data?.items)) return data.items
-      if (Array.isArray(data)) return data
-      return []
+      const items: LibraryItem[] = Array.isArray(data?.items)
+        ? data.items
+        : Array.isArray(data)
+          ? data
+          : []
+      const rawTotal = Number(data?.total ?? items.length)
+      return {
+        items,
+        total: Number.isFinite(rawTotal) ? Math.max(rawTotal, start + items.length) : start + items.length,
+        start,
+        limit,
+        sort_by: typeof data?.sort_by === 'string' ? data.sort_by : undefined,
+      }
     },
 
     async applySavedCover(file: string, libraryKey: string) {

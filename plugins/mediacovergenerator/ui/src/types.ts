@@ -153,6 +153,15 @@ export interface EngineCapabilities {
   ffmpeg_path: string
 }
 
+export interface HostCapabilities {
+  core_version?: string
+  mediaserver_library_media: boolean
+  mediaserver_artwork_write: boolean
+  media_exists_libraries: boolean
+  event_media_scraped_details: boolean
+  ui_directory_picker: boolean
+}
+
 export interface CacheStats {
   total_bytes: number
   total_mb: number
@@ -179,9 +188,19 @@ export interface WorkshopState {
   history: HistoryEntry[]
   fonts: FontInventory
   capabilities: EngineCapabilities
+  hostCapabilities: HostCapabilities
+  discoveryError: string
   cache: CacheStats
   task: TaskState
   builtinSubtitles: Record<string, string>
+}
+
+export interface LibraryItemsPage {
+  items: LibraryItem[]
+  total: number
+  start: number
+  limit: number
+  sort_by?: string
 }
 
 export interface LibraryItem {

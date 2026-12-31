@@ -14,7 +14,28 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
+
+const (
+	maxAnimationFrames    = 180
+	maxEncodedOutputBytes = 19 * 1024 * 1024 // 19 MiB, safely under SDK 20 MiB upload cap
+	ffmpegProbeTimeout    = 10 * time.Second
+	defaultEncodeTimeout  = 120 * time.Second
+	defaultProbeFailTTL   = 30 * time.Second
+)
+
+var (
+	ffmpegEncodeTimeout      = defaultEncodeTimeout
+	ffmpegProbeFailTTL       = defaultProbeFailTTL
+	errEncodedOutputTooLarge = errors.New("encoded animation exceeds 19 MiB safety limit")
+)
+
+type capCacheEntry struct {
+	caps     EngineCapabilities
+	failed   bool
+	cachedAt time.Time
+}
 
 // Engine renders static and animated media library covers.
 type Engine struct {
@@ -24,15 +45,28 @@ type Engine struct {
 	ffmpegMu sync.Mutex
 
 	capMu    sync.Mutex
-	capCache map[string]EngineCapabilities
+	capCache map[string]capCacheEntry
 }
 
 // NewEngine creates a cover rendering engine using optional ffmpegPath.
 func NewEngine(ffmpegPath string) *Engine {
 	return &Engine{
 		ffmpegPath: strings.TrimSpace(ffmpegPath),
-		capCache:   make(map[string]EngineCapabilities),
+		capCache:   make(map[string]capCacheEntry),
 	}
+}
+
+// cleanFFmpegEnv returns a minimal environment for FFmpeg subprocesses so host bridge
+// credentials (MP_HOST_TOKEN, MP_HOST_SOCKET, etc.) are never inherited.
+func cleanFFmpegEnv() []string {
+	allowed := []string{"PATH", "HOME", "TMPDIR", "TZ"}
+	env := make([]string, 0, len(allowed))
+	for _, key := range allowed {
+		if v, ok := os.LookupEnv(key); ok {
+			env = append(env, key+"="+v)
+		}
+	}
+	return env
 }
 
 func (e *Engine) resolveFFmpeg(override string) string {
@@ -62,6 +96,25 @@ func (e *Engine) Capabilities(ctx context.Context) EngineCapabilities {
 	return e.probeCapabilities(ctx, "")
 }
 
+func parseFFmpegEncoders(out string) (supportsGIF, supportsWebP bool) {
+	for _, line := range strings.Split(out, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		// Encoder listing lines have a 6-char capability flag prefix like "V.....".
+		if len(fields[0]) == 6 && fields[0][0] == 'V' {
+			switch fields[1] {
+			case "gif":
+				supportsGIF = true
+			case "libwebp_anim":
+				supportsWebP = true
+			}
+		}
+	}
+	return supportsGIF, supportsWebP
+}
+
 func (e *Engine) probeCapabilities(ctx context.Context, override string) EngineCapabilities {
 	path := e.resolveFFmpeg(override)
 	if path == "" {
@@ -70,33 +123,55 @@ func (e *Engine) probeCapabilities(ctx context.Context, override string) EngineC
 
 	e.capMu.Lock()
 	if cached, ok := e.capCache[path]; ok {
-		e.capMu.Unlock()
-		return cached
+		if !cached.failed || time.Since(cached.cachedAt) < ffmpegProbeFailTTL {
+			e.capMu.Unlock()
+			return cached.caps
+		}
 	}
 	e.capMu.Unlock()
 
-	caps := EngineCapabilities{
-		HasFFmpeg:  true,
-		FFmpegPath: path,
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	cmd := exec.CommandContext(ctx, path, "-hide_banner", "-encoders")
+	probeCtx, cancel := context.WithTimeout(ctx, ffmpegProbeTimeout)
+	defer cancel()
+
+	cmd := exec.CommandContext(probeCtx, path, "-hide_banner", "-encoders")
+	cmd.Env = cleanFFmpegEnv()
 	out, err := cmd.Output()
-	if err == nil {
-		txt := string(out)
-		if strings.Contains(txt, " gif ") || strings.Contains(txt, " gif\n") {
-			caps.SupportsGIF = true
+	if err != nil {
+		// Never cache a caller-canceled probe permanently.
+		if ctx.Err() != nil {
+			return EngineCapabilities{}
 		}
-		if strings.Contains(txt, "libwebp_anim") {
-			caps.SupportsWebP = true
+		failedCaps := EngineCapabilities{
+			HasFFmpeg:  false,
+			FFmpegPath: path,
 		}
+		e.capMu.Lock()
+		e.capCache[path] = capCacheEntry{
+			caps:     failedCaps,
+			failed:   true,
+			cachedAt: time.Now(),
+		}
+		e.capMu.Unlock()
+		return failedCaps
 	}
-	// If ffmpeg runs but output parsing missed gif, still mark GIF as supported when -version succeeds.
-	if !caps.SupportsGIF && err == nil {
-		caps.SupportsGIF = true
+
+	supportsGIF, supportsWebP := parseFFmpegEncoders(string(out))
+	caps := EngineCapabilities{
+		HasFFmpeg:    true,
+		SupportsGIF:  supportsGIF,
+		SupportsWebP: supportsWebP,
+		FFmpegPath:   path,
 	}
 
 	e.capMu.Lock()
-	e.capCache[path] = caps
+	e.capCache[path] = capCacheEntry{
+		caps:     caps,
+		failed:   false,
+		cachedAt: time.Now(),
+	}
 	e.capMu.Unlock()
 	return caps
 }
@@ -144,26 +219,37 @@ func parseResolution(res string, animated bool, livePreview bool) (int, int) {
 	return 1280, 720
 }
 
-func (e *Engine) buildCover(req RenderRequest, w, h int, animated bool) (coverRenderer, styleInternal) {
+func resolveBlurAndRatio(req RenderRequest) (blur float64, ratio float64) {
+	if req.BlurSizeSet {
+		blur = clampF(float64(req.BlurSize), 0, 200)
+	} else if req.BlurSize <= 0 {
+		blur = 50
+	} else {
+		blur = clampF(float64(req.BlurSize), 0, 200)
+	}
+
+	if req.ColorRatioSet {
+		ratio = clampF(req.ColorRatio, 0, 1)
+	} else if req.ColorRatio <= 0 {
+		ratio = 0.8
+	} else {
+		ratio = clampF(req.ColorRatio, 0, 1)
+	}
+	return blur, ratio
+}
+
+func (e *Engine) buildCover(req RenderRequest, w, h int, animated bool) (coverRenderer, styleInternal, error) {
 	entry, ok := lookupInternal(req.StyleID)
 	if !ok {
 		entry = styleTable[0]
 	}
 
-	blur := float64(req.BlurSize)
-	if req.BlurSize <= 0 {
-		blur = 50
-	} else if blur > 200 {
-		blur = 200
-	}
-	ratio := req.ColorRatio
-	if ratio <= 0 {
-		ratio = 0.8
-	} else if ratio > 1 {
-		ratio = 1
-	}
+	blur, ratio := resolveBlurAndRatio(req)
 
-	pics := buildPictures(req.Images, req.AltImages, entry.spec.Slots, entry.spec.Aspect)
+	pics, err := buildPictures(req.Images, req.AltImages, entry.spec.Slots, entry.spec.Aspect, req.AllowSyntheticPlaceholder)
+	if err != nil {
+		return nil, styleInternal{}, err
+	}
 	var first image.Image
 	if len(pics) > 0 {
 		first = pics[0].main().img
@@ -172,10 +258,11 @@ func (e *Engine) buildCover(req RenderRequest, w, h int, animated bool) (coverRe
 	typo := applyTypeOverrides(entry.typo, req.Typography)
 	fonts := resolveFontSet(req.Typography)
 
-	title := strings.TrimSpace(req.Title)
+	title := truncateRunes(req.Title, maxTitleRunes)
 	if title == "" {
 		title = entry.spec.Name
 	}
+	subtitle := truncateRunes(req.Subtitle, maxTitleRunes)
 
 	base := coverBase{
 		W:            w,
@@ -183,7 +270,7 @@ func (e *Engine) buildCover(req RenderRequest, w, h int, animated bool) (coverRe
 		s:            float64(h) / 1080.0,
 		pics:         pics,
 		title:        title,
-		subtitle:     strings.TrimSpace(req.Subtitle),
+		subtitle:     subtitle,
 		fonts:        fonts,
 		spec:         typo,
 		accent:       accent,
@@ -193,7 +280,7 @@ func (e *Engine) buildCover(req RenderRequest, w, h int, animated bool) (coverRe
 		ratio:        ratio,
 		animated:     animated,
 	}
-	return newCoverRenderer(entry.spec.Number, base), entry
+	return newCoverRenderer(entry.spec.Number, base), entry, nil
 }
 
 // RenderLivePreview renders a fast static JPEG preview frame for WYSIWYG editing.
@@ -201,8 +288,12 @@ func (e *Engine) RenderLivePreview(ctx context.Context, req RenderRequest) (*Ren
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	req.AllowSyntheticPlaceholder = true
 	w, h := parseResolution(req.Resolution, false, true)
-	cov, _ := e.buildCover(req, w, h, false)
+	cov, _, err := e.buildCover(req, w, h, false)
+	if err != nil {
+		return nil, err
+	}
 	frame := cov.frame(0.0)
 	data, err := encodeJPEG(frame, 86)
 	if err != nil {
@@ -226,7 +317,10 @@ func (e *Engine) Render(ctx context.Context, req RenderRequest) (*RenderResult, 
 
 	if !req.Animated {
 		w, h := parseResolution(req.Resolution, false, false)
-		cov, _ := e.buildCover(req, w, h, false)
+		cov, _, err := e.buildCover(req, w, h, false)
+		if err != nil {
+			return nil, err
+		}
 		frame := cov.frame(0.0)
 		data, err := encodeJPEG(frame, 92)
 		if err != nil {
@@ -258,12 +352,22 @@ func (e *Engine) Render(ctx context.Context, req RenderRequest) (*RenderResult, 
 	} else if dur > 60.0 {
 		dur = 60.0
 	}
-	totalFrames := max(2, int(math.Round(float64(fps)*dur)))
-
-	cov, _ := e.buildCover(req, w, h, true)
-	caps := e.probeCapabilities(ctx, req.FFmpegPath)
 
 	var warnings []string
+	totalFrames := max(2, int(math.Round(float64(fps)*dur)))
+	if totalFrames > maxAnimationFrames {
+		origFrames := totalFrames
+		totalFrames = maxAnimationFrames
+		fps = max(1, int(math.Round(float64(totalFrames)/dur)))
+		warnings = append(warnings, fmt.Sprintf("animation frames clamped from %d to %d (fps=%d) to stay within memory budget", origFrames, totalFrames, fps))
+	}
+
+	cov, _, err := e.buildCover(req, w, h, true)
+	if err != nil {
+		return nil, err
+	}
+	caps := e.probeCapabilities(ctx, req.FFmpegPath)
+
 	if !caps.HasFFmpeg {
 		warnings = append(warnings, "ffmpeg unavailable; falling back to static JPEG")
 		return e.fallbackStaticJPEG(req, warnings)
@@ -276,7 +380,23 @@ func (e *Engine) Render(ctx context.Context, req RenderRequest) (*RenderResult, 
 
 	if format == "webp" {
 		if caps.SupportsWebP {
-			data, err := e.encodeWebP(ctx, caps.FFmpegPath, w, h, fps, totalFrames, cov.frame)
+			data, err := e.encodeWebP(ctx, caps.FFmpegPath, w, h, fps, totalFrames, 78, cov.frame)
+			if errors.Is(err, errEncodedOutputTooLarge) {
+				rw, rh := min(w, 320), min(h, 180)
+				rFrames := max(2, min(totalFrames, 90))
+				rFPS := max(1, int(math.Round(float64(rFrames)/dur)))
+				warnings = append(warnings, "animated WebP exceeded 19 MiB limit; retrying at reduced resolution/quality")
+				rCov := cov
+				if rw != w || rh != h {
+					if built, _, bErr := e.buildCover(req, rw, rh, true); bErr == nil {
+						rCov = built
+					}
+				}
+				data, err = e.encodeWebP(ctx, caps.FFmpegPath, rw, rh, rFPS, rFrames, 60, rCov.frame)
+				if err == nil && len(data) > 0 {
+					w, h = rw, rh
+				}
+			}
 			if err == nil && len(data) > 0 {
 				return &RenderResult{
 					Data:        data,
@@ -298,7 +418,27 @@ func (e *Engine) Render(ctx context.Context, req RenderRequest) (*RenderResult, 
 	}
 
 	if caps.SupportsGIF {
-		data, err := e.encodeGIF(ctx, caps.FFmpegPath, w, h, fps, totalFrames, req.Motion.ReduceColors, cov.frame)
+		colors := maxColorsForReduce(req.Motion.ReduceColors)
+		data, err := e.encodeGIFWithColors(ctx, caps.FFmpegPath, w, h, fps, totalFrames, colors, cov.frame)
+		if errors.Is(err, errEncodedOutputTooLarge) {
+			rw, rh := min(w, 320), min(h, 180)
+			rFrames := max(2, min(totalFrames, 90))
+			rFPS := max(1, int(math.Round(float64(rFrames)/dur)))
+			rColors := min(colors, 96)
+			warnings = append(warnings, "animated GIF exceeded 19 MiB limit; retrying at 320x180 and reduced palette")
+			rCov := cov
+			if rw != w || rh != h {
+				if built, _, bErr := e.buildCover(req, rw, rh, true); bErr == nil {
+					rCov = built
+				}
+			}
+			data, err = e.encodeGIFWithColors(ctx, caps.FFmpegPath, rw, rh, rFPS, rFrames, rColors, rCov.frame)
+			if err == nil && len(data) > 0 {
+				w, h = rw, rh
+			} else if errors.Is(err, errEncodedOutputTooLarge) {
+				return nil, fmt.Errorf("动图体积超过 19 MiB 上传上限，请缩短时长或降低分辨率/帧率: %w", err)
+			}
+		}
 		if err == nil && len(data) > 0 {
 			return &RenderResult{
 				Data:        data,
@@ -323,7 +463,10 @@ func (e *Engine) Render(ctx context.Context, req RenderRequest) (*RenderResult, 
 
 func (e *Engine) fallbackStaticJPEG(req RenderRequest, warnings []string) (*RenderResult, error) {
 	w, h := parseResolution(req.Resolution, false, false)
-	cov, _ := e.buildCover(req, w, h, false)
+	cov, _, err := e.buildCover(req, w, h, false)
+	if err != nil {
+		return nil, err
+	}
 	data, err := encodeJPEG(cov.frame(0.0), 92)
 	if err != nil {
 		return nil, err
@@ -358,14 +501,17 @@ func maxColorsForReduce(mode string) int {
 	}
 }
 
-func (e *Engine) encodeGIF(
+func (e *Engine) encodeGIFWithColors(
 	ctx context.Context,
 	ffmpegPath string,
-	w, h, fps, totalFrames int,
-	reduceColors string,
+	w, h, fps, totalFrames, colors int,
 	renderFrame func(phase float64) *image.NRGBA,
 ) ([]byte, error) {
-	colors := maxColorsForReduce(reduceColors)
+	if colors < 16 {
+		colors = 16
+	} else if colors > 256 {
+		colors = 256
+	}
 	filter := fmt.Sprintf(
 		"split[s0][s1];[s0]palettegen=max_colors=%d:stats_mode=diff[p];[s1][p]paletteuse=dither=bayer:bayer_scale=3",
 		colors,
@@ -388,7 +534,7 @@ func (e *Engine) encodeGIF(
 func (e *Engine) encodeWebP(
 	ctx context.Context,
 	ffmpegPath string,
-	w, h, fps, totalFrames int,
+	w, h, fps, totalFrames, quality int,
 	renderFrame func(phase float64) *image.NRGBA,
 ) ([]byte, error) {
 	args := []string{
@@ -401,7 +547,7 @@ func (e *Engine) encodeWebP(
 		"-threads", "2",
 		"-c:v", "libwebp_anim",
 		"-lossless", "0",
-		"-quality", "78",
+		"-quality", strconv.Itoa(quality),
 		"-compression_level", "4",
 		"-loop", "0",
 		"-f", "webp",
@@ -420,9 +566,15 @@ func (e *Engine) streamRawToFFmpeg(
 	e.ffmpegMu.Lock()
 	defer e.ffmpegMu.Unlock()
 
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+
+	runCtx, cancel := context.WithTimeout(ctx, ffmpegEncodeTimeout)
+	defer cancel()
 
 	tmpFile, err := os.CreateTemp("", "mcg-render-*"+ext)
 	if err != nil {
@@ -433,7 +585,8 @@ func (e *Engine) streamRawToFFmpeg(
 	defer os.Remove(outPath)
 
 	args := append(append([]string{}, baseArgs...), outPath)
-	cmd := exec.CommandContext(ctx, ffmpegPath, args...)
+	cmd := exec.CommandContext(runCtx, ffmpegPath, args...)
+	cmd.Env = cleanFFmpegEnv()
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, err
@@ -446,11 +599,11 @@ func (e *Engine) streamRawToFFmpeg(
 		return nil, err
 	}
 
-	// Stream one frame at a time into stdin (zero full-sequence frame buffering in RAM).
+	// Stream one frame at a time into stdin (zero full-sequence frame buffering in Go RAM).
 	rowBytes := w * 4
 	var writeErr error
 	for i := 0; i < totalFrames; i++ {
-		if err := ctx.Err(); err != nil {
+		if err := runCtx.Err(); err != nil {
 			writeErr = err
 			break
 		}
@@ -481,6 +634,9 @@ func (e *Engine) streamRawToFFmpeg(
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
+	if runCtx.Err() != nil {
+		return nil, fmt.Errorf("ffmpeg timed out after %s: %w", ffmpegEncodeTimeout, runCtx.Err())
+	}
 	if waitErr != nil {
 		msg := strings.TrimSpace(stderr.String())
 		if msg == "" && writeErr != nil {
@@ -490,6 +646,17 @@ func (e *Engine) streamRawToFFmpeg(
 	}
 	if writeErr != nil && !errors.Is(writeErr, io.ErrClosedPipe) {
 		return nil, writeErr
+	}
+
+	info, err := os.Stat(outPath)
+	if err != nil {
+		return nil, err
+	}
+	if info.Size() <= 0 {
+		return nil, errors.New("ffmpeg produced empty output")
+	}
+	if info.Size() > maxEncodedOutputBytes {
+		return nil, fmt.Errorf("%w (%d bytes > %d bytes)", errEncodedOutputTooLarge, info.Size(), maxEncodedOutputBytes)
 	}
 
 	data, err := os.ReadFile(outPath)

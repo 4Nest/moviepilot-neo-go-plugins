@@ -18,6 +18,9 @@ const (
 	previewFetchMaxWidth = 480
 	decodeConcurrency    = 2
 	maxCustomDirImages   = 12
+	maxUploadedImages    = 12
+	searchPageSize       = 200
+	maxSearchPages       = 10
 )
 
 // DiscoveredLibrary pairs a media server summary with one of its libraries.
@@ -54,6 +57,7 @@ type MaterialSet struct {
 
 // Service coordinates media server queries, image scoring/selection, storage, and uploads.
 type Service struct {
+	hostMu  sync.RWMutex
 	host    HostBridge
 	storage *Storage
 	fonts   *FontManager
@@ -61,6 +65,9 @@ type Service struct {
 
 // NewService constructs a media Service.
 func NewService(host HostBridge, storage *Storage, fonts *FontManager) *Service {
+	if fonts != nil && storage != nil {
+		fonts.attachStorage(storage)
+	}
 	return &Service{
 		host:    host,
 		storage: storage,
@@ -68,9 +75,28 @@ func NewService(host HostBridge, storage *Storage, fonts *FontManager) *Service 
 	}
 }
 
-// SetHost updates the HostBridge client (e.g. during Init).
+// SetHost updates the HostBridge client safely (e.g. during hot Init).
 func (s *Service) SetHost(host HostBridge) {
+	s.hostMu.Lock()
 	s.host = host
+	s.hostMu.Unlock()
+}
+
+func (s *Service) getHost() HostBridge {
+	s.hostMu.RLock()
+	h := s.host
+	s.hostMu.RUnlock()
+	return h
+}
+
+// SetMaxCacheMB propagates the aggregate cache quota to Storage and FontManager.
+func (s *Service) SetMaxCacheMB(maxCacheMB int) {
+	if s.storage != nil {
+		s.storage.SetMaxCacheMB(maxCacheMB)
+	}
+	if s.fonts != nil {
+		s.fonts.SetMaxCacheMB(maxCacheMB)
+	}
 }
 
 // Storage returns the underlying Storage manager.
@@ -85,10 +111,11 @@ func (s *Service) Fonts() *FontManager {
 
 // DiscoverServersAndLibraries queries enabled Emby/Jellyfin servers and their libraries.
 func (s *Service) DiscoverServersAndLibraries(ctx context.Context, selectedServers, includeLibraries []string) ([]pluginsdk.MediaServerSummary, []DiscoveredLibrary, error) {
-	if s.host == nil {
+	host := s.getHost()
+	if host == nil {
 		return nil, nil, errors.New("宿主媒体服务器客户端未就绪")
 	}
-	servers, err := s.host.ListMediaServers(ctx)
+	servers, err := host.ListMediaServers(ctx)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -97,6 +124,7 @@ func (s *Service) DiscoverServersAndLibraries(ctx context.Context, selectedServe
 	libFilter := toStringSet(includeLibraries)
 
 	var libs []DiscoveredLibrary
+	var firstLibErr error
 	for _, srv := range servers {
 		if !srv.Enabled {
 			continue
@@ -104,8 +132,11 @@ func (s *Service) DiscoverServersAndLibraries(ctx context.Context, selectedServe
 		if len(serverFilter) > 0 && !serverFilter[srv.ID] && !serverFilter[srv.Name] {
 			continue
 		}
-		srvLibs, libErr := s.host.ListMediaServerLibraries(ctx, srv.ID)
+		srvLibs, libErr := host.ListMediaServerLibraries(ctx, srv.ID)
 		if libErr != nil {
+			if firstLibErr == nil {
+				firstLibErr = fmt.Errorf("查询媒体服务器 %s 媒体库失败: %w", srv.Name, libErr)
+			}
 			continue
 		}
 		for _, lib := range srvLibs {
@@ -123,6 +154,9 @@ func (s *Service) DiscoverServersAndLibraries(ctx context.Context, selectedServe
 				CollectionType: lib.CollectionType,
 			})
 		}
+	}
+	if len(libs) == 0 && firstLibErr != nil {
+		return servers, nil, firstLibErr
 	}
 	return servers, libs, nil
 }
@@ -149,9 +183,10 @@ func IncludeTypesForCollection(collectionType string) []string {
 	}
 }
 
-// ListLibraryItems fetches paginated library items with optional client-side name search.
+// ListLibraryItems fetches paginated library items with multi-page deterministic search.
 func (s *Service) ListLibraryItems(ctx context.Context, serverID, libraryID, collectionType, sortBy, queryText string, start, limit int) (*pluginsdk.MediaServerLibraryItemsResponse, error) {
-	if s.host == nil {
+	host := s.getHost()
+	if host == nil {
 		return nil, errors.New("宿主媒体服务器客户端未就绪")
 	}
 	if limit <= 0 || limit > 200 {
@@ -160,59 +195,100 @@ func (s *Service) ListLibraryItems(ctx context.Context, serverID, libraryID, col
 	if start < 0 {
 		start = 0
 	}
+	includeTypes := IncludeTypesForCollection(collectionType)
 	q := strings.ToLower(strings.TrimSpace(queryText))
-	fetchLimit := limit
-	fetchStart := start
-	if q != "" {
-		fetchLimit = 200
-		fetchStart = 0
-	}
-	resp, err := s.host.ListMediaServerLibraryItems(ctx, serverID, libraryID, pluginsdk.MediaServerLibraryItemsQuery{
-		Start:        fetchStart,
-		Limit:        fetchLimit,
-		IncludeTypes: IncludeTypesForCollection(collectionType),
-		SortBy:       normalizeSortBy(sortBy),
-	})
-	if err != nil {
-		return nil, err
-	}
 	if q == "" {
-		return resp, nil
+		return host.ListMediaServerLibraryItems(ctx, serverID, libraryID, pluginsdk.MediaServerLibraryItemsQuery{
+			Start:        start,
+			Limit:        limit,
+			IncludeTypes: includeTypes,
+			SortBy:       normalizeSortBy(sortBy),
+		})
 	}
-	filtered := make([]pluginsdk.MediaServerLibraryItem, 0, len(resp.Items))
-	for _, it := range resp.Items {
-		if strings.Contains(strings.ToLower(it.Name), q) || strings.Contains(strings.ToLower(it.ID), q) {
-			filtered = append(filtered, it)
+
+	// Use deterministic ordering when traversing multiple pages for search so results are stable.
+	effectiveSort := normalizeSortBy(sortBy)
+	if effectiveSort == "Random" {
+		effectiveSort = "DateCreated"
+	}
+
+	var (
+		filtered  []pluginsdk.MediaServerLibraryItem
+		seenIDs   = make(map[string]struct{}, searchPageSize)
+		respLibID = libraryID
+		respSort  = effectiveSort
+	)
+	for page := 0; page < maxSearchPages; page++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		pageStart := page * searchPageSize
+		resp, err := host.ListMediaServerLibraryItems(ctx, serverID, libraryID, pluginsdk.MediaServerLibraryItemsQuery{
+			Start:        pageStart,
+			Limit:        searchPageSize,
+			IncludeTypes: includeTypes,
+			SortBy:       effectiveSort,
+		})
+		if err != nil {
+			return nil, err
+		}
+		if resp == nil {
+			break
+		}
+		if resp.LibraryID != "" {
+			respLibID = resp.LibraryID
+		}
+		if resp.SortBy != "" {
+			respSort = resp.SortBy
+		}
+		if len(resp.Items) == 0 {
+			break
+		}
+		for _, it := range resp.Items {
+			if _, dup := seenIDs[it.ID]; dup {
+				continue
+			}
+			seenIDs[it.ID] = struct{}{}
+			if strings.Contains(strings.ToLower(it.Name), q) || strings.Contains(strings.ToLower(it.ID), q) {
+				filtered = append(filtered, it)
+			}
+		}
+		if resp.Total > 0 && pageStart+len(resp.Items) >= resp.Total {
+			break
+		}
+		if len(resp.Items) < searchPageSize {
+			break
 		}
 	}
+
 	total := len(filtered)
-	if start >= total {
-		filtered = []pluginsdk.MediaServerLibraryItem{}
-	} else {
+	pageItems := []pluginsdk.MediaServerLibraryItem{}
+	if start < total {
 		end := start + limit
 		if end > total {
 			end = total
 		}
-		filtered = filtered[start:end]
+		pageItems = filtered[start:end]
 	}
 	return &pluginsdk.MediaServerLibraryItemsResponse{
-		LibraryID: resp.LibraryID,
+		LibraryID: respLibID,
 		Total:     total,
-		SortBy:    resp.SortBy,
-		Items:     filtered,
+		SortBy:    respSort,
+		Items:     pageItems,
 	}, nil
 }
 
 // FetchItemImage retrieves a single item thumbnail/image from the host media server bridge.
 func (s *Service) FetchItemImage(ctx context.Context, serverID, itemID, imgType, tag string, maxWidth int) (*pluginsdk.MediaServerItemImageResponse, error) {
-	if s.host == nil {
+	host := s.getHost()
+	if host == nil {
 		return nil, errors.New("宿主媒体服务器客户端未就绪")
 	}
 	t := normalizeImageType(imgType)
 	if maxWidth < 0 || maxWidth > 4096 {
 		maxWidth = 320
 	}
-	return s.host.GetMediaServerItemImage(ctx, serverID, itemID, pluginsdk.MediaServerItemImageQuery{
+	return host.GetMediaServerItemImage(ctx, serverID, itemID, pluginsdk.MediaServerItemImageQuery{
 		Type:     t,
 		Tag:      strings.TrimSpace(tag),
 		MaxWidth: maxWidth,
@@ -228,27 +304,30 @@ func (s *Service) FetchLibraryMaterials(ctx context.Context, req MaterialRequest
 	if slots <= 0 {
 		slots = 6
 	}
+	budget := NewPixelBudget(DefaultAggregatePixelBudget)
 
 	// 1. Uploaded local materials take highest priority.
 	if s.storage != nil {
-		if imgs := s.loadUploadedMaterials(req.Library.Key, slots); len(imgs) > 0 {
+		if imgs := s.loadUploadedMaterials(req.Library.Key, slots, budget); len(imgs) > 0 {
 			return MaterialSet{Images: imgs, Source: "uploaded"}, nil
 		}
 	}
+
+	host := s.getHost()
 
 	// 2. Configured custom_dir via host storage:read (override takes precedence over global).
 	customDir := strings.TrimSpace(req.Override.CustomDir)
 	if customDir == "" {
 		customDir = strings.TrimSpace(req.CustomDir)
 	}
-	if customDir != "" && s.host != nil {
-		if imgs := s.loadCustomDirMaterials(ctx, customDir, slots); len(imgs) > 0 {
+	if customDir != "" && host != nil {
+		if imgs := s.loadCustomDirMaterials(ctx, host, customDir, slots, budget); len(imgs) > 0 {
 			return MaterialSet{Images: imgs, Source: "custom_dir"}, nil
 		}
 	}
 
 	// 3. Media server candidates with smart visual scoring + anti-repetition.
-	if s.host == nil {
+	if host == nil {
 		return MaterialSet{}, errors.New("宿主媒体服务器客户端未就绪")
 	}
 
@@ -264,7 +343,7 @@ func (s *Service) FetchLibraryMaterials(ctx context.Context, req MaterialRequest
 	if strings.TrimSpace(req.Override.SortBy) != "" {
 		sortBy = req.Override.SortBy
 	}
-	itemsResp, err := s.host.ListMediaServerLibraryItems(ctx, req.Library.ServerID, req.Library.LibraryID, pluginsdk.MediaServerLibraryItemsQuery{
+	itemsResp, err := host.ListMediaServerLibraryItems(ctx, req.Library.ServerID, req.Library.LibraryID, pluginsdk.MediaServerLibraryItemsQuery{
 		Start:        0,
 		Limit:        poolSize,
 		IncludeTypes: IncludeTypesForCollection(req.Library.CollectionType),
@@ -319,7 +398,10 @@ func (s *Service) FetchLibraryMaterials(ctx context.Context, req MaterialRequest
 	}
 
 	if len(orderedItems) == 0 {
-		return MaterialSet{Source: "mediaserver"}, nil
+		if len(itemsResp.Items) == 0 && len(req.Override.PinnedItems) == 0 {
+			return MaterialSet{}, fmt.Errorf("媒体库 %s 为空，未找到可用条目", req.Library.Name)
+		}
+		return MaterialSet{}, fmt.Errorf("媒体库 %s 所有候选条目均被排除，无可用素材", req.Library.Name)
 	}
 
 	penalties := map[string]float64(nil)
@@ -327,15 +409,17 @@ func (s *Service) FetchLibraryMaterials(ctx context.Context, req MaterialRequest
 		penalties = s.storage.RecentPenalties(req.Library.Key)
 	}
 
-	// Score preview candidates (max_width=480) with bounded concurrency = 2.
-	scored := s.scoreCandidates(ctx, req, orderedItems, pinnedSet, penalties)
+	// Score preview candidates (max_width=480) with bounded concurrency = 2 and shared pixel budget.
+	previewBudget := NewPixelBudget(DefaultAggregatePixelBudget)
+	scored := s.scoreCandidates(ctx, host, req, orderedItems, pinnedSet, penalties, previewBudget)
 	selected := SelectBest(scored, slots)
 	if len(selected) == 0 {
-		return MaterialSet{Source: "mediaserver"}, nil
+		return MaterialSet{}, fmt.Errorf("媒体库 %s 未能获取或解码任何可用封面素材，已跳过以保留原封面", req.Library.Name)
 	}
 
 	// Fetch full-res images for ONLY the selected items (keeping memory safe!).
 	fullWidth := fullResMaxWidth(req.Resolution, req.Animated)
+	fullBudget := NewPixelBudget(DefaultAggregatePixelBudget)
 	images := make([]image.Image, 0, len(selected))
 	altImages := make([]image.Image, 0, len(selected))
 	pickedIDs := make([]string, 0, len(selected))
@@ -345,41 +429,48 @@ func (s *Service) FetchLibraryMaterials(ctx context.Context, req MaterialRequest
 			return MaterialSet{}, ctx.Err()
 		}
 		var fullImg image.Image
-		resp, fetchErr := s.host.GetMediaServerItemImage(ctx, req.Library.ServerID, cand.ItemID, pluginsdk.MediaServerItemImageQuery{
+		resp, fetchErr := host.GetMediaServerItemImage(ctx, req.Library.ServerID, cand.ItemID, pluginsdk.MediaServerItemImageQuery{
 			Type:     cand.ImageType,
 			Tag:      cand.Tag,
 			MaxWidth: fullWidth,
 		})
 		if fetchErr == nil && resp != nil && len(resp.Data) > 0 {
-			if decoded, decErr := DecodeImage(resp.Data); decErr == nil {
+			if decoded, decErr := fullBudget.DecodeBounded(resp.Data, DefaultMaxImagePixels, DefaultMaxImageDim, fullWidth); decErr == nil {
 				fullImg = decoded
 			}
 		}
 		if fullImg == nil {
 			fullImg = cand.Preview
 		}
-		if fullImg != nil {
-			images = append(images, fullImg)
-			pickedIDs = append(pickedIDs, cand.ItemID)
+		if fullImg == nil {
+			continue
 		}
+		images = append(images, fullImg)
+		pickedIDs = append(pickedIDs, cand.ItemID)
 
-		// For dual-source styles (04 预告, 16 窥视), optionally fetch alternate orientation image.
+		// For dual-source styles (04 预告, 16 窥视), preserve exact index alignment with nil slots when absent.
 		if req.DesiredAspect == "dual" {
+			var altImg image.Image
 			altType := "Backdrop"
 			if cand.ImageType == "Backdrop" {
 				altType = "Primary"
 			}
-			altResp, altErr := s.host.GetMediaServerItemImage(ctx, req.Library.ServerID, cand.ItemID, pluginsdk.MediaServerItemImageQuery{
+			altResp, altErr := host.GetMediaServerItemImage(ctx, req.Library.ServerID, cand.ItemID, pluginsdk.MediaServerItemImageQuery{
 				Type:     altType,
 				Tag:      cand.AltTag,
 				MaxWidth: fullWidth,
 			})
 			if altErr == nil && altResp != nil && len(altResp.Data) > 0 {
-				if decoded, decErr := DecodeImage(altResp.Data); decErr == nil {
-					altImages = append(altImages, decoded)
+				if decoded, decErr := fullBudget.DecodeBounded(altResp.Data, DefaultMaxImagePixels, DefaultMaxImageDim, fullWidth); decErr == nil {
+					altImg = decoded
 				}
 			}
+			altImages = append(altImages, altImg)
 		}
+	}
+
+	if len(images) == 0 {
+		return MaterialSet{}, fmt.Errorf("媒体库 %s 未能解码任何可用封面素材，已跳过以保留原封面", req.Library.Name)
 	}
 
 	if s.storage != nil && len(pickedIDs) > 0 {
@@ -396,7 +487,8 @@ func (s *Service) FetchLibraryMaterials(ctx context.Context, req MaterialRequest
 
 // UploadCover validates the real raster MIME type and uploads the cover to the media server library.
 func (s *Service) UploadCover(ctx context.Context, serverID, libraryID string, data []byte, contentType string) (*pluginsdk.SetMediaServerLibraryPrimaryImageResponse, error) {
-	if s.host == nil {
+	host := s.getHost()
+	if host == nil {
 		return nil, errors.New("宿主媒体服务器客户端未就绪")
 	}
 	realMIME := DetectRasterMIME(data)
@@ -405,15 +497,17 @@ func (s *Service) UploadCover(ctx context.Context, serverID, libraryID string, d
 	}
 	// Always send the exact real MIME matching magic bytes (Neo bridge enforces magic == Content-Type).
 	_ = contentType
-	return s.host.SetMediaServerLibraryPrimaryImage(ctx, serverID, libraryID, data, realMIME)
+	return host.SetMediaServerLibraryPrimaryImage(ctx, serverID, libraryID, data, realMIME)
 }
 
 func (s *Service) scoreCandidates(
 	ctx context.Context,
+	host HostBridge,
 	req MaterialRequest,
 	items []pluginsdk.MediaServerLibraryItem,
 	pinnedSet map[string]struct{},
 	penalties map[string]float64,
+	budget *PixelBudget,
 ) []ScoredCandidate {
 	type workItem struct {
 		idx  int
@@ -443,7 +537,7 @@ func (s *Service) scoreCandidates(
 					return
 				}
 				imgType, tag := chooseImageTypeAndTag(wi.item, req.DesiredAspect, req.UsePrimary)
-				resp, err := s.host.GetMediaServerItemImage(ctx, req.Library.ServerID, wi.item.ID, pluginsdk.MediaServerItemImageQuery{
+				resp, err := host.GetMediaServerItemImage(ctx, req.Library.ServerID, wi.item.ID, pluginsdk.MediaServerItemImageQuery{
 					Type:     imgType,
 					Tag:      tag,
 					MaxWidth: previewFetchMaxWidth,
@@ -451,7 +545,7 @@ func (s *Service) scoreCandidates(
 				if (err != nil || resp == nil || len(resp.Data) == 0) && imgType == "Backdrop" && wi.item.HasPrimary {
 					imgType = "Primary"
 					tag = wi.item.PrimaryTag
-					resp, err = s.host.GetMediaServerItemImage(ctx, req.Library.ServerID, wi.item.ID, pluginsdk.MediaServerItemImageQuery{
+					resp, err = host.GetMediaServerItemImage(ctx, req.Library.ServerID, wi.item.ID, pluginsdk.MediaServerItemImageQuery{
 						Type:     imgType,
 						Tag:      tag,
 						MaxWidth: previewFetchMaxWidth,
@@ -460,7 +554,7 @@ func (s *Service) scoreCandidates(
 				if err != nil || resp == nil || len(resp.Data) == 0 {
 					continue
 				}
-				img, decErr := DecodeImage(resp.Data)
+				img, decErr := budget.DecodeBounded(resp.Data, DefaultMaxImagePixels, DefaultMaxImageDim, previewFetchMaxWidth)
 				if decErr != nil || img == nil {
 					continue
 				}
@@ -492,25 +586,32 @@ func (s *Service) scoreCandidates(
 	return results
 }
 
-func (s *Service) loadUploadedMaterials(libraryKey string, slots int) []image.Image {
+func (s *Service) loadUploadedMaterials(libraryKey string, slots int, budget *PixelBudget) []image.Image {
 	paths := s.storage.ListMaterialPaths(libraryKey)
 	if len(paths) == 0 {
 		return nil
 	}
 	maxRead := slots
-	if maxRead < 8 {
-		maxRead = 8
+	if maxRead < 1 {
+		maxRead = 1
+	}
+	if maxRead > maxUploadedImages {
+		maxRead = maxUploadedImages
 	}
 	var out []image.Image
 	for _, p := range paths {
 		if len(out) >= maxRead {
 			break
 		}
+		info, err := os.Stat(p)
+		if err != nil || info.IsDir() || info.Size() > MaxMaterialFileBytes {
+			continue
+		}
 		raw, err := os.ReadFile(p)
 		if err != nil {
 			continue
 		}
-		img, err := DecodeImage(raw)
+		img, err := budget.DecodeBounded(raw, DefaultMaxImagePixels, DefaultMaxImageDim, MaxRetainedImageDim)
 		if err != nil {
 			continue
 		}
@@ -519,12 +620,15 @@ func (s *Service) loadUploadedMaterials(libraryKey string, slots int) []image.Im
 	return out
 }
 
-func (s *Service) loadCustomDirMaterials(ctx context.Context, dirPath string, slots int) []image.Image {
-	entries, err := s.host.ListStorageFiles(ctx, "local", dirPath)
+func (s *Service) loadCustomDirMaterials(ctx context.Context, host HostBridge, dirPath string, slots int, budget *PixelBudget) []image.Image {
+	entries, err := host.ListStorageFiles(ctx, "local", dirPath)
 	if err != nil || len(entries) == 0 {
 		return nil
 	}
 	limit := slots
+	if limit < 1 {
+		limit = 1
+	}
 	if limit > maxCustomDirImages {
 		limit = maxCustomDirImages
 	}
@@ -536,7 +640,7 @@ func (s *Service) loadCustomDirMaterials(ctx context.Context, dirPath string, sl
 		if e.IsDir || !isAllowedImageExt(e.Name) {
 			continue
 		}
-		resp, err := s.host.ReadStorageStream(ctx, "local", e.Path, e.PickCode, "")
+		resp, err := host.ReadStorageStream(ctx, "local", e.Path, e.PickCode, "")
 		if err != nil || resp == nil {
 			continue
 		}
@@ -545,7 +649,7 @@ func (s *Service) loadCustomDirMaterials(ctx context.Context, dirPath string, sl
 		if readErr != nil || int64(len(raw)) > MaxMaterialFileBytes {
 			continue
 		}
-		img, decErr := DecodeImage(raw)
+		img, decErr := budget.DecodeBounded(raw, DefaultMaxImagePixels, DefaultMaxImageDim, MaxRetainedImageDim)
 		if decErr != nil {
 			continue
 		}

@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/4Nest/moviepilot-neo-go/pkg/pluginsdk"
 )
@@ -24,6 +25,19 @@ const (
 	DefaultPageHistoryLimit = 50
 	MaxPinnedItems          = 12
 	MaxExcludedItems        = 50
+
+	MaxTitleRunes    = 120
+	MaxSubtitleRunes = 120
+	MinFontSize      = 8
+	MaxFontSize      = 240
+	MinZHFontOffset  = -200
+	MaxZHFontOffset  = 200
+	MinTitleSpacing  = -60
+	MaxTitleSpacing  = 200
+	MinENLineSpacing = -60
+	MaxENLineSpacing = 200
+	MinLetterSpacing = -20
+	MaxLetterSpacing = 80
 )
 
 var (
@@ -38,6 +52,54 @@ var (
 	validBGMode   = map[string]bool{"auto": true, "image": true, "custom": true}
 	validPrimary  = map[string]bool{"auto": true, "true": true, "false": true}
 	validVariants = map[string]bool{"animated": true, "static": true}
+	knownConfigKeys = map[string]bool{
+		"enabled":                          true,
+		"transfer_monitor":                 true,
+		"notify":                           true,
+		"cron":                             true,
+		"rotate_style":                     true,
+		"rotate_cron":                      true,
+		"rotate_styles":                    true,
+		"delay":                            true,
+		"selected_servers":                 true,
+		"include_libraries":                true,
+		"sort_by":                          true,
+		"use_primary":                      true,
+		"cover_style":                      true,
+		"cover_style_base":                 true,
+		"cover_style_variant":              true,
+		"resolution":                       true,
+		"blur_size":                        true,
+		"color_ratio":                      true,
+		"bg_color_mode":                    true,
+		"custom_bg_color":                  true,
+		"title_scale":                      true,
+		"zh_font":                          true,
+		"en_font":                          true,
+		"zh_font_preset":                   true,
+		"en_font_preset":                   true,
+		"zh_font_custom":                   true,
+		"en_font_custom":                   true,
+		"zh_font_size":                     true,
+		"en_font_size":                     true,
+		"zh_font_offset":                   true,
+		"title_spacing":                    true,
+		"en_line_spacing":                  true,
+		"zh_letter_spacing":                true,
+		"en_letter_spacing":                true,
+		"animation_duration":               true,
+		"animation_fps":                    true,
+		"animation_resolution":             true,
+		"animation_format":                 true,
+		"animation_reduce_colors":          true,
+		"animation_image_count":            true,
+		"save_recent_covers":               true,
+		"covers_history_limit_per_library": true,
+		"covers_page_history_limit":        true,
+		"max_cache_mb":                     true,
+		"custom_dir":                       true,
+		"library_overrides":                true,
+	}
 )
 
 // ItemRef represents a pinned or excluded media server item.
@@ -92,8 +154,8 @@ func (o LibraryOverride) EffectiveColor() string {
 
 // Normalize sanitizes a LibraryOverride in place.
 func (o *LibraryOverride) Normalize() {
-	o.Title = strings.TrimSpace(o.Title)
-	o.Subtitle = strings.TrimSpace(o.Subtitle)
+	o.Title = TruncateRunes(strings.TrimSpace(o.Title), MaxTitleRunes)
+	o.Subtitle = TruncateRunes(strings.TrimSpace(o.Subtitle), MaxSubtitleRunes)
 	c := o.EffectiveColor()
 	o.TitleColor = c
 	o.ColorHex = c
@@ -279,12 +341,14 @@ func (c *Config) Normalize() {
 		} else {
 			c.CoverStyleVariant = "static"
 		}
-	} else if norm, base, anim, ok := ParseStyleID(c.CoverStyleBase, defaultAnim); ok {
-		c.CoverStyle = norm
-		c.CoverStyleBase = base
-		if anim {
+	} else if _, base, _, ok := ParseStyleID(c.CoverStyleBase, defaultAnim); ok {
+		num := StyleNumber(base)
+		c.CoverStyleBase = fmt.Sprintf("static_%d", num)
+		if defaultAnim {
+			c.CoverStyle = fmt.Sprintf("animated_%d", num)
 			c.CoverStyleVariant = "animated"
 		} else {
+			c.CoverStyle = c.CoverStyleBase
 			c.CoverStyleVariant = "static"
 		}
 	} else {
@@ -297,18 +361,8 @@ func (c *Config) Normalize() {
 	if !validRes[c.Resolution] {
 		c.Resolution = "720p"
 	}
-	if c.BlurSize < 0 {
-		c.BlurSize = 0
-	}
-	if c.BlurSize > 200 {
-		c.BlurSize = 200
-	}
-	if c.ColorRatio < 0 {
-		c.ColorRatio = 0
-	}
-	if c.ColorRatio > 1 {
-		c.ColorRatio = 1
-	}
+	c.BlurSize = ClampBlurSize(c.BlurSize)
+	c.ColorRatio = ClampColorRatio(c.ColorRatio)
 
 	c.BGColorMode = strings.ToLower(strings.TrimSpace(c.BGColorMode))
 	if !validBGMode[c.BGColorMode] {
@@ -316,15 +370,7 @@ func (c *Config) Normalize() {
 	}
 	c.CustomBGColor = NormalizeHexColor(c.CustomBGColor)
 
-	if c.TitleScale <= 0 {
-		c.TitleScale = 1.0
-	}
-	if c.TitleScale < 0.5 {
-		c.TitleScale = 0.5
-	}
-	if c.TitleScale > 2.0 {
-		c.TitleScale = 2.0
-	}
+	c.TitleScale = ClampTitleScale(c.TitleScale)
 	c.ZHFontPreset = strings.TrimSpace(c.ZHFontPreset)
 	if c.ZHFontPreset == "" {
 		c.ZHFontPreset = "auto"
@@ -341,18 +387,13 @@ func (c *Config) Normalize() {
 	if c.ENFontCustom == "." || c.ENFontCustom == "/" {
 		c.ENFontCustom = ""
 	}
-	if c.ZHFontSize < 0 {
-		c.ZHFontSize = 0
-	}
-	if c.ZHFontSize > 240 {
-		c.ZHFontSize = 240
-	}
-	if c.ENFontSize < 0 {
-		c.ENFontSize = 0
-	}
-	if c.ENFontSize > 240 {
-		c.ENFontSize = 240
-	}
+	c.ZHFontSize = ClampFontSize(c.ZHFontSize)
+	c.ENFontSize = ClampFontSize(c.ENFontSize)
+	c.ZHFontOffset = ClampInt(c.ZHFontOffset, MinZHFontOffset, MaxZHFontOffset)
+	c.TitleSpacing = ClampInt(c.TitleSpacing, MinTitleSpacing, MaxTitleSpacing)
+	c.ENLineSpacing = ClampInt(c.ENLineSpacing, MinENLineSpacing, MaxENLineSpacing)
+	c.ZHLetterSpacing = ClampInt(c.ZHLetterSpacing, MinLetterSpacing, MaxLetterSpacing)
+	c.ENLetterSpacing = ClampInt(c.ENLetterSpacing, MinLetterSpacing, MaxLetterSpacing)
 
 	if c.AnimationDuration <= 0 {
 		c.AnimationDuration = 10
@@ -443,14 +484,25 @@ func (c Config) Validate() error {
 }
 
 // FromMap decodes a persisted host config map on top of defaults.
+// Any decoding error falls back to normalized defaults; use FromMapStrict to inspect errors.
 func FromMap(raw map[string]any) Config {
+	cfg, _ := FromMapStrict(raw)
+	cfg.Normalize()
+	return cfg
+}
+
+// FromMapStrict decodes a persisted host config map on top of defaults and returns any decode error.
+func FromMapStrict(raw map[string]any) (Config, error) {
 	cfg := DefaultConfig()
 	if len(raw) == 0 {
 		cfg.Normalize()
-		return cfg
+		return cfg, nil
 	}
-	_ = cfg.ApplyPatch(raw)
-	return cfg
+	if err := cfg.ApplyPatch(raw); err != nil {
+		cfg.Normalize()
+		return cfg, err
+	}
+	return cfg, nil
 }
 
 // ToMap serializes Config into a map suitable for HostClient.ConfigSave.
@@ -502,21 +554,34 @@ func (c *Config) ApplyPatch(patch map[string]any) error {
 			}
 		}
 	}
-	// If cover_style_base or cover_style_variant is passed without cover_style, keep them coherent.
+	// If cover_style_base or cover_style_variant is passed without cover_style, combine style number and variant explicitly.
 	if _, hasStyle := normalized["cover_style"]; !hasStyle {
 		baseStr, hasBase := normalized["cover_style_base"].(string)
 		varStr, hasVar := normalized["cover_style_variant"].(string)
 		if hasBase || hasVar {
-			b := c.CoverStyleBase
+			styleNum := StyleNumber(c.CoverStyleBase)
+			if strings.TrimSpace(c.CoverStyle) != "" {
+				styleNum = StyleNumber(c.CoverStyle)
+			}
 			if hasBase && strings.TrimSpace(baseStr) != "" {
-				b = baseStr
+				if _, _, _, ok := ParseStyleID(baseStr, false); ok {
+					styleNum = StyleNumber(baseStr)
+				}
 			}
-			v := c.CoverStyleVariant
+			anim := strings.EqualFold(strings.TrimSpace(c.CoverStyleVariant), "animated")
 			if hasVar && strings.TrimSpace(varStr) != "" {
-				v = varStr
+				v := strings.ToLower(strings.TrimSpace(varStr))
+				if validVariants[v] {
+					anim = v == "animated"
+				}
 			}
-			if norm, _, _, ok := ParseStyleID(b, strings.EqualFold(v, "animated")); ok {
-				normalized["cover_style"] = norm
+			normalized["cover_style_base"] = fmt.Sprintf("static_%d", styleNum)
+			if anim {
+				normalized["cover_style"] = fmt.Sprintf("animated_%d", styleNum)
+				normalized["cover_style_variant"] = "animated"
+			} else {
+				normalized["cover_style"] = fmt.Sprintf("static_%d", styleNum)
+				normalized["cover_style_variant"] = "static"
 			}
 		}
 	}
@@ -525,10 +590,12 @@ func (c *Config) ApplyPatch(patch map[string]any) error {
 	if err != nil {
 		return err
 	}
-	if err := json.Unmarshal(raw, c); err != nil {
+	candidate := c.Clone()
+	if err := json.Unmarshal(raw, &candidate); err != nil {
 		return err
 	}
-	c.Normalize()
+	candidate.Normalize()
+	*c = candidate
 	return nil
 }
 
@@ -541,24 +608,149 @@ func (c Config) ExportPreset() PresetBundle {
 	}
 }
 
-// ApplyPreset imports a preset bundle (or partial config map) into Config.
+// ApplyPreset strictly validates and imports a preset bundle (or explicit config map) into Config.
+// On any validation error, the receiver is left unmodified.
 func (c *Config) ApplyPreset(raw map[string]any, merge bool) error {
-	var target map[string]any
-	if inner, ok := raw["preset"].(map[string]any); ok {
-		raw = inner
+	if len(raw) == 0 {
+		return fmt.Errorf("预设内容不能为空")
 	}
-	if innerCfg, ok := raw["config"].(map[string]any); ok {
+
+	cur := raw
+	if presetVal, hasPreset := cur["preset"]; hasPreset {
+		inner, ok := presetVal.(map[string]any)
+		if !ok || len(inner) == 0 {
+			return fmt.Errorf("预设格式无效：preset 必须为非空对象")
+		}
+		cur = inner
+	}
+
+	if pluginVal, hasPlugin := cur["plugin"]; hasPlugin {
+		pluginStr, ok := pluginVal.(string)
+		if !ok || !strings.EqualFold(strings.TrimSpace(pluginStr), "MediaCoverGenerator") {
+			return fmt.Errorf("预设插件标识不匹配（仅支持 MediaCoverGenerator）")
+		}
+	}
+	if verVal, hasVer := cur["version"]; hasVer {
+		verStr, ok := verVal.(string)
+		if !ok || strings.TrimSpace(verStr) == "" {
+			return fmt.Errorf("预设 version 字段无效")
+		}
+	}
+
+	var target map[string]any
+	if cfgVal, hasCfg := cur["config"]; hasCfg {
+		innerCfg, ok := cfgVal.(map[string]any)
+		if !ok || len(innerCfg) == 0 {
+			return fmt.Errorf("预设格式无效：config 必须为非空配置对象")
+		}
 		target = innerCfg
 	} else {
-		target = raw
+		target = make(map[string]any, len(cur))
+		for k, v := range cur {
+			switch k {
+			case "plugin", "version", "merge":
+				continue
+			}
+			target[k] = v
+		}
 	}
-	if !merge {
-		*c = DefaultConfig()
+
+	if len(target) == 0 {
+		return fmt.Errorf("预设中未包含任何有效配置字段")
 	}
-	if err := c.ApplyPatch(target); err != nil {
+	for k := range target {
+		if !knownConfigKeys[k] {
+			return fmt.Errorf("预设包含未识别的配置字段: %s", k)
+		}
+	}
+
+	var candidate Config
+	if merge {
+		candidate = c.Clone()
+	} else {
+		candidate = DefaultConfig()
+	}
+	if err := candidate.ApplyPatch(target); err != nil {
 		return err
 	}
-	return c.Validate()
+	if err := candidate.Validate(); err != nil {
+		return err
+	}
+	*c = candidate
+	return nil
+}
+
+// ClampInt clamps v into [minV, maxV].
+func ClampInt(v, minV, maxV int) int {
+	if v < minV {
+		return minV
+	}
+	if v > maxV {
+		return maxV
+	}
+	return v
+}
+
+// ClampBlurSize clamps backdrop blur radius into [0, 200].
+func ClampBlurSize(v int) int {
+	return ClampInt(v, 0, 200)
+}
+
+// ClampColorRatio clamps color blend ratio into [0, 1].
+func ClampColorRatio(v float64) float64 {
+	if v < 0 {
+		return 0
+	}
+	if v > 1 {
+		return 1
+	}
+	return v
+}
+
+// ClampTitleScale clamps title scale factor into [0.5, 2.0] (<=0 defaults to 1.0).
+func ClampTitleScale(v float64) float64 {
+	if v <= 0 {
+		return 1.0
+	}
+	if v < 0.5 {
+		return 0.5
+	}
+	if v > 2.0 {
+		return 2.0
+	}
+	return v
+}
+
+// ClampFontSize clamps explicit font size to 0 (auto) or [MinFontSize, MaxFontSize].
+func ClampFontSize(v int) int {
+	if v <= 0 {
+		return 0
+	}
+	if v < MinFontSize {
+		return MinFontSize
+	}
+	if v > MaxFontSize {
+		return MaxFontSize
+	}
+	return v
+}
+
+// TruncateRunes limits s to at most maxRunes Unicode runes.
+func TruncateRunes(s string, maxRunes int) string {
+	if maxRunes <= 0 || len(s) <= maxRunes {
+		return s
+	}
+	if utf8.RuneCountInString(s) <= maxRunes {
+		return s
+	}
+	count := 0
+	for i := range s {
+		if count == maxRunes {
+			return s[:i]
+		}
+		count++
+	}
+	return s
 }
 
 // LibraryKey formats the canonical library identifier "<server_id>::<library_id>".

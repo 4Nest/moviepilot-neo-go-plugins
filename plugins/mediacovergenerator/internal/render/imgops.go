@@ -1,6 +1,7 @@
 package render
 
 import (
+	"errors"
 	"image"
 	"image/color"
 	"math"
@@ -98,6 +99,11 @@ func cloneNRGBA(src *image.NRGBA) *image.NRGBA {
 	return dst
 }
 
+const (
+	maxSourceNRGBADim    = 2048
+	maxSourceNRGBAPixels = 16_000_000
+)
+
 func toNRGBA(img image.Image) *image.NRGBA {
 	if img == nil {
 		return newNRGBA(1, 1, color.NRGBA{0, 0, 0, 255})
@@ -106,6 +112,18 @@ func toNRGBA(img image.Image) *image.NRGBA {
 	w, h := b.Dx(), b.Dy()
 	if w < 1 || h < 1 {
 		return newNRGBA(1, 1, color.NRGBA{0, 0, 0, 255})
+	}
+	// Guard against oversized external images by downsampling directly without full-size copy.
+	if w > maxSourceNRGBADim*2 || h > maxSourceNRGBADim*2 || int64(w)*int64(h) > maxSourceNRGBAPixels {
+		scale := float64(maxSourceNRGBADim) / float64(w)
+		if h > w {
+			scale = float64(maxSourceNRGBADim) / float64(h)
+		}
+		nw := max(1, int(math.Round(float64(w)*scale)))
+		nh := max(1, int(math.Round(float64(h)*scale)))
+		dst := image.NewNRGBA(image.Rect(0, 0, nw, nh))
+		xdraw.BiLinear.Scale(dst, dst.Bounds(), img, b, xdraw.Src, nil)
+		return dst
 	}
 	if n, ok := img.(*image.NRGBA); ok && b.Min.X == 0 && b.Min.Y == 0 {
 		return n
@@ -1453,9 +1471,13 @@ func (p *pictureItem) cover(w, h int) *image.NRGBA {
 	return src.cropBox(w, h, x0, y0, x1, y1)
 }
 
-// buildPictures wraps input images (+ optional AltImages) and falls back to stylish synthetic
-// gradient plates if zero images are supplied, so preview never crashes.
-func buildPictures(images, altImages []image.Image, minCount int, aspectHint string) []*pictureItem {
+// ErrNoUsableImages is returned when real cover rendering receives zero usable input images
+// and AllowSyntheticPlaceholder is false.
+var ErrNoUsableImages = errors.New("没有可用的封面素材图像，已中止渲染以保护现有封面")
+
+// buildPictures wraps input images (+ optional AltImages paired by exact index i).
+// Synthetic studio gradient plates are ONLY generated when allowSynthetic is true (live preview / examples).
+func buildPictures(images, altImages []image.Image, minCount int, aspectHint string, allowSynthetic bool) ([]*pictureItem, error) {
 	var pics []*pictureItem
 	for i, img := range images {
 		if img == nil {
@@ -1468,9 +1490,12 @@ func buildPictures(images, altImages []image.Image, minCount int, aspectHint str
 		pics = append(pics, &pictureItem{sources: srcs})
 	}
 	if len(pics) > 0 {
-		return pics
+		return pics, nil
 	}
-	// Graceful empty-image fallback: create rich studio gradient plates with subtle luminous geometry.
+	if !allowSynthetic {
+		return nil, ErrNoUsableImages
+	}
+	// Synthetic studio gradient plates (explicitly opted in for previews & examples).
 	if minCount < 1 {
 		minCount = 4
 	}
@@ -1493,7 +1518,7 @@ func buildPictures(images, altImages []image.Image, minCount int, aspectHint str
 		plate := makeStudioPlate(pw, ph, pal[0], pal[1], float64(i)*0.7)
 		pics = append(pics, &pictureItem{sources: []*sourceImg{newSourceImg(plate)}})
 	}
-	return pics
+	return pics, nil
 }
 
 func makeStudioPlate(w, h int, c0, c1 rgb, seed float64) *image.NRGBA {

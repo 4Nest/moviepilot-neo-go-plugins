@@ -40,6 +40,15 @@ const INITIAL_STATE: WorkshopState = {
   history: [],
   fonts: { zh: [], en: [], uploaded: [], builtin: [] },
   capabilities: { has_ffmpeg: false, supports_gif: false, supports_webp: false, ffmpeg_path: '' },
+  hostCapabilities: {
+    core_version: '',
+    mediaserver_library_media: true,
+    mediaserver_artwork_write: true,
+    media_exists_libraries: true,
+    event_media_scraped_details: true,
+    ui_directory_picker: true,
+  },
+  discoveryError: '',
   cache: { total_bytes: 0, total_mb: 0, max_cache_mb: 256, cover_count: 0, material_count: 0, font_count: 0 },
   task: { running: false, done: 0, total: 0, current: '', library: '', last_error: '' },
   builtinSubtitles: {},
@@ -252,13 +261,15 @@ export default function MediaCoverGeneratorPanel({
   const [lightboxItem, setLightboxItem] = useState<HistoryEntry | null>(null)
   const [presetMode, setPresetMode] = useState<'export' | 'import' | null>(null)
   const [presetExportJson, setPresetExportJson] = useState('')
-  const [cleanCacheScope, setCleanCacheScope] = useState<'history' | 'all' | null>(null)
+  const [cleanCacheScope, setCleanCacheScope] = useState<'history' | 'materials' | 'all' | null>(null)
   const [cleaningCache, setCleaningCache] = useState(false)
   const [batchConfirm, setBatchConfirm] = useState<BatchConfirmState | null>(null)
   const [batchRunning, setBatchRunning] = useState(false)
 
   const settingsDirtyRef = useRef(settingsDirty)
   settingsDirtyRef.current = settingsDirty
+  const dirtyKeysRef = useRef<Set<string>>(new Set())
+  const draftBaseRef = useRef<WorkshopConfig>(deepClone(DEFAULT_CONFIG))
   const galleryTargetRef = useRef(galleryTargetLib)
   galleryTargetRef.current = galleryTargetLib
   const wasRunningRef = useRef(false)
@@ -271,8 +282,21 @@ export default function MediaCoverGeneratorPanel({
         const next = await client.getState()
         setState(next)
         setLoadError('')
-        if (!settingsDirtyRef.current) {
+        draftBaseRef.current = deepClone(next.config)
+        if (!settingsDirtyRef.current || dirtyKeysRef.current.size === 0) {
+          dirtyKeysRef.current.clear()
           setDraft(deepClone(next.config))
+        } else {
+          // Keep user-edited keys intact while refreshing untouched server fields.
+          setDraft(prev => {
+            const merged = deepClone(next.config)
+            for (const key of dirtyKeysRef.current) {
+              if (key in prev) {
+                merged[key] = deepClone(prev[key])
+              }
+            }
+            return merged
+          })
         }
         if (!initialSyncedRef.current) {
           initialSyncedRef.current = true
@@ -402,7 +426,11 @@ export default function MediaCoverGeneratorPanel({
         }
       } else {
         const res = await client.rotateStyles(batchConfirm.generateAfter)
-        toast?.success?.(res.message || '风格轮换已执行')
+        const rotatedCount =
+          res.data?.rotated && typeof res.data.rotated === 'object'
+            ? Object.keys(res.data.rotated).length
+            : 0
+        toast?.success?.(res.message || (rotatedCount > 0 ? `已轮换 ${rotatedCount} 个媒体库风格` : '风格轮换已执行'))
         setBatchConfirm(null)
         await loadState({ silent: true })
       }
@@ -414,6 +442,9 @@ export default function MediaCoverGeneratorPanel({
   }
 
   const handleDraftChange = useCallback((patch: Partial<WorkshopConfig>, triggerPreview = false) => {
+    for (const key of Object.keys(patch)) {
+      dirtyKeysRef.current.add(key)
+    }
     setDraft(prev => ({ ...prev, ...patch }))
     setSettingsDirty(true)
     if (triggerPreview) {
@@ -424,11 +455,38 @@ export default function MediaCoverGeneratorPanel({
   const handleSaveSettings = async () => {
     setSavingSettings(true)
     try {
-      const payload = deepClone(draft)
-      payload.delay = Math.max(5, Number(payload.delay || 60))
-      payload.covers_history_limit_per_library = Math.max(1, Number(payload.covers_history_limit_per_library || 10))
-      payload.max_cache_mb = Math.max(32, Number(payload.max_cache_mb || 256))
-      const res = await client.saveConfig(payload)
+      const base = draftBaseRef.current
+      const patch: Partial<WorkshopConfig> = {}
+      for (const key of dirtyKeysRef.current) {
+        const nextVal = draft[key]
+        const prevVal = base[key]
+        if (JSON.stringify(nextVal) !== JSON.stringify(prevVal)) {
+          patch[key] = deepClone(nextVal)
+        }
+      }
+      if ('delay' in patch) {
+        patch.delay = Math.max(5, Number(patch.delay ?? 60))
+      }
+      if ('covers_history_limit_per_library' in patch) {
+        patch.covers_history_limit_per_library = Math.max(1, Number(patch.covers_history_limit_per_library ?? 10))
+      }
+      if ('max_cache_mb' in patch) {
+        patch.max_cache_mb = Math.max(16, Number(patch.max_cache_mb ?? 256))
+      }
+      if ('blur_size' in patch) {
+        patch.blur_size = Math.max(0, Math.min(200, Number(patch.blur_size ?? 50)))
+      }
+      if ('color_ratio' in patch) {
+        patch.color_ratio = Math.max(0, Math.min(1, Number(patch.color_ratio ?? 0.8)))
+      }
+      if (Object.keys(patch).length === 0) {
+        dirtyKeysRef.current.clear()
+        setSettingsDirty(false)
+        toast?.info?.('没有需要保存的配置变更')
+        return
+      }
+      const res = await client.saveConfig(patch)
+      dirtyKeysRef.current.clear()
       setSettingsDirty(false)
       toast?.success?.(res.message || '工坊设置已保存')
       await loadState({ silent: true })
@@ -440,6 +498,7 @@ export default function MediaCoverGeneratorPanel({
   }
 
   const handleDiscardSettings = () => {
+    dirtyKeysRef.current.clear()
     setDraft(deepClone(state.config))
     setSettingsDirty(false)
     toast?.info?.('已还原未保存的设置更改')
@@ -627,6 +686,28 @@ export default function MediaCoverGeneratorPanel({
           无法连接到动态封面工坊后端：{loadError}
         </InlineNote>
       )}
+
+      {!loading && state.discoveryError && (
+        <InlineNote tone="warn">
+          媒体服务器发现异常：{state.discoveryError}
+        </InlineNote>
+      )}
+
+      {!loading &&
+        (!state.hostCapabilities.mediaserver_library_media ||
+          !state.hostCapabilities.mediaserver_artwork_write) && (
+          <InlineNote tone="warn">
+            当前宿主版本{state.hostCapabilities.core_version ? `（${state.hostCapabilities.core_version}）` : ''}
+            未提供完整的媒体服务器桥接能力（
+            {[
+              !state.hostCapabilities.mediaserver_library_media ? '媒体库条目检索' : '',
+              !state.hostCapabilities.mediaserver_artwork_write ? '媒体库封面写入' : '',
+            ]
+              .filter(Boolean)
+              .join('、')}
+            ），部分封面选图或写入功能将受限。
+          </InlineNote>
+        )}
 
       {!loading && !state.capabilities.has_ffmpeg && (
         <InlineNote tone="warn">
@@ -1152,6 +1233,7 @@ export default function MediaCoverGeneratorPanel({
         library={editingLibrary}
         styles={state.styles}
         builtinSubtitles={state.builtinSubtitles}
+        canUseDirectoryPicker={state.hostCapabilities.ui_directory_picker}
         client={client}
         sdk={sdk}
         onClose={() => setEditingLibKey(null)}
@@ -1177,13 +1259,14 @@ export default function MediaCoverGeneratorPanel({
         sdk={sdk}
         onClose={() => setPresetMode(null)}
         onImported={async () => {
+          dirtyKeysRef.current.clear()
           setSettingsDirty(false)
           await loadState({ silent: true })
         }}
       />
 
       {/* 弹窗 4：顺序分配 / 立即轮换确认 */}
-      <Dialog open={Boolean(batchConfirm)} onOpenChange={open => !open && setBatchConfirm(null)}>
+      <Dialog open={Boolean(batchConfirm)} onOpenChange={(open: boolean) => !open && setBatchConfirm(null)}>
         <DialogContent size="sm">
           <DialogHeader>
             <DialogTitle>
@@ -1222,14 +1305,28 @@ export default function MediaCoverGeneratorPanel({
       {/* 弹窗 5：清理缓存二次确认 */}
       <ConfirmDialog
         open={Boolean(cleanCacheScope)}
-        onOpenChange={open => !open && setCleanCacheScope(null)}
-        title={cleanCacheScope === 'history' ? '清理历史封面' : '清理全部本地缓存'}
+        onOpenChange={(open: boolean) => !open && setCleanCacheScope(null)}
+        title={
+          cleanCacheScope === 'history'
+            ? '清理历史封面'
+            : cleanCacheScope === 'materials'
+              ? '清空自定义上传素材'
+              : '清理生成历史与选图缓存'
+        }
         description={
           cleanCacheScope === 'history'
-            ? '确定要清理全部本地历史封面记录吗？清理后不可恢复（不影响媒体服务器已生效的封面）。'
-            : '确定要清理全部本地缓存（历史封面 + 临时渲染缓存）吗？清理后不可恢复（不影响媒体服务器已生效的封面）。'
+            ? `确定要清理全部本地历史封面记录（共 ${state.cache.cover_count} 张）吗？清理后不可恢复，不会删除已上传的自定义素材原图，也不影响媒体服务器已生效的封面。`
+            : cleanCacheScope === 'materials'
+              ? `高危操作：确定要永久删除全部自定义上传素材原图（当前共 ${state.cache.material_count} 张）吗？删除后无法恢复，后续生成将回退使用媒体服务器剧照或自定义目录。`
+              : '确定要清理全部生成历史封面与选图去重缓存吗？此操作不会删除您手动上传的自定义素材原图，也不影响媒体服务器已生效的封面。'
         }
-        confirmText="确认清理"
+        confirmText={
+          cleanCacheScope === 'materials'
+            ? '永久清空素材'
+            : cleanCacheScope === 'history'
+              ? '确认清理历史'
+              : '确认清理缓存'
+        }
         tone="danger"
         loading={cleaningCache}
         onConfirm={handleConfirmCleanCache}

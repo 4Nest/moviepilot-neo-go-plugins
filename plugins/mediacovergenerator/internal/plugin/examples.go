@@ -212,15 +212,18 @@ func (p *Plugin) renderExampleJPEG(ctx context.Context, styleNum int) ([]byte, e
 	}
 
 	req := render.RenderRequest{
-		StyleID:     spec.BaseID,
-		Animated:    false,
-		Title:       meta.title,
-		Subtitle:    meta.subtitle,
-		Resolution:  "480p",
-		BlurSize:    16,
-		ColorRatio:  0.80,
-		BGColorMode: "auto",
-		Images:      cleanRoomSampleImages(spec.Aspect, styleNum-1),
+		StyleID:                   spec.BaseID,
+		Animated:                  false,
+		Title:                     meta.title,
+		Subtitle:                  meta.subtitle,
+		Resolution:                "480p",
+		BlurSize:                  16,
+		BlurSizeSet:               true,
+		ColorRatio:                0.80,
+		ColorRatioSet:             true,
+		AllowSyntheticPlaceholder: true,
+		BGColorMode:               "auto",
+		Images:                    cleanRoomSampleImages(spec.Aspect, styleNum-1),
 		Typography: render.TypographyConfig{
 			ZHFontPath:       zhPath,
 			ENFontPath:       enPath,

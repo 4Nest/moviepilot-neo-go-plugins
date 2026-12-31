@@ -14,10 +14,6 @@ order: 36
 auth_level: 1
 binary: mediacovergenerator
 
-requires:
-  binaries:
-    - ffmpeg
-
 resources:
   max_memory_mb: 768
 
@@ -29,6 +25,7 @@ permissions:
   - mediaserver:read
   - mediaserver:write
   - storage:read
+  - user:read
   - notify:send
   - ui:esm
 

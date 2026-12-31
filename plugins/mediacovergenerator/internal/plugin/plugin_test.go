@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"image"
 	"image/color"
@@ -16,8 +17,10 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -27,18 +30,29 @@ import (
 )
 
 type fakeHost struct {
-	mu           sync.Mutex
-	servers      []pluginsdk.MediaServerSummary
-	libraries    map[string][]pluginsdk.MediaServerLibrary
-	items        map[string][]pluginsdk.MediaServerLibraryItem
-	images       map[string][]byte
-	savedConfigs []map[string]any
-	kv           map[string]any
-	uploads      []string
-	uploadedCTs  []string
-	messages     []pluginsdk.NotifyMessageRequest
-	editedMsgs   []pluginsdk.NotifyMessageRequest
-	existsResp   *pluginsdk.MediaExistsResponse
+	mu               sync.Mutex
+	servers          []pluginsdk.MediaServerSummary
+	listServersErr   error
+	libraries        map[string][]pluginsdk.MediaServerLibrary
+	items            map[string][]pluginsdk.MediaServerLibraryItem
+	images           map[string][]byte
+	savedConfigs     []map[string]any
+	currentConfig    map[string]any
+	configRev        int
+	configSaveErr    error
+	casUnsupported   bool
+	conflictNextSave bool
+	kv               map[string]any
+	uploads          []string
+	uploadedCTs      []string
+	uploadHook       func(server, libID string)
+	messages         []pluginsdk.NotifyMessageRequest
+	editedMsgs       []pluginsdk.NotifyMessageRequest
+	sendMsgHook      func(req pluginsdk.NotifyMessageRequest)
+	existsResp       *pluginsdk.MediaExistsResponse
+	existsHook       func(req pluginsdk.MediaExistsRequest) (*pluginsdk.MediaExistsResponse, error)
+	tgApprovers      map[string]bool
+	mpUsers          []pluginsdk.MPUserSummary
 }
 
 func newFakeHost() *fakeHost {
@@ -67,24 +81,55 @@ func newFakeHost() *fakeHost {
 			"m2": jpg,
 			"s1": jpg,
 		},
-		kv: map[string]any{},
+		configRev: 1,
+		kv:        map[string]any{},
 		existsResp: &pluginsdk.MediaExistsResponse{
 			Exists: true,
 			Locations: []pluginsdk.MediaExistsLocation{
 				{ServerID: "emby1", LibraryIDs: []string{"lib1"}},
 			},
 		},
+		tgApprovers: map[string]bool{
+			"tg-admin": true,
+		},
+		mpUsers: []pluginsdk.MPUserSummary{
+			{ID: 1, Name: "admin", IsActive: true, IsSuperuser: true},
+			{ID: 2, Name: "alice", IsActive: true, IsSuperuser: false},
+			{ID: 3, Name: "disabled_admin", IsActive: false, IsSuperuser: true},
+		},
 	}
 }
 
+func cloneAnyMap(in map[string]any) map[string]any {
+	if in == nil {
+		return nil
+	}
+	b, _ := json.Marshal(in)
+	var out map[string]any
+	_ = json.Unmarshal(b, &out)
+	return out
+}
+
 func (f *fakeHost) ListMediaServers(ctx context.Context) ([]pluginsdk.MediaServerSummary, error) {
-	return f.servers, nil
+	f.mu.Lock()
+	err := f.listServersErr
+	srvs := append([]pluginsdk.MediaServerSummary(nil), f.servers...)
+	f.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	return srvs, nil
 }
 func (f *fakeHost) ListMediaServerLibraries(ctx context.Context, server string) ([]pluginsdk.MediaServerLibrary, error) {
-	return f.libraries[server], nil
+	f.mu.Lock()
+	libs := append([]pluginsdk.MediaServerLibrary(nil), f.libraries[server]...)
+	f.mu.Unlock()
+	return libs, nil
 }
 func (f *fakeHost) ListMediaServerLibraryItems(ctx context.Context, server, libraryID string, q pluginsdk.MediaServerLibraryItemsQuery) (*pluginsdk.MediaServerLibraryItemsResponse, error) {
-	list := f.items[libraryID]
+	f.mu.Lock()
+	list := append([]pluginsdk.MediaServerLibraryItem(nil), f.items[libraryID]...)
+	f.mu.Unlock()
 	return &pluginsdk.MediaServerLibraryItemsResponse{
 		LibraryID: libraryID,
 		Total:     len(list),
@@ -93,12 +138,21 @@ func (f *fakeHost) ListMediaServerLibraryItems(ctx context.Context, server, libr
 	}, nil
 }
 func (f *fakeHost) GetMediaServerItemImage(ctx context.Context, server, itemID string, q pluginsdk.MediaServerItemImageQuery) (*pluginsdk.MediaServerItemImageResponse, error) {
+	f.mu.Lock()
+	img := f.images[itemID]
+	f.mu.Unlock()
 	return &pluginsdk.MediaServerItemImageResponse{
-		Data:        f.images[itemID],
+		Data:        img,
 		ContentType: "image/jpeg",
 	}, nil
 }
 func (f *fakeHost) SetMediaServerLibraryPrimaryImage(ctx context.Context, server, libraryID string, data []byte, ct string) (*pluginsdk.SetMediaServerLibraryPrimaryImageResponse, error) {
+	f.mu.Lock()
+	hook := f.uploadHook
+	f.mu.Unlock()
+	if hook != nil {
+		hook(server, libraryID)
+	}
 	f.mu.Lock()
 	f.uploads = append(f.uploads, server+"::"+libraryID)
 	f.uploadedCTs = append(f.uploadedCTs, ct)
@@ -112,7 +166,14 @@ func (f *fakeHost) SetMediaServerLibraryPrimaryImage(ctx context.Context, server
 	}, nil
 }
 func (f *fakeHost) CheckMediaExists(ctx context.Context, req pluginsdk.MediaExistsRequest) (*pluginsdk.MediaExistsResponse, error) {
-	return f.existsResp, nil
+	f.mu.Lock()
+	hook := f.existsHook
+	resp := f.existsResp
+	f.mu.Unlock()
+	if hook != nil {
+		return hook(req)
+	}
+	return resp, nil
 }
 func (f *fakeHost) ListStorageFiles(ctx context.Context, storage, dirPath string) ([]pluginsdk.StorageEntry, error) {
 	return nil, nil
@@ -120,11 +181,69 @@ func (f *fakeHost) ListStorageFiles(ctx context.Context, storage, dirPath string
 func (f *fakeHost) ReadStorageStream(ctx context.Context, storage, filePath, pickCode, rangeHeader string) (*http.Response, error) {
 	return &http.Response{StatusCode: 404, Body: io.NopCloser(bytes.NewReader(nil))}, nil
 }
+func (f *fakeHost) ConfigGetWithRevision(ctx context.Context) (map[string]any, string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.casUnsupported {
+		return nil, "", pluginsdk.ErrUnsupportedCapability
+	}
+	return cloneAnyMap(f.currentConfig), strconv.Itoa(f.configRev), nil
+}
+func (f *fakeHost) ConfigSaveIfMatch(ctx context.Context, cfg map[string]any, ifMatch string) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.casUnsupported {
+		return "", pluginsdk.ErrUnsupportedCapability
+	}
+	if f.configSaveErr != nil {
+		return "", f.configSaveErr
+	}
+	if f.conflictNextSave {
+		f.conflictNextSave = false
+		f.configRev++
+		return "", &pluginsdk.ConfigConflictError{
+			StatusCode:      http.StatusPreconditionFailed,
+			CurrentRevision: strconv.Itoa(f.configRev),
+			Message:         "simulated CAS conflict",
+		}
+	}
+	if strings.TrimSpace(ifMatch) != strconv.Itoa(f.configRev) {
+		return "", &pluginsdk.ConfigConflictError{
+			StatusCode:      http.StatusPreconditionFailed,
+			CurrentRevision: strconv.Itoa(f.configRev),
+			Message:         "revision mismatch",
+		}
+	}
+	f.configRev++
+	cp := cloneAnyMap(cfg)
+	f.currentConfig = cp
+	f.savedConfigs = append(f.savedConfigs, cp)
+	return strconv.Itoa(f.configRev), nil
+}
 func (f *fakeHost) ConfigSave(ctx context.Context, cfg map[string]any) error {
 	f.mu.Lock()
-	f.savedConfigs = append(f.savedConfigs, cfg)
-	f.mu.Unlock()
+	defer f.mu.Unlock()
+	if f.configSaveErr != nil {
+		return f.configSaveErr
+	}
+	f.configRev++
+	cp := cloneAnyMap(cfg)
+	f.currentConfig = cp
+	f.savedConfigs = append(f.savedConfigs, cp)
 	return nil
+}
+func (f *fakeHost) CheckTGApprover(ctx context.Context, req pluginsdk.CheckTGApproverRequest) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.tgApprovers[req.UserID] || f.tgApprovers[req.Username] {
+		return true, nil
+	}
+	return false, nil
+}
+func (f *fakeHost) ListMPUsers(ctx context.Context) ([]pluginsdk.MPUserSummary, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]pluginsdk.MPUserSummary(nil), f.mpUsers...), nil
 }
 func (f *fakeHost) KVGet(ctx context.Context, key string, dst any) (bool, error) {
 	f.mu.Lock()
@@ -145,8 +264,12 @@ func (f *fakeHost) KVSet(ctx context.Context, key string, value any) error {
 }
 func (f *fakeHost) SendMessage(ctx context.Context, req pluginsdk.NotifyMessageRequest) (*pluginsdk.NotifySendResponse, error) {
 	f.mu.Lock()
+	hook := f.sendMsgHook
 	f.messages = append(f.messages, req)
 	f.mu.Unlock()
+	if hook != nil {
+		hook(req)
+	}
 	return &pluginsdk.NotifySendResponse{Success: true, MessageID: "msg-1"}, nil
 }
 func (f *fakeHost) EditMessage(ctx context.Context, req pluginsdk.NotifyMessageRequest) error {
@@ -178,8 +301,9 @@ func pluginRootDir() string {
 	return filepath.Clean(filepath.Join(filepath.Dir(file), "..", ".."))
 }
 
-func TestManifestValidation(t *testing.T) {
-	m, err := pluginsdk.LoadManifestFile(filepath.Join(pluginRootDir(), "manifest.yaml"))
+func TestManifestValidationAndLicenses(t *testing.T) {
+	root := pluginRootDir()
+	m, err := pluginsdk.LoadManifestFile(filepath.Join(root, "manifest.yaml"))
 	if err != nil {
 		t.Fatalf("manifest.yaml validation failed: %v", err)
 	}
@@ -191,6 +315,27 @@ func TestManifestValidation(t *testing.T) {
 	}
 	if len(m.Commands) != 2 {
 		t.Fatalf("expected 2 commands, got %d", len(m.Commands))
+	}
+	// P2-12: ffmpeg must be optional (not in requires.binaries).
+	for _, bin := range m.Requires.Binaries {
+		if strings.EqualFold(bin, "ffmpeg") {
+			t.Fatalf("ffmpeg must NOT be in manifest requires.binaries so static fallback works")
+		}
+	}
+	// P1-10/P3-02 & P0-01: manifest declares config:read and user:read.
+	if !m.HasPermission(pluginsdk.PermConfigRead) || !m.HasPermission(pluginsdk.PermUserRead) {
+		t.Fatalf("expected config:read and user:read permissions in manifest, got %v", m.Permissions)
+	}
+	// P2-15: THIRD_PARTY_LICENSES.txt exists and covers linked dependencies.
+	licBytes, err := os.ReadFile(filepath.Join(root, "THIRD_PARTY_LICENSES.txt"))
+	if err != nil {
+		t.Fatalf("THIRD_PARTY_LICENSES.txt missing: %v", err)
+	}
+	licText := string(licBytes)
+	for _, dep := range []string{"golang.org/x/image", "golang.org/x/sys", "gopkg.in/yaml.v3"} {
+		if !strings.Contains(licText, dep) {
+			t.Fatalf("THIRD_PARTY_LICENSES.txt missing notice for %s", dep)
+		}
 	}
 }
 
@@ -231,6 +376,15 @@ func TestInitAndDualDynamicCrons(t *testing.T) {
 	})
 	if err != nil || !resp2.OK || resp2.CronJobs == nil || len(resp2.CronJobs) != 0 {
 		t.Fatalf("expected non-nil empty crons after clearing, got %+v err=%v", resp2, err)
+	}
+
+	// P1-11: malformed config field type must be rejected by Init.
+	respBad, err := p.Init(context.Background(), nil, pluginsdk.InitRequest{
+		PluginID: PluginID,
+		Config:   map[string]any{"blur_size": "not-a-number"},
+	})
+	if err != nil || respBad.OK {
+		t.Fatalf("expected Init to reject invalid config type, got resp=%+v err=%v", respBad, err)
 	}
 }
 
@@ -274,9 +428,9 @@ func TestProxyEndpointsAndGenerationFlow(t *testing.T) {
 		}
 	}
 
-	// 3. POST /live_preview
+	// 3. POST /live_preview (including explicit blur_size=0 and color_ratio=0)
 	rec = httptest.NewRecorder()
-	p.ServeProxyHTTP(rec, httptest.NewRequest(http.MethodPost, "/live_preview", strings.NewReader(`{"style_id":"static_2","title":"科幻电影","subtitle":"SCI-FI"}`)))
+	p.ServeProxyHTTP(rec, httptest.NewRequest(http.MethodPost, "/live_preview", strings.NewReader(`{"style_id":"static_2","title":"科幻电影","subtitle":"SCI-FI","blur_size":0,"color_ratio":0}`)))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("POST /live_preview status=%d body=%s", rec.Code, rec.Body.String())
 	}
@@ -331,7 +485,7 @@ func TestProxyEndpointsAndGenerationFlow(t *testing.T) {
 	rec = httptest.NewRecorder()
 	p.ServeProxyHTTP(rec, httptest.NewRequest(http.MethodPost, "/apply_saved_cover", strings.NewReader(`{"file":"`+hist[0].File+`"}`)))
 	if rec.Code != http.StatusOK || len(fh.uploads) != 2 {
-		t.Fatalf("POST /apply_saved_cover failed: %d uploads=%d", rec.Code, len(fh.uploads))
+		t.Fatalf("POST /apply_saved_cover failed: %d uploads=%d body=%s", rec.Code, len(fh.uploads), rec.Body.String())
 	}
 
 	// 7. POST /upload_material via JSON base64 AND POST /upload_font via multipart
@@ -366,11 +520,29 @@ func TestProxyEndpointsAndGenerationFlow(t *testing.T) {
 		t.Fatalf("GET /library_items search failed: %s", rec.Body.String())
 	}
 
-	// 9. POST /export_preset & /import_preset
+	// 9. GET /export_preset & POST /import_preset
 	rec = httptest.NewRecorder()
 	p.ServeProxyHTTP(rec, httptest.NewRequest(http.MethodGet, "/export_preset", nil))
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "MediaCoverGenerator") {
 		t.Fatalf("GET /export_preset failed: %s", rec.Body.String())
+	}
+
+	// 10. P2-16: POST /delete_saved_cover clears stale filename from library_status & /state
+	rec = httptest.NewRecorder()
+	p.ServeProxyHTTP(rec, httptest.NewRequest(http.MethodPost, "/delete_saved_cover", strings.NewReader(`{"file":"`+hist[0].File+`"}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /delete_saved_cover failed: %d %s", rec.Code, rec.Body.String())
+	}
+	rec = httptest.NewRecorder()
+	p.ServeProxyHTTP(rec, httptest.NewRequest(http.MethodGet, "/state", nil))
+	var afterDel struct {
+		Data StatePayload `json:"data"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &afterDel)
+	for _, lv := range afterDel.Data.Libraries {
+		if lv.Key == "emby1::lib1" && lv.LatestCoverFile != "" {
+			t.Fatalf("expected deleted cover filename cleared from /state, got %q", lv.LatestCoverFile)
+		}
 	}
 }
 
@@ -415,110 +587,695 @@ func TestDashboardAndMCPTools(t *testing.T) {
 	}
 }
 
-func TestEventsDebounceAndInteractiveCommands(t *testing.T) {
+// Regression test for P0-01: chat/event authorization bypass prevention.
+func TestP001_ChatEventAuthorizationEnforcement(t *testing.T) {
 	fh := newFakeHost()
 	p := NewForTest(fh, pluginRootDir(), t.TempDir(), nil)
 	defer p.Stop(context.Background())
 
-	// Transfer complete schedules debounced regen for emby1::lib1.
-	err := p.OnEvent(context.Background(), pluginsdk.PluginEvent{
-		Type: pluginsdk.EventTransferComplete,
+	cfg := p.getConfig()
+	cfg.CoverStyle = "static_1"
+	cfg.CoverStyleBase = "static_1"
+	cfg.CoverStyleVariant = "static"
+	p.setConfigInMemory(cfg)
+
+	// 1. Ordinary web user (IsSuperuser=false) running /update_covers -> DENIED!
+	_ = p.OnEvent(context.Background(), pluginsdk.PluginEvent{
+		Type: pluginsdk.EventPluginAction,
 		Payload: map[string]any{
-			"title":   "Dune",
-			"year":    "2021",
-			"success": true,
+			"plugin_id": PluginID,
+			"command":   "/update_covers",
+			"channel":   "web",
+			"userid":    "alice",
+			"username":  "alice",
+			"chat_id":   "alice",
 		},
 	})
-	if err != nil {
-		t.Fatalf("OnEvent transfer.complete failed: %v", err)
+	if p.TaskSnapshot().Running || len(fh.uploads) != 0 {
+		t.Fatalf("ordinary web user must NOT start generation")
 	}
-	p.debounceMu.Lock()
-	_, queued := p.pendingLibs["emby1::lib1"]
-	hasTimer := p.debounceTimer != nil
-	p.debounceMu.Unlock()
-	if !queued || !hasTimer {
-		t.Fatalf("expected emby1::lib1 queued in debounce window, queued=%v hasTimer=%v", queued, hasTimer)
+	if len(fh.messages) != 1 || !strings.Contains(fh.messages[0].Text, "权限不足") {
+		t.Fatalf("expected permission-denied reply to ordinary web user, got %+v", fh.messages)
 	}
 
-	// Interactive command /cover_menu sends 2-page button menu (page 1 = 01..08 + Next).
+	// 2. Ordinary web user sending plain text "mcg:style:9" via message.action -> IGNORED (not callback_data)!
+	_ = p.OnEvent(context.Background(), pluginsdk.PluginEvent{
+		Type: pluginsdk.EventMessageAction,
+		Payload: map[string]any{
+			"channel": "web",
+			"user":    "alice",
+			"text":    "mcg:style:9",
+		},
+	})
+	if config.StyleNumber(p.getConfig().CoverStyle) != 1 {
+		t.Fatalf("plain text web message must NOT change cover style, got %q", p.getConfig().CoverStyle)
+	}
+
+	// 3. Unverified Telegram user clicking mcg:style:12 -> DENIED!
+	_ = p.OnEvent(context.Background(), pluginsdk.PluginEvent{
+		Type: pluginsdk.EventMessageAction,
+		Payload: map[string]any{
+			"callback_data": "mcg:style:12",
+			"channel":       "telegram",
+			"chat_id":       "999",
+			"userid":        "tg-stranger",
+			"username":      "stranger",
+			"message_id":    "m-9",
+		},
+	})
+	if config.StyleNumber(p.getConfig().CoverStyle) != 1 {
+		t.Fatalf("unverified TG user must NOT change cover style, got %q", p.getConfig().CoverStyle)
+	}
+	if len(fh.messages) < 2 || !strings.Contains(fh.messages[len(fh.messages)-1].Text, "权限不足") {
+		t.Fatalf("expected permission-denied reply for unverified TG user, got %+v", fh.messages)
+	}
+
+	// 4. Disabled superuser on web -> DENIED!
+	_ = p.OnEvent(context.Background(), pluginsdk.PluginEvent{
+		Type: pluginsdk.EventPluginAction,
+		Payload: map[string]any{
+			"plugin_id": PluginID,
+			"command":   "/cover_menu",
+			"channel":   "web",
+			"userid":    "disabled_admin",
+			"username":  "disabled_admin",
+			"chat_id":   "disabled_admin",
+		},
+	})
+	if !strings.Contains(fh.messages[len(fh.messages)-1].Text, "权限不足") {
+		t.Fatalf("disabled superuser must be denied, got %+v", fh.messages[len(fh.messages)-1])
+	}
+
+	// 5. Missing identity or unknown channel -> fail closed!
+	_ = p.OnEvent(context.Background(), pluginsdk.PluginEvent{
+		Type: pluginsdk.EventMessageAction,
+		Payload: map[string]any{
+			"callback_data": "mcg:style:10",
+			"channel":       "unknown_im",
+			"userid":        "admin",
+		},
+	})
+	if config.StyleNumber(p.getConfig().CoverStyle) != 1 {
+		t.Fatalf("unknown channel must fail closed, got %q", p.getConfig().CoverStyle)
+	}
+
+	// 6. Authorized Telegram approver clicking [PLUGIN]MediaCoverGenerator|mcg:style:16 -> ALLOWED!
+	err := p.OnEvent(context.Background(), pluginsdk.PluginEvent{
+		Type: pluginsdk.EventMessageAction,
+		Payload: map[string]any{
+			"callback_data": pluginCallbackPrefix + "mcg:style:16",
+			"channel":       "telegram",
+			"chat_id":       "123",
+			"userid":        "tg-admin",
+			"message_id":    "msg-1",
+		},
+	})
+	if err != nil || config.StyleNumber(p.getConfig().CoverStyle) != 16 {
+		t.Fatalf("authorized TG admin should switch style to 16, err=%v style=%q", err, p.getConfig().CoverStyle)
+	}
+
+	// 7. Authorized Web superuser running /cover_menu -> ALLOWED!
+	beforeMsgs := len(fh.messages)
 	err = p.OnEvent(context.Background(), pluginsdk.PluginEvent{
 		Type: pluginsdk.EventPluginAction,
 		Payload: map[string]any{
 			"plugin_id": PluginID,
 			"command":   "/cover_menu",
-			"channel":   "telegram",
-			"chat_id":   "123",
+			"channel":   "web",
+			"userid":    "admin",
+			"username":  "admin",
+			"chat_id":   "admin",
 		},
 	})
-	if err != nil || len(fh.messages) != 1 || len(fh.messages[0].Buttons) < 4 {
-		t.Fatalf("expected interactive menu message, err=%v msgs=%+v", err, fh.messages)
-	}
-	var hasNextPage bool
-	for _, row := range fh.messages[0].Buttons {
-		for _, btn := range row {
-			if btn.CallbackData == "mcg:menu:2" {
-				hasNextPage = true
-			}
-		}
-	}
-	if !hasNextPage {
-		t.Fatalf("expected page 1 menu to have mcg:menu:2 button, got %+v", fh.messages[0].Buttons)
+	if err != nil || len(fh.messages) != beforeMsgs+1 || len(fh.messages[len(fh.messages)-1].Buttons) < 4 {
+		t.Fatalf("authorized web superuser should receive interactive menu, err=%v msgs=%+v", err, fh.messages)
 	}
 
-	// Page 2 callback edits message with styles 09..16 and Prev button.
+	// 8. P2-03: chat style saveConfig failure surfaces error and does NOT report success!
+	fh.mu.Lock()
+	fh.configSaveErr = errors.New("disk full")
+	fh.mu.Unlock()
+	beforeEdit := len(fh.editedMsgs)
 	err = p.OnEvent(context.Background(), pluginsdk.PluginEvent{
 		Type: pluginsdk.EventMessageAction,
 		Payload: map[string]any{
-			"callback_data": "mcg:menu:2",
+			"callback_data": "mcg:style:3",
 			"channel":       "telegram",
 			"chat_id":       "123",
+			"userid":        "tg-admin",
 			"message_id":    "msg-1",
 		},
 	})
-	if err != nil || len(fh.editedMsgs) != 1 {
-		t.Fatalf("expected page 2 EditMessage, err=%v edited=%+v", err, fh.editedMsgs)
+	if err == nil {
+		t.Fatal("expected error returned when chat style saveConfig fails")
 	}
-	var hasPrevPage, hasStyle16 bool
-	for _, row := range fh.editedMsgs[0].Buttons {
-		for _, btn := range row {
-			if btn.CallbackData == "mcg:menu:1" {
-				hasPrevPage = true
-			}
-			if btn.CallbackData == "mcg:style:16" {
-				hasStyle16 = true
-			}
+	if len(fh.editedMsgs) != beforeEdit+1 || !strings.Contains(fh.editedMsgs[len(fh.editedMsgs)-1].Text, "保存失败") {
+		t.Fatalf("expected failure reply on saveConfig error, got %+v", fh.editedMsgs)
+	}
+}
+
+// Regression test for P1-01 & P1-02: strict JSON decode, HTTP 405 enforcement, confirmed=true, and clean_cache scope safety.
+func TestP101AndP102_StrictJSONMethodsAndCleanCacheScope(t *testing.T) {
+	fh := newFakeHost()
+	p := NewForTest(fh, pluginRootDir(), t.TempDir(), nil)
+	defer p.Stop(context.Background())
+
+	// Malformed JSON -> HTTP 400 on every mutating proxy endpoint.
+	for _, ep := range []string{
+		"/config", "/generate_now", "/stop_task", "/set_style", "/clear_library_style",
+		"/assign_styles", "/rotate_styles", "/library_override", "/apply_saved_cover",
+		"/delete_saved_cover", "/live_preview", "/clean_cache", "/import_preset",
+	} {
+		rec := httptest.NewRecorder()
+		p.ServeProxyHTTP(rec, httptest.NewRequest(http.MethodPost, ep, strings.NewReader(`{bad-json`)))
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("POST %s malformed JSON expected 400, got %d (%s)", ep, rec.Code, rec.Body.String())
 		}
 	}
-	if !hasPrevPage || !hasStyle16 {
-		t.Fatalf("expected page 2 menu to have mcg:menu:1 and mcg:style:16, got %+v", fh.editedMsgs[0].Buttons)
+
+	// GET on mutating HandleAction routes -> 405 Method Not Allowed.
+	for _, act := range []string{
+		"/generate", "/rotate", "/mcp/mcg_set_style", "/mcp/mcg_generate_cover",
+		"/mcp/mcg_manage_history", "/mcp/mcg_update_config", "/mcp/mcg_maintain",
+	} {
+		resp := p.HandleAction(context.Background(), &pluginsdk.ActionRequest{
+			Method: http.MethodGet,
+			Action: act,
+		})
+		if resp.StatusCode != http.StatusMethodNotAllowed {
+			t.Fatalf("GET action %s expected 405, got %d (%s)", act, resp.StatusCode, string(resp.Body))
+		}
+		badResp := p.HandleAction(context.Background(), &pluginsdk.ActionRequest{
+			Method: http.MethodPost,
+			Action: act,
+			Body:   []byte(`{truncated`),
+		})
+		if badResp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("POST action %s malformed JSON expected 400, got %d (%s)", act, badResp.StatusCode, string(badResp.Body))
+		}
 	}
 
-	// Callback button switches style to 16 and edits message.
-	err = p.OnEvent(context.Background(), pluginsdk.PluginEvent{
-		Type: pluginsdk.EventMessageAction,
-		Payload: map[string]any{
-			"callback_data": "mcg:style:16",
-			"channel":       "telegram",
-			"chat_id":       "123",
-			"message_id":    "msg-1",
-		},
+	// Seed 1 saved cover + 1 uploaded material.
+	_, err := p.getMediaService().Storage().SaveCover(media.HistoryEntry{
+		LibraryKey:  "emby1::lib1",
+		ServerID:    "emby1",
+		LibraryID:   "lib1",
+		StyleID:     "static_1",
+		ContentType: "image/jpeg",
+	}, makeSampleJPEG(320, 180), 10, 128)
+	if err != nil {
+		t.Fatalf("SaveCover failed: %v", err)
+	}
+	if _, _, err := p.getMediaService().Storage().SaveMaterial("emby1::lib1", "orig.jpg", makeSampleJPEG(320, 480)); err != nil {
+		t.Fatalf("SaveMaterial failed: %v", err)
+	}
+
+	// P1-01: POST /clean_cache without confirmed=true -> 400!
+	rec := httptest.NewRecorder()
+	p.ServeProxyHTTP(rec, httptest.NewRequest(http.MethodPost, "/clean_cache", strings.NewReader(`{"scope":"history"}`)))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("POST /clean_cache without confirmed=true expected 400, got %d", rec.Code)
+	}
+	// Empty scope -> 400!
+	rec = httptest.NewRecorder()
+	p.ServeProxyHTTP(rec, httptest.NewRequest(http.MethodPost, "/clean_cache", strings.NewReader(`{"confirmed":true}`)))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("POST /clean_cache with empty scope expected 400, got %d", rec.Code)
+	}
+
+	// P1-02: POST /clean_cache scope=all confirmed=true clears history ONLY, NOT uploaded original materials!
+	rec = httptest.NewRecorder()
+	p.ServeProxyHTTP(rec, httptest.NewRequest(http.MethodPost, "/clean_cache", strings.NewReader(`{"scope":"all","confirmed":true}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /clean_cache scope=all failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if len(p.getMediaService().Storage().ListHistory("", 10)) != 0 {
+		t.Fatalf("expected history cleared by scope=all")
+	}
+	if p.getMediaService().Storage().MaterialCount("emby1::lib1") != 1 {
+		t.Fatalf("P1-02 regression: scope=all MUST NOT delete uploaded original materials!")
+	}
+
+	// Explicit scope=materials confirmed=true deletes materials.
+	rec = httptest.NewRecorder()
+	p.ServeProxyHTTP(rec, httptest.NewRequest(http.MethodPost, "/clean_cache", strings.NewReader(`{"scope":"materials","confirmed":true}`)))
+	if rec.Code != http.StatusOK || p.getMediaService().Storage().MaterialCount("emby1::lib1") != 0 {
+		t.Fatalf("explicit scope=materials should clear uploaded materials: code=%d count=%d", rec.Code, p.getMediaService().Storage().MaterialCount("emby1::lib1"))
+	}
+}
+
+// Regression test for P1-04: explicit invalid target library must NOT fall back to original or first library.
+func TestP104_HistoryApplyStrictTargetResolution(t *testing.T) {
+	fh := newFakeHost()
+	p := NewForTest(fh, pluginRootDir(), t.TempDir(), nil)
+	defer p.Stop(context.Background())
+
+	entry, err := p.getMediaService().Storage().SaveCover(media.HistoryEntry{
+		LibraryKey:  "emby1::lib1",
+		ServerID:    "emby1",
+		LibraryID:   "lib1",
+		StyleID:     "static_1",
+		ContentType: "image/jpeg",
+	}, makeSampleJPEG(320, 180), 10, 128)
+	if err != nil {
+		t.Fatalf("SaveCover failed: %v", err)
+	}
+
+	// Proxy POST /apply_saved_cover with nonexistent library_key -> 400 and 0 uploads!
+	rec := httptest.NewRecorder()
+	p.ServeProxyHTTP(rec, httptest.NewRequest(http.MethodPost, "/apply_saved_cover", strings.NewReader(`{"file":"`+entry.File+`","library_key":"emby1::does-not-exist"}`)))
+	if rec.Code != http.StatusBadRequest || len(fh.uploads) != 0 {
+		t.Fatalf("expected 400 and 0 uploads for invalid library_key, got code=%d uploads=%v body=%s", rec.Code, fh.uploads, rec.Body.String())
+	}
+
+	// MCP mcg_manage_history apply with unresolved library name -> 400 and 0 uploads!
+	resp := p.HandleAction(context.Background(), &pluginsdk.ActionRequest{
+		Method: http.MethodPost,
+		Action: "/mcp/mcg_manage_history",
+		Body:   []byte(`{"operation":"apply","file":"` + entry.File + `","library_key":"不存在的库"}`),
 	})
-	if err != nil || len(fh.editedMsgs) != 2 {
-		t.Fatalf("expected callback EditMessage, err=%v edited=%+v", err, fh.editedMsgs)
-	}
-	if config.StyleNumber(p.getConfig().CoverStyle) != 16 {
-		t.Fatalf("expected style 16 after callback, got %q", p.getConfig().CoverStyle)
+	if resp.StatusCode != http.StatusBadRequest || len(fh.uploads) != 0 {
+		t.Fatalf("expected MCP apply with invalid library name to fail with 400, got %d uploads=%v body=%s", resp.StatusCode, fh.uploads, string(resp.Body))
 	}
 
-	// Verify Stop cancels pending debounce cleanly.
-	_ = p.Stop(context.Background())
-	time.Sleep(10 * time.Millisecond)
+	// Explicit valid target lib2 -> succeeds and uploads ONLY to lib2!
+	resp = p.HandleAction(context.Background(), &pluginsdk.ActionRequest{
+		Method: http.MethodPost,
+		Action: "/mcp/mcg_manage_history",
+		Body:   []byte(`{"operation":"apply","file":"` + entry.File + `","library_key":"剧集"}`),
+	})
+	if resp.StatusCode != http.StatusOK || len(fh.uploads) != 1 || fh.uploads[0] != "emby1::lib2" {
+		t.Fatalf("expected explicit apply to lib2, got %d uploads=%v body=%s", resp.StatusCode, fh.uploads, string(resp.Body))
+	}
+}
+
+// Regression test for P1-06: finishing job stays Running until notification completes and cannot cancel its successor.
+func TestP106_JobSlotLifecycleAndTaskCancelOwnership(t *testing.T) {
+	fh := newFakeHost()
+	p := NewForTest(fh, pluginRootDir(), t.TempDir(), nil)
+	defer p.Stop(context.Background())
+
+	cfg := p.getConfig()
+	cfg.CoverStyle = "static_1"
+	cfg.CoverStyleBase = "static_1"
+	cfg.CoverStyleVariant = "static"
+	cfg.Notify = true
+	p.setConfigInMemory(cfg)
+
+	notifyEntered := make(chan struct{})
+	releaseNotify := make(chan struct{})
+	var notifyOnce sync.Once
+	fh.sendMsgHook = func(req pluginsdk.NotifyMessageRequest) {
+		notifyOnce.Do(func() {
+			close(notifyEntered)
+			<-releaseNotify
+		})
+	}
+
+	jobA, err := p.StartGenerateJob("test-a", []string{"emby1::lib1"}, false)
+	if err != nil {
+		t.Fatalf("StartGenerateJob A failed: %v", err)
+	}
+
+	select {
+	case <-notifyEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for job A notification phase")
+	}
+
+	// While Job A is in notification phase, slot MUST remain occupied (Running=true) so Job B cannot collide.
+	if !p.TaskSnapshot().Running {
+		t.Fatal("P1-06 regression: TaskSnapshot().Running became false before notification completed")
+	}
+	if _, busyErr := p.StartGenerateJob("test-b", []string{"emby1::lib1"}, false); !errors.Is(busyErr, errJobBusy) {
+		t.Fatalf("expected Job B rejected as busy while Job A notifying, got err=%v", busyErr)
+	}
+
+	close(releaseNotify)
+	deadline := time.Now().Add(5 * time.Second)
+	for p.TaskSnapshot().Running && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if p.TaskSnapshot().Running {
+		t.Fatal("Job A did not finish after notification released")
+	}
+
+	// Now start Job B (blocked during upload), then call finishTaskSlot with Job A's stale jobID:
+	// it MUST NOT cancel Job B's context or clear Job B's taskCancel!
+	jobBStarted := make(chan struct{})
+	releaseJobB := make(chan struct{})
+	var bOnce sync.Once
+	fh.mu.Lock()
+	fh.sendMsgHook = nil
+	fh.uploadHook = func(server, libID string) {
+		bOnce.Do(func() {
+			close(jobBStarted)
+			<-releaseJobB
+		})
+	}
+	fh.mu.Unlock()
+
+	jobB, err := p.StartGenerateJob("test-b", []string{"emby1::lib1"}, false)
+	if err != nil || jobB.JobID == jobA.JobID {
+		t.Fatalf("StartGenerateJob B failed or duplicate ID: jobA=%s jobB=%s err=%v", jobA.JobID, jobB.JobID, err)
+	}
+	select {
+	case <-jobBStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for Job B upload")
+	}
+
+	// Stale finishTaskSlot for Job A must be a no-op!
+	p.finishTaskSlot(jobA.JobID, "stale", "")
+	p.taskMu.Lock()
+	stillRunning := p.task.Running && p.taskJobID == jobB.JobID && p.taskCancel != nil
+	p.taskMu.Unlock()
+	if !stillRunning {
+		t.Fatal("P1-06 regression: stale jobA finishTaskSlot disturbed jobB!")
+	}
+
+	close(releaseJobB)
+	deadline = time.Now().Add(5 * time.Second)
+	for p.TaskSnapshot().Running && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// Regression test for P1-10: concurrent config updates serialize & retry CAS conflicts without clobbering.
+func TestP110_ConfigConcurrencyCASAndFallback(t *testing.T) {
+	fh := newFakeHost()
+	p := NewForTest(fh, pluginRootDir(), t.TempDir(), nil)
+	defer p.Stop(context.Background())
+
+	// Inject a 412 conflict on the next CAS save -> mutateConfig must retry and succeed!
+	fh.mu.Lock()
+	fh.conflictNextSave = true
+	fh.mu.Unlock()
+
+	rec := httptest.NewRecorder()
+	p.ServeProxyHTTP(rec, httptest.NewRequest(http.MethodPost, "/set_style", strings.NewReader(`{"style_id":"static_7","library_key":"emby1::lib1"}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected CAS conflict retry to succeed, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Concurrent distinct updates (global blur_size + lib2 override) must both survive!
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		r := httptest.NewRecorder()
+		p.ServeProxyHTTP(r, httptest.NewRequest(http.MethodPost, "/config", strings.NewReader(`{"blur_size":12}`)))
+		if r.Code != http.StatusOK {
+			t.Errorf("concurrent /config failed: %d %s", r.Code, r.Body.String())
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		r := httptest.NewRecorder()
+		p.ServeProxyHTTP(r, httptest.NewRequest(http.MethodPost, "/library_override", strings.NewReader(`{"library_key":"emby1::lib2","override":{"title":"并发测试","locked":true}}`)))
+		if r.Code != http.StatusOK {
+			t.Errorf("concurrent /library_override failed: %d %s", r.Code, r.Body.String())
+		}
+	}()
+	wg.Wait()
+
+	finalCfg := p.getConfig()
+	if finalCfg.BlurSize != 12 || finalCfg.LibraryOverrides["emby1::lib1"].StyleID != "static_7" || finalCfg.LibraryOverrides["emby1::lib2"].Title != "并发测试" {
+		t.Fatalf("concurrent updates lost data: %+v", finalCfg)
+	}
+
+	// Verify fallback to ConfigSave when host reports ErrUnsupportedCapability for CAS.
+	fh.mu.Lock()
+	fh.casUnsupported = true
+	fh.mu.Unlock()
+	rec = httptest.NewRecorder()
+	p.ServeProxyHTTP(rec, httptest.NewRequest(http.MethodPost, "/config", strings.NewReader(`{"blur_size":33}`)))
+	if rec.Code != http.StatusOK || p.getConfig().BlurSize != 33 {
+		t.Fatalf("expected graceful fallback to ConfigSave, got %d blur=%d", rec.Code, p.getConfig().BlurSize)
+	}
+}
+
+// Regression test for P1-11: strict /import_preset rejects unrelated JSON without resetting config.
+func TestP111_ImportPresetRejectsInvalidPayload(t *testing.T) {
+	fh := newFakeHost()
+	p := NewForTest(fh, pluginRootDir(), t.TempDir(), nil)
+	defer p.Stop(context.Background())
+
+	cfg := p.getConfig()
+	cfg.BlurSize = 77
+	cfg.LibraryOverrides["emby1::lib1"] = config.LibraryOverride{Title: "保留配置", Locked: true}
+	p.setConfigInMemory(cfg)
+
+	for _, body := range []string{
+		`{}`,
+		`{"hello":"world"}`,
+		`{"preset":{"plugin":"Other","config":{"blur_size":10}}}`,
+		`{"preset":{"plugin":"MediaCoverGenerator","config":{"unknown_field":1}}}`,
+		`[]`,
+	} {
+		rec := httptest.NewRecorder()
+		p.ServeProxyHTTP(rec, httptest.NewRequest(http.MethodPost, "/import_preset", strings.NewReader(body)))
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 for invalid preset %s, got %d (%s)", body, rec.Code, rec.Body.String())
+		}
+	}
+	after := p.getConfig()
+	if after.BlurSize != 77 || !after.LibraryOverrides["emby1::lib1"].Locked {
+		t.Fatalf("invalid preset imports must not reset existing config: %+v", after)
+	}
+}
+
+// Regression test for P2-01, P2-03: HostCapabilities enforcement and discovery_error surfacing.
+func TestP201AndP203_HostCapabilitiesAndDiscoveryError(t *testing.T) {
+	fh := newFakeHost()
+	p := NewForTest(fh, pluginRootDir(), t.TempDir(), nil)
+	defer p.Stop(context.Background())
+
+	// Disable library media & artwork write capabilities.
+	p.hostMu.Lock()
+	p.hostCaps.MediaServerLibraryMedia = false
+	p.hostCaps.MediaServerArtworkWrite = false
+	p.hostMu.Unlock()
+
+	rec := httptest.NewRecorder()
+	p.ServeProxyHTTP(rec, httptest.NewRequest(http.MethodGet, "/library_items?server_id=emby1&library_id=lib1", nil))
+	if rec.Code != http.StatusNotImplemented {
+		t.Fatalf("expected 501 when MediaServerLibraryMedia=false, got %d %s", rec.Code, rec.Body.String())
+	}
+	rec = httptest.NewRecorder()
+	p.ServeProxyHTTP(rec, httptest.NewRequest(http.MethodGet, "/item_thumb?server_id=emby1&item_id=m1", nil))
+	if rec.Code != http.StatusNotImplemented {
+		t.Fatalf("expected 501 on /item_thumb when MediaServerLibraryMedia=false, got %d", rec.Code)
+	}
+	if _, err := p.StartGenerateJob("test", nil, false); err == nil {
+		t.Fatal("expected StartGenerateJob to fail when MediaServerArtworkWrite=false")
+	}
+
+	// P2-03: GET /state surfaces discovery_error when ListMediaServers fails.
+	fh.mu.Lock()
+	fh.listServersErr = errors.New("emby unreachable")
+	fh.mu.Unlock()
+	rec = httptest.NewRecorder()
+	p.ServeProxyHTTP(rec, httptest.NewRequest(http.MethodGet, "/state", nil))
+	var stateResp struct {
+		Data StatePayload `json:"data"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &stateResp)
+	if !strings.Contains(stateResp.Data.DiscoveryError, "emby unreachable") {
+		t.Fatalf("expected discovery_error surfaced in /state, got %+v", stateResp.Data.DiscoveryError)
+	}
+}
+
+// Regression test for P2-02 (Copilot #8, #9): post-delay resolution, items[], per-library deadlines, busy requeue.
+func TestP202_PostDelayResolutionItemsPerLibAndBusyRequeue(t *testing.T) {
+	fh := newFakeHost()
+	p := NewForTest(fh, pluginRootDir(), t.TempDir(), nil)
+	defer p.Stop(context.Background())
+
+	cfg := p.getConfig()
+	cfg.CoverStyle = "static_1"
+	cfg.CoverStyleBase = "static_1"
+	cfg.CoverStyleVariant = "static"
+	p.setConfigInMemory(cfg)
+
 	p.debounceMu.Lock()
-	rem := len(p.pendingLibs)
+	p.debounceRetryDelay = 40 * time.Millisecond
 	p.debounceMu.Unlock()
-	if rem != 0 {
-		t.Fatalf("expected Stop to clear pendingLibs, got %d", rem)
+
+	// 1. media.scraped with BOTH top-level AND items[] must queue both!
+	var checkCalls atomic.Int32
+	fh.existsHook = func(req pluginsdk.MediaExistsRequest) (*pluginsdk.MediaExistsResponse, error) {
+		checkCalls.Add(1)
+		if req.Title == "TopMovie" {
+			return &pluginsdk.MediaExistsResponse{
+				Exists:    true,
+				Locations: []pluginsdk.MediaExistsLocation{{ServerID: "emby1", LibraryIDs: []string{"lib1"}}},
+			}, nil
+		}
+		if req.Title == "ItemShow" {
+			return &pluginsdk.MediaExistsResponse{
+				Exists:    true,
+				Locations: []pluginsdk.MediaExistsLocation{{ServerID: "emby1", LibraryIDs: []string{"lib2"}}},
+			}, nil
+		}
+		return &pluginsdk.MediaExistsResponse{Exists: false}, nil
 	}
+
+	err := p.OnEvent(context.Background(), pluginsdk.PluginEvent{
+		Type: pluginsdk.EventMediaScraped,
+		Payload: map[string]any{
+			"title": "TopMovie",
+			"items": []any{
+				map[string]any{"title": "ItemShow", "media_type": "tv"},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("OnEvent media.scraped failed: %v", err)
+	}
+	// Post-delay resolution: CheckMediaExists must NOT have been called synchronously inside OnEvent!
+	if checkCalls.Load() != 0 {
+		t.Fatalf("expected post-delay resolution (0 immediate CheckMediaExists calls), got %d", checkCalls.Load())
+	}
+
+	p.debounceMu.Lock()
+	queuedCount := len(p.pendingMedia)
+	// Fast-forward deadlines so flushDebouncedRegen processes them right now.
+	past := time.Now().Add(-time.Second)
+	for k, e := range p.pendingMedia {
+		e.readyAt = past
+		p.pendingMedia[k] = e
+	}
+	p.debounceMu.Unlock()
+	if queuedCount != 2 {
+		t.Fatalf("expected both top-level and items[] queued (2), got %d", queuedCount)
+	}
+
+	// 2. Simulate busy task slot during flush -> resolved libraries MUST be requeued in pendingLibs!
+	_, busyJobID, _, err := p.claimTaskSlot(context.Background(), "occupier")
+	if err != nil {
+		t.Fatalf("claimTaskSlot failed: %v", err)
+	}
+	p.flushDebouncedRegen()
+
+	p.debounceMu.Lock()
+	_, lib1Requeued := p.pendingLibs["emby1::lib1"]
+	_, lib2Requeued := p.pendingLibs["emby1::lib2"]
+	hasTimer := p.debounceTimer != nil
+	p.debounceMu.Unlock()
+	if !lib1Requeued || !lib2Requeued || !hasTimer {
+		t.Fatalf("P2-02 regression: busy flush dropped libraries instead of requeuing! lib1=%v lib2=%v timer=%v", lib1Requeued, lib2Requeued, hasTimer)
+	}
+
+	// 3. Per-library independent deadlines: sliding lib1 into the future MUST NOT starve due lib2!
+	p.finishTaskSlot(busyJobID, "done", "")
+	p.debounceMu.Lock()
+	p.pendingLibs["emby1::lib1"] = time.Now().Add(time.Hour)
+	p.pendingLibs["emby1::lib2"] = time.Now().Add(-time.Second)
+	p.debounceMu.Unlock()
+
+	p.flushDebouncedRegen()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		fh.mu.Lock()
+		n := len(fh.uploads)
+		fh.mu.Unlock()
+		if n > 0 && !p.TaskSnapshot().Running {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	fh.mu.Lock()
+	uploadsCopy := append([]string(nil), fh.uploads...)
+	fh.mu.Unlock()
+	if len(uploadsCopy) != 1 || uploadsCopy[0] != "emby1::lib2" {
+		t.Fatalf("expected only due lib2 generated while lib1 stays pending, got uploads=%v", uploadsCopy)
+	}
+	p.debounceMu.Lock()
+	_, lib1StillPending := p.pendingLibs["emby1::lib1"]
+	p.debounceMu.Unlock()
+	if !lib1StillPending {
+		t.Fatal("expected future lib1 to remain pending")
+	}
+
+	// Verify Stop clears all pending queues cleanly.
+	_ = p.Stop(context.Background())
+	p.debounceMu.Lock()
+	remMedia := len(p.pendingMedia)
+	remLibs := len(p.pendingLibs)
+	p.debounceMu.Unlock()
+	if remMedia != 0 || remLibs != 0 {
+		t.Fatalf("expected Stop to clear debounce queues, got media=%d libs=%d", remMedia, remLibs)
+	}
+}
+
+// Regression test for P2-17: assign_styles / rotate_styles with generate=true must NOT mutate styles when task slot is busy.
+func TestP217_BatchStyleMutationsAtomicWhenBusy(t *testing.T) {
+	fh := newFakeHost()
+	p := NewForTest(fh, pluginRootDir(), t.TempDir(), nil)
+	defer p.Stop(context.Background())
+
+	cfg := p.getConfig()
+	cfg.LibraryOverrides["emby1::lib1"] = config.LibraryOverride{StyleID: "static_2"}
+	p.setConfigInMemory(cfg)
+
+	_, jobID, _, err := p.claimTaskSlot(context.Background(), "busy-job")
+	if err != nil {
+		t.Fatalf("claimTaskSlot failed: %v", err)
+	}
+	defer p.finishTaskSlot(jobID, "done", "")
+
+	// POST /assign_styles with generate=true -> 409 Conflict AND lib1 remains static_2!
+	rec := httptest.NewRecorder()
+	p.ServeProxyHTTP(rec, httptest.NewRequest(http.MethodPost, "/assign_styles", strings.NewReader(`{"animated":false,"generate":true}`)))
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 Conflict on busy /assign_styles, got %d %s", rec.Code, rec.Body.String())
+	}
+	if got := p.getConfig().LibraryOverrides["emby1::lib1"].StyleID; got != "static_2" {
+		t.Fatalf("P2-17 regression: busy /assign_styles half-mutated style to %q", got)
+	}
+
+	// POST /rotate_styles with generate=true -> 409 Conflict AND lib1 remains static_2!
+	rec = httptest.NewRecorder()
+	p.ServeProxyHTTP(rec, httptest.NewRequest(http.MethodPost, "/rotate_styles", strings.NewReader(`{"generate":true}`)))
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 Conflict on busy /rotate_styles, got %d %s", rec.Code, rec.Body.String())
+	}
+	if got := p.getConfig().LibraryOverrides["emby1::lib1"].StyleID; got != "static_2" {
+		t.Fatalf("P2-17 regression: busy /rotate_styles half-mutated style to %q", got)
+	}
+}
+
+// Regression test for P1-05: hot Init concurrent with state/discovery reads must be race-free.
+func TestP105_HotInitConcurrentRaceFree(t *testing.T) {
+	fh := newFakeHost()
+	p := NewForTest(fh, pluginRootDir(), t.TempDir(), nil)
+	defer p.Stop(context.Background())
+
+	hostClient := pluginsdk.NewHostClient("/tmp/nonexistent-test.sock", "tok")
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 20; i++ {
+			_, _ = p.Init(context.Background(), hostClient, pluginsdk.InitRequest{
+				PluginID: PluginID,
+				Reason:   pluginsdk.InitReasonConfigConvergence,
+				Config:   map[string]any{"enabled": true, "blur_size": i},
+			})
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 20; i++ {
+			svc := p.getMediaService()
+			if svc != nil {
+				_ = svc.Storage().Stats(128, svc.Fonts())
+			}
+		}
+	}()
+	wg.Wait()
 }
 
 func TestLibraryOverridePreservesStyleAndContentLength(t *testing.T) {

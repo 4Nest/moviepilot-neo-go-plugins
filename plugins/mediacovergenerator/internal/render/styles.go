@@ -60,8 +60,11 @@ func (c *coverBase) textShadow(alpha uint8) *textShadowSpec {
 }
 
 func (c *coverBase) backdrop(index int, brightness float64) *image.NRGBA {
-	radius := math.Max(2.0, c.blurSize*0.9*c.s)
 	cov := c.pic(index).cover(c.W, c.H)
+	if c.blurSize <= 0 {
+		return adjustBrightness(cov, brightness)
+	}
+	radius := math.Max(1.0, c.blurSize*0.9*c.s)
 	blurred := gaussianBlurNRGBA(cov, radius)
 	return adjustBrightness(blurred, brightness)
 }
@@ -75,8 +78,7 @@ func (c *coverBase) labelTag(maxWidth float64, fill *rgb) *image.NRGBA {
 	fontSize := c.spec.subSize * c.s
 	padX := fontSize * 0.52
 	padY := fontSize * 0.36
-	w := max(12, int(math.Ceil(sub.subWidth+padX*2)))
-	h := max(10, int(math.Ceil(sub.height+padY*2)))
+	w, h := clampTextLayerDims(max(12, int(math.Ceil(sub.subWidth+padX*2))), max(10, int(math.Ceil(sub.height+padY*2))), c.W, c.H)
 	rad := max(2, int(float64(h)*0.26))
 	col := ghostWhite
 	if fill != nil {
@@ -117,7 +119,7 @@ func (c *coverBase) buildTitleBlock(opts titleBlockOpts) (layer *image.NRGBA, ma
 
 	gap := 0.0
 	if len(main.mainLines) > 0 {
-		gap = c.spec.spacing * s
+		gap = math.Max(0.0, c.spec.spacing*s)
 	}
 	chipH := math.Max(12.0, c.spec.subSize*s*1.72)
 
@@ -160,8 +162,7 @@ func (c *coverBase) buildTitleBlock(opts titleBlockOpts) (layer *image.NRGBA, ma
 	if rowH > 0 {
 		inkH += gap + rowH
 	}
-	w := int(math.Ceil(opts.maxWidth)) + margin*2
-	h := int(math.Ceil(inkH)) + margin*2
+	w, h := clampTextLayerDims(int(math.Ceil(opts.maxWidth))+margin*2, int(math.Ceil(inkH))+margin*2, c.W, c.H)
 	layer = image.NewNRGBA(image.Rect(0, 0, w, h))
 
 	if len(main.mainLines) > 0 {

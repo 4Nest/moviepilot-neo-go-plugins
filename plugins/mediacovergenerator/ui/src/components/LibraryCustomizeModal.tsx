@@ -18,16 +18,20 @@ interface LibraryCustomizeModalProps {
   library: LibraryView | null
   styles: StyleSpec[]
   builtinSubtitles: Record<string, string>
+  canUseDirectoryPicker?: boolean
   client: WorkshopClient
   sdk: any
   onClose: () => void
   onSaved: () => Promise<void>
 }
 
+const ITEMS_PAGE_SIZE = 60
+
 export function LibraryCustomizeModal({
   library,
   styles,
   builtinSubtitles,
+  canUseDirectoryPicker = true,
   client,
   sdk,
   onClose,
@@ -85,7 +89,7 @@ export function LibraryCustomizeModal({
       </div>
     ))
 
-  const { Sparkles, Search, Upload, Folder, Save, X, Check, Film } = lucide
+  const { Sparkles, Search, Upload, Folder, Save, X, Film, RefreshCw } = lucide
 
   const [pane, setPane] = useState<'basic' | 'items' | 'materials'>('basic')
   const [title, setTitle] = useState('')
@@ -101,18 +105,35 @@ export function LibraryCustomizeModal({
   const [materialCount, setMaterialCount] = useState(0)
 
   const [itemQuery, setItemQuery] = useState('')
+  const [activeItemQuery, setActiveItemQuery] = useState('')
   const [items, setItems] = useState<LibraryItem[]>([])
-  const [itemsLoaded, setItemsLoaded] = useState(false)
+  const [itemsTotal, setItemsTotal] = useState(0)
+  const [itemsAttempted, setItemsAttempted] = useState(false)
   const [itemsLoading, setItemsLoading] = useState(false)
+  const [itemsLoadingMore, setItemsLoadingMore] = useState(false)
   const [itemsError, setItemsError] = useState('')
 
   const [uploading, setUploading] = useState(false)
   const [saving, setSaving] = useState(false)
   const [pickerOpen, setPickerOpen] = useState(false)
   const fileInputRef = useRef<HTMLInputElement | null>(null)
+  const initKeyRef = useRef<string | null>(null)
+  const itemsReqSeqRef = useRef(0)
 
   useEffect(() => {
-    if (!library) return
+    if (!library) {
+      initKeyRef.current = null
+      itemsReqSeqRef.current += 1
+      setPickerOpen(false)
+      return
+    }
+    if (initKeyRef.current === library.key) {
+      // Preserve dirty form draft across parent /state refreshes; only sync live material count.
+      setMaterialCount(library.material_count || 0)
+      return
+    }
+    initKeyRef.current = library.key
+    itemsReqSeqRef.current += 1
     const ov = library.override || {}
     setPane('basic')
     setTitle(ov.title || '')
@@ -127,35 +148,74 @@ export function LibraryCustomizeModal({
     setExcluded(deepClone(ov.excluded_items || []))
     setMaterialCount(library.material_count || 0)
     setItemQuery('')
+    setActiveItemQuery('')
     setItems([])
-    setItemsLoaded(false)
+    setItemsTotal(0)
+    setItemsAttempted(false)
+    setItemsLoading(false)
+    setItemsLoadingMore(false)
     setItemsError('')
   }, [library])
 
   const searchItems = useCallback(
-    async (queryText: string) => {
+    async (queryText: string, start = 0, append = false) => {
       if (!library) return
-      setItemsLoading(true)
+      const reqSeq = ++itemsReqSeqRef.current
+      const trimmed = queryText.trim()
+      setItemsAttempted(true)
       setItemsError('')
+      if (append) {
+        setItemsLoadingMore(true)
+      } else {
+        setItemsLoading(true)
+      }
       try {
-        const list = await client.listLibraryItems(library.server_id, library.library_id, queryText.trim())
-        setItems(list)
-        setItemsLoaded(true)
+        const page = await client.listLibraryItems(library.server_id, library.library_id, trimmed, {
+          start,
+          limit: ITEMS_PAGE_SIZE,
+          sortBy: sortBy || undefined,
+          collectionType: library.collection_type || undefined,
+        })
+        if (reqSeq !== itemsReqSeqRef.current) return
+        setActiveItemQuery(trimmed)
+        setItemsTotal(page.total)
+        if (append) {
+          setItems(prev => {
+            const seen = new Set(prev.map(x => x.id))
+            const merged = [...prev]
+            for (const it of page.items) {
+              if (!seen.has(it.id)) {
+                seen.add(it.id)
+                merged.push(it)
+              }
+            }
+            return merged
+          })
+        } else {
+          setItems(page.items)
+        }
       } catch (err: any) {
-        setItems([])
+        if (reqSeq !== itemsReqSeqRef.current) return
+        if (!append) {
+          setItems([])
+          setItemsTotal(0)
+        }
         setItemsError(err?.message || '加载媒体库条目失败')
       } finally {
-        setItemsLoading(false)
+        if (reqSeq === itemsReqSeqRef.current) {
+          setItemsLoading(false)
+          setItemsLoadingMore(false)
+        }
       }
     },
-    [client, library],
+    [client, library, sortBy],
   )
 
   useEffect(() => {
-    if (library && pane === 'items' && !itemsLoaded && !itemsLoading) {
-      void searchItems('')
+    if (library && pane === 'items' && !itemsAttempted && !itemsLoading) {
+      void searchItems('', 0, false)
     }
-  }, [library, pane, itemsLoaded, itemsLoading, searchItems])
+  }, [library, pane, itemsAttempted, itemsLoading, searchItems])
 
   if (!library) return null
 
@@ -273,7 +333,7 @@ export function LibraryCustomizeModal({
 
   return (
     <>
-      <Dialog open={Boolean(library)} onOpenChange={open => !open && onClose()}>
+      <Dialog open={Boolean(library)} onOpenChange={(open: boolean) => !open && onClose()}>
         <DialogContent size="lg">
           <DialogHeader>
             <DialogTitle>精细定制 · {library.name}</DialogTitle>
@@ -303,7 +363,11 @@ export function LibraryCustomizeModal({
                       id="mcg-ov-title"
                       value={title}
                       onChange={(e: any) => setTitle(e.target.value)}
-                      placeholder={`留空默认使用库名：${library.name}`}
+                      placeholder={
+                        library.title
+                          ? `留空自动使用：${library.title}`
+                          : `留空默认使用库名：${library.name}`
+                      }
                     />
                   </div>
                   <div>
@@ -313,7 +377,11 @@ export function LibraryCustomizeModal({
                         id="mcg-ov-subtitle"
                         value={subtitle}
                         onChange={(e: any) => setSubtitle(e.target.value)}
-                        placeholder="留空自动匹配内置英文副标题"
+                        placeholder={
+                          library.subtitle
+                            ? `留空自动匹配：${library.subtitle}`
+                            : '留空自动匹配内置英文副标题'
+                        }
                       />
                       <Button size="sm" variant="secondary" onClick={fillBuiltinSubtitle} title="自动匹配内置副标题">
                         <Sparkles className="h-3.5 w-3.5" />
@@ -498,11 +566,16 @@ export function LibraryCustomizeModal({
                     onKeyDown={(e: any) => {
                       if (e.key === 'Enter') {
                         e.preventDefault()
-                        void searchItems(itemQuery)
+                        void searchItems(itemQuery, 0, false)
                       }
                     }}
                   />
-                  <Button size="sm" variant="secondary" loading={itemsLoading} onClick={() => void searchItems(itemQuery)}>
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    loading={itemsLoading}
+                    onClick={() => void searchItems(itemQuery, 0, false)}
+                  >
                     <Search className="h-3.5 w-3.5" />
                     搜索
                   </Button>
@@ -514,11 +587,21 @@ export function LibraryCustomizeModal({
                       <Skeleton key={idx} className="h-44 w-full" />
                     ))}
                   </div>
-                ) : itemsError ? (
+                ) : itemsError && items.length === 0 ? (
                   <EmptyState
                     icon={<Film className="h-5 w-5 text-[var(--fg-muted)]" />}
                     title="加载条目失败"
                     description={itemsError}
+                    action={
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        onClick={() => void searchItems(itemQuery, 0, false)}
+                      >
+                        <RefreshCw className="h-3.5 w-3.5" />
+                        重试
+                      </Button>
+                    }
                   />
                 ) : items.length === 0 ? (
                   <EmptyState
@@ -527,64 +610,84 @@ export function LibraryCustomizeModal({
                     description="尝试更换关键词或清空搜索条件重新检索"
                   />
                 ) : (
-                  <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3 max-h-80 overflow-y-auto pr-1">
-                    {items.map(item => {
-                      const isPinned = pinSet.has(item.id)
-                      const isExcluded = excSet.has(item.id)
-                      const imgType = item.has_primary !== false ? 'Primary' : 'Backdrop'
-                      const tag = imgType === 'Primary' ? item.primary_tag || '' : item.backdrop_tag || ''
-                      const qs = new URLSearchParams({
-                        server_id: library.server_id,
-                        item_id: item.id,
-                        type: imgType,
-                        max_width: '320',
-                      })
-                      if (tag) qs.set('tag', tag)
-                      return (
-                        <div
-                          key={item.id}
-                          className={`rounded-xl border overflow-hidden bg-[var(--bg-surface)] flex flex-col ${
-                            isPinned
-                              ? 'border-[var(--status-ok)]'
-                              : isExcluded
-                                ? 'border-[var(--status-err)] opacity-60'
-                                : 'border-[var(--border-hairline)]'
-                          }`}
-                        >
-                          <div className="aspect-[2/3] w-full bg-[var(--surface-recessed)] overflow-hidden">
-                            <SignedImage
-                              client={client}
-                              path={`item_thumb?${qs.toString()}`}
-                              alt={item.name}
-                              fallbackTitle={item.name}
-                            />
-                          </div>
-                          <div className="p-2 space-y-1.5">
-                            <p className="text-xs font-medium text-[var(--fg-primary)] truncate" title={item.name}>
-                              {item.name}
-                            </p>
-                            <div className="flex items-center gap-1">
-                              <Button
-                                size="xs"
-                                variant={isPinned ? 'primary' : 'ghost'}
-                                className="flex-1"
-                                onClick={() => togglePin(item)}
-                              >
-                                {isPinned ? '已置顶' : '置顶'}
-                              </Button>
-                              <Button
-                                size="xs"
-                                variant={isExcluded ? 'danger' : 'ghost'}
-                                className="flex-1"
-                                onClick={() => toggleExclude(item)}
-                              >
-                                {isExcluded ? '已排除' : '排除'}
-                              </Button>
+                  <div className="space-y-3">
+                    <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3 max-h-80 overflow-y-auto pr-1">
+                      {items.map(item => {
+                        const isPinned = pinSet.has(item.id)
+                        const isExcluded = excSet.has(item.id)
+                        const imgType = item.has_primary !== false ? 'Primary' : 'Backdrop'
+                        const tag = imgType === 'Primary' ? item.primary_tag || '' : item.backdrop_tag || ''
+                        const qs = new URLSearchParams({
+                          server_id: library.server_id,
+                          item_id: item.id,
+                          type: imgType,
+                          max_width: '320',
+                        })
+                        if (tag) qs.set('tag', tag)
+                        return (
+                          <div
+                            key={item.id}
+                            className={`rounded-xl border overflow-hidden bg-[var(--bg-surface)] flex flex-col ${
+                              isPinned
+                                ? 'border-[var(--status-ok)]'
+                                : isExcluded
+                                  ? 'border-[var(--status-err)] opacity-60'
+                                  : 'border-[var(--border-hairline)]'
+                            }`}
+                          >
+                            <div className="aspect-[2/3] w-full bg-[var(--surface-recessed)] overflow-hidden">
+                              <SignedImage
+                                client={client}
+                                path={`item_thumb?${qs.toString()}`}
+                                alt={item.name}
+                                fallbackTitle={item.name}
+                              />
+                            </div>
+                            <div className="p-2 space-y-1.5">
+                              <p className="text-xs font-medium text-[var(--fg-primary)] truncate" title={item.name}>
+                                {item.name}
+                              </p>
+                              <div className="flex items-center gap-1">
+                                <Button
+                                  size="xs"
+                                  variant={isPinned ? 'primary' : 'ghost'}
+                                  className="flex-1"
+                                  onClick={() => togglePin(item)}
+                                >
+                                  {isPinned ? '已置顶' : '置顶'}
+                                </Button>
+                                <Button
+                                  size="xs"
+                                  variant={isExcluded ? 'danger' : 'ghost'}
+                                  className="flex-1"
+                                  onClick={() => toggleExclude(item)}
+                                >
+                                  {isExcluded ? '已排除' : '排除'}
+                                </Button>
+                              </div>
                             </div>
                           </div>
-                        </div>
-                      )
-                    })}
+                        )
+                      })}
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                      <span className="text-xs text-[var(--fg-muted)] tabular-nums">
+                        已加载 {items.length} / {Math.max(itemsTotal, items.length)} 条
+                        {itemsError ? ` · ${itemsError}` : ''}
+                      </span>
+                      {items.length < itemsTotal && (
+                        <Button
+                          size="xs"
+                          variant="secondary"
+                          loading={itemsLoadingMore}
+                          disabled={itemsLoading || itemsLoadingMore}
+                          onClick={() => void searchItems(activeItemQuery, items.length, true)}
+                        >
+                          加载更多
+                        </Button>
+                      )}
+                    </div>
                   </div>
                 )}
               </div>
@@ -635,10 +738,12 @@ export function LibraryCustomizeModal({
                       placeholder="/media/custom-covers/movies（留空使用媒体服务器与已上传素材）"
                       className="flex-1 font-mono"
                     />
-                    <Button size="sm" variant="secondary" onClick={() => setPickerOpen(true)}>
-                      <Folder className="h-3.5 w-3.5" />
-                      选择目录
-                    </Button>
+                    {canUseDirectoryPicker && (
+                      <Button size="sm" variant="secondary" onClick={() => setPickerOpen(true)}>
+                        <Folder className="h-3.5 w-3.5" />
+                        选择目录
+                      </Button>
+                    )}
                     {customDir && (
                       <Button size="sm" variant="ghost" onClick={() => setCustomDir('')}>
                         清空
@@ -646,7 +751,9 @@ export function LibraryCustomizeModal({
                     )}
                   </div>
                   <p className="text-xs text-[var(--fg-muted)]">
-                    目录选择器受宿主白名单（configured_roots）约束；如未配置本地存储根目录也可直接粘贴容器内路径。
+                    {canUseDirectoryPicker
+                      ? '目录选择器受宿主白名单（configured_roots）约束；如未配置本地存储根目录也可直接粘贴容器内路径。'
+                      : '当前宿主版本未开启目录选择器能力，请直接粘贴容器内路径。'}
                   </p>
                 </div>
               </div>
@@ -665,14 +772,16 @@ export function LibraryCustomizeModal({
         </DialogContent>
       </Dialog>
 
-      <DirectoryPickerModal
-        open={pickerOpen}
-        onOpenChange={setPickerOpen}
-        initialPath={customDir}
-        client={client}
-        sdk={sdk}
-        onSelected={path => setCustomDir(path)}
-      />
+      {canUseDirectoryPicker && (
+        <DirectoryPickerModal
+          open={pickerOpen}
+          onOpenChange={setPickerOpen}
+          initialPath={customDir}
+          client={client}
+          sdk={sdk}
+          onSelected={path => setCustomDir(path)}
+        />
+      )}
     </>
   )
 }

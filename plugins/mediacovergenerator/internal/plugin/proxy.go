@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -35,6 +36,7 @@ type LibraryView struct {
 	LatestCoverFile   string                 `json:"latest_cover_file,omitempty"`
 	LastStatus        string                 `json:"last_status,omitempty"`
 	LastError         string                 `json:"last_error,omitempty"`
+	LastWarning       string                 `json:"last_warning,omitempty"`
 	LastUpdated       string                 `json:"last_updated,omitempty"`
 	MaterialCount     int                    `json:"material_count"`
 	Override          config.LibraryOverride `json:"override"`
@@ -42,19 +44,28 @@ type LibraryView struct {
 
 // StatePayload is the full state snapshot returned by GET /state (supporting both #12 & #13 keys).
 type StatePayload struct {
-	Config           config.Config                `json:"config"`
-	Styles           []render.StyleSpec           `json:"styles"`
+	Config           config.Config                  `json:"config"`
+	Styles           []render.StyleSpec             `json:"styles"`
 	Servers          []pluginsdk.MediaServerSummary `json:"servers"`
-	Libraries        []LibraryView                `json:"libraries"`
-	History          []media.HistoryEntry         `json:"history"`
-	SavedCovers      []media.HistoryEntry         `json:"saved_covers"`
-	Fonts            media.FontInventory          `json:"fonts"`
-	Capabilities     render.EngineCapabilities    `json:"capabilities"`
-	HostCapabilities HostCapabilities             `json:"host_capabilities"`
-	Cache            media.CacheStats             `json:"cache"`
-	Storage          media.CacheStats             `json:"storage"`
-	Task             TaskState                    `json:"task"`
-	BuiltinSubtitles map[string]string            `json:"builtin_subtitles"`
+	Libraries        []LibraryView                  `json:"libraries"`
+	DiscoveryError   string                         `json:"discovery_error,omitempty"`
+	History          []media.HistoryEntry           `json:"history"`
+	SavedCovers      []media.HistoryEntry           `json:"saved_covers"`
+	Fonts            media.FontInventory            `json:"fonts"`
+	Capabilities     render.EngineCapabilities      `json:"capabilities"`
+	HostCapabilities HostCapabilities               `json:"host_capabilities"`
+	Cache            media.CacheStats               `json:"cache"`
+	Storage          media.CacheStats               `json:"storage"`
+	Task             TaskState                      `json:"task"`
+	BuiltinSubtitles map[string]string              `json:"builtin_subtitles"`
+}
+
+type materialSaverWithLimit interface {
+	SaveMaterialWithLimit(libraryKey, filename string, data []byte, maxCacheMB int) (string, int, error)
+}
+
+type fontSaverWithLimit interface {
+	SaveUploadedFontWithLimit(filename string, data []byte, maxCacheMB int) (media.FontOption, error)
 }
 
 // ServeProxyHTTP handles all /_proxy/* HTTP requests from the Bridge v2 Workshop UI.
@@ -89,6 +100,11 @@ func (p *Plugin) ServeProxyHTTP(w http.ResponseWriter, r *http.Request) {
 	case "/stop_task":
 		if r.Method != http.MethodPost {
 			writeProxyError(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		var body map[string]any
+		if err := decodeProxyJSON(r, 64<<10, &body, true); err != nil {
+			writeProxyError(w, http.StatusBadRequest, "请求参数 JSON 无效: "+err.Error())
 			return
 		}
 		writeProxyOK(w, p.StopTask(), "已请求停止任务")
@@ -207,12 +223,17 @@ func (p *Plugin) buildStatePayload(ctx context.Context, includeHistory bool) Sta
 
 	servers := []pluginsdk.MediaServerSummary{}
 	discovered := []media.DiscoveredLibrary{}
+	discoveryErr := ""
 	if svc != nil {
-		if srvs, libs, err := svc.DiscoverServersAndLibraries(ctx, nil, nil); err == nil {
-			if srvs != nil {
-				servers = srvs
-			}
+		srvs, libs, err := svc.DiscoverServersAndLibraries(ctx, nil, nil)
+		if srvs != nil {
+			servers = srvs
+		}
+		if libs != nil {
 			discovered = libs
+		}
+		if err != nil {
+			discoveryErr = err.Error()
 		}
 	}
 
@@ -230,11 +251,15 @@ func (p *Plugin) buildStatePayload(ctx context.Context, includeHistory bool) Sta
 		effStyle, effAnim := resolveEffectiveStyle(cfg, ov)
 		title, sub, colorHex := config.ResolveLibraryTitle(lib.Name, lib.CollectionType, &ov)
 		runSt := statusCopy[lib.Key]
-		latestFile := runSt.LastFile
+		latestFile := ""
 		matCount := 0
 		if svc != nil && svc.Storage() != nil {
 			if latest, ok := svc.Storage().LatestCoverForLibrary(lib.Key); ok {
 				latestFile = latest.File
+			} else if runSt.LastFile != "" {
+				if _, ok := svc.Storage().FindHistoryEntry(runSt.LastFile); ok {
+					latestFile = runSt.LastFile
+				}
 			}
 			matCount = svc.Storage().MaterialCount(lib.Key)
 		}
@@ -256,6 +281,7 @@ func (p *Plugin) buildStatePayload(ctx context.Context, includeHistory bool) Sta
 			LatestCoverFile:   latestFile,
 			LastStatus:        runSt.LastStatus,
 			LastError:         runSt.LastError,
+			LastWarning:       runSt.LastWarning,
 			LastUpdated:       runSt.LastUpdated,
 			MaterialCount:     matCount,
 			Override:          ov,
@@ -287,6 +313,7 @@ func (p *Plugin) buildStatePayload(ctx context.Context, includeHistory bool) Sta
 		Styles:           render.Catalog(),
 		Servers:          servers,
 		Libraries:        libViews,
+		DiscoveryError:   discoveryErr,
 		History:          history,
 		SavedCovers:      history,
 		Fonts:            fonts,
@@ -304,9 +331,9 @@ func (p *Plugin) handleProxyState(w http.ResponseWriter, r *http.Request) {
 }
 
 func (p *Plugin) handleProxySaveConfig(w http.ResponseWriter, r *http.Request) {
-	raw, err := io.ReadAll(io.LimitReader(r.Body, 4<<20))
+	raw, err := readBoundedBody(r, 4<<20)
 	if err != nil {
-		writeProxyError(w, http.StatusBadRequest, "读取请求体失败")
+		writeProxyError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	patch, err := decodeJSONMap(raw)
@@ -314,12 +341,10 @@ func (p *Plugin) handleProxySaveConfig(w http.ResponseWriter, r *http.Request) {
 		writeProxyError(w, http.StatusBadRequest, "配置 JSON 格式无效: "+err.Error())
 		return
 	}
-	cfg := p.getConfig()
-	if err := cfg.ApplyPatch(patch); err != nil {
-		writeProxyError(w, http.StatusBadRequest, "配置参数无效: "+err.Error())
-		return
-	}
-	if err := p.saveConfig(r.Context(), cfg); err != nil {
+	cfg, err := p.mutateConfig(r.Context(), func(c *config.Config) error {
+		return c.ApplyPatch(patch)
+	})
+	if err != nil {
 		writeProxyError(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -333,13 +358,20 @@ func (p *Plugin) handleProxyGenerateNow(w http.ResponseWriter, r *http.Request) 
 		LibraryKeys []string `json:"library_keys"`
 		Force       bool     `json:"force"`
 	}
-	_ = json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&body)
+	if err := decodeProxyJSON(r, 1<<20, &body, true); err != nil {
+		writeProxyError(w, http.StatusBadRequest, "请求参数 JSON 无效: "+err.Error())
+		return
+	}
 	keys := append([]string(nil), body.LibraryKeys...)
 	if k := firstNonEmpty(body.LibraryKey, body.Library); k != "" {
 		keys = append(keys, k)
 	}
 	st, err := p.StartGenerateJob("manual", keys, body.Force)
 	if err != nil {
+		if errors.Is(err, errJobBusy) {
+			writeProxyErrorWithData(w, http.StatusConflict, err.Error(), st)
+			return
+		}
 		writeProxyFail(w, err.Error(), st)
 		return
 	}
@@ -354,43 +386,43 @@ func (p *Plugin) handleProxySetStyle(w http.ResponseWriter, r *http.Request) {
 		LibraryKey string `json:"library_key"`
 		Library    string `json:"library"`
 	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&body); err != nil {
-		writeProxyError(w, http.StatusBadRequest, "参数无效")
+	if err := decodeProxyJSON(r, 1<<20, &body, false); err != nil {
+		writeProxyError(w, http.StatusBadRequest, "参数无效: "+err.Error())
 		return
 	}
 	rawStyle := firstNonEmpty(body.StyleID, body.Style)
-	cfg := p.getConfig()
-	defAnim := cfg.CoverStyleVariant == "animated"
-	if body.Animated != nil {
-		defAnim = *body.Animated
-	}
-	normStyle, baseID, anim, ok := config.ParseStyleID(rawStyle, defAnim)
-	if !ok {
-		writeProxyError(w, http.StatusBadRequest, "无效的风格编号（仅支持 01-16）")
-		return
-	}
-	if body.Animated != nil {
-		anim = *body.Animated
-		normStyle = render.NormalizeStyleID(baseID, anim)
-	}
-
 	libKey := firstNonEmpty(body.LibraryKey, body.Library)
-	if libKey == "" {
-		cfg.CoverStyle = normStyle
-		cfg.CoverStyleBase = baseID
-		if anim {
-			cfg.CoverStyleVariant = "animated"
-		} else {
-			cfg.CoverStyleVariant = "static"
-		}
-	} else {
-		ov := cfg.LibraryOverrides[libKey]
-		ov.StyleID = normStyle
-		ov.Normalize()
-		cfg.LibraryOverrides[libKey] = ov
-	}
 
-	if err := p.saveConfig(r.Context(), cfg); err != nil {
+	cfg, err := p.mutateConfig(r.Context(), func(c *config.Config) error {
+		defAnim := c.CoverStyleVariant == "animated"
+		if body.Animated != nil {
+			defAnim = *body.Animated
+		}
+		normStyle, baseID, anim, ok := config.ParseStyleID(rawStyle, defAnim)
+		if !ok {
+			return errors.New("无效的风格编号（仅支持 01-16）")
+		}
+		if body.Animated != nil {
+			anim = *body.Animated
+			normStyle = render.NormalizeStyleID(baseID, anim)
+		}
+		if libKey == "" {
+			c.CoverStyle = normStyle
+			c.CoverStyleBase = baseID
+			if anim {
+				c.CoverStyleVariant = "animated"
+			} else {
+				c.CoverStyleVariant = "static"
+			}
+		} else {
+			ov := c.LibraryOverrides[libKey]
+			ov.StyleID = normStyle
+			ov.Normalize()
+			c.LibraryOverrides[libKey] = ov
+		}
+		return nil
+	})
+	if err != nil {
 		writeProxyError(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -402,8 +434,8 @@ func (p *Plugin) handleProxyClearLibraryStyle(w http.ResponseWriter, r *http.Req
 		LibraryKey string `json:"library_key"`
 		Library    string `json:"library"`
 	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&body); err != nil {
-		writeProxyError(w, http.StatusBadRequest, "参数无效")
+	if err := decodeProxyJSON(r, 1<<20, &body, false); err != nil {
+		writeProxyError(w, http.StatusBadRequest, "参数无效: "+err.Error())
 		return
 	}
 	libKey := firstNonEmpty(body.LibraryKey, body.Library)
@@ -411,13 +443,15 @@ func (p *Plugin) handleProxyClearLibraryStyle(w http.ResponseWriter, r *http.Req
 		writeProxyError(w, http.StatusBadRequest, "library_key 不能为空")
 		return
 	}
-	cfg := p.getConfig()
-	if ov, ok := cfg.LibraryOverrides[libKey]; ok {
-		ov.StyleID = ""
-		ov.Normalize()
-		cfg.LibraryOverrides[libKey] = ov
-	}
-	if err := p.saveConfig(r.Context(), cfg); err != nil {
+	cfg, err := p.mutateConfig(r.Context(), func(c *config.Config) error {
+		if ov, ok := c.LibraryOverrides[libKey]; ok {
+			ov.StyleID = ""
+			ov.Normalize()
+			c.LibraryOverrides[libKey] = ov
+		}
+		return nil
+	})
+	if err != nil {
 		writeProxyError(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -430,9 +464,16 @@ func (p *Plugin) handleProxyAssignStyles(w http.ResponseWriter, r *http.Request)
 		Generate    bool     `json:"generate"`
 		LibraryKeys []string `json:"library_keys"`
 	}
-	_ = json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&body)
+	if err := decodeProxyJSON(r, 1<<20, &body, true); err != nil {
+		writeProxyError(w, http.StatusBadRequest, "请求参数 JSON 无效: "+err.Error())
+		return
+	}
 	cfg, st, err := p.AssignStylesSequential(r.Context(), body.Animated, body.LibraryKeys, body.Generate)
 	if err != nil {
+		if errors.Is(err, errJobBusy) {
+			writeProxyErrorWithData(w, http.StatusConflict, err.Error(), map[string]any{"config": cfg, "task": st})
+			return
+		}
 		writeProxyFail(w, err.Error(), map[string]any{"config": cfg, "task": st})
 		return
 	}
@@ -445,9 +486,16 @@ func (p *Plugin) handleProxyRotateStyles(w http.ResponseWriter, r *http.Request)
 		LibraryKeys  []string `json:"library_keys"`
 		RotateStyles []int    `json:"rotate_styles"`
 	}
-	_ = json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&body)
+	if err := decodeProxyJSON(r, 1<<20, &body, true); err != nil {
+		writeProxyError(w, http.StatusBadRequest, "请求参数 JSON 无效: "+err.Error())
+		return
+	}
 	rotated, st, err := p.RotateStyles(r.Context(), body.LibraryKeys, body.RotateStyles, body.Generate)
 	if err != nil {
+		if errors.Is(err, errJobBusy) {
+			writeProxyErrorWithData(w, http.StatusConflict, err.Error(), map[string]any{"rotated": rotated, "task": st})
+			return
+		}
 		writeProxyFail(w, err.Error(), map[string]any{"rotated": rotated, "task": st})
 		return
 	}
@@ -455,9 +503,9 @@ func (p *Plugin) handleProxyRotateStyles(w http.ResponseWriter, r *http.Request)
 }
 
 func (p *Plugin) handleProxyLibraryOverride(w http.ResponseWriter, r *http.Request) {
-	raw, err := io.ReadAll(io.LimitReader(r.Body, 2<<20))
+	raw, err := readBoundedBody(r, 2<<20)
 	if err != nil {
-		writeProxyError(w, http.StatusBadRequest, "读取请求失败")
+		writeProxyError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	var wrapper struct {
@@ -465,7 +513,7 @@ func (p *Plugin) handleProxyLibraryOverride(w http.ResponseWriter, r *http.Reque
 		Library    string                  `json:"library"`
 		Override   *config.LibraryOverride `json:"override"`
 	}
-	if err := json.Unmarshal(raw, &wrapper); err != nil {
+	if err := decodeStrictJSONBytes(raw, &wrapper, false); err != nil {
 		writeProxyError(w, http.StatusBadRequest, "参数 JSON 无效: "+err.Error())
 		return
 	}
@@ -475,28 +523,27 @@ func (p *Plugin) handleProxyLibraryOverride(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	cfg := p.getConfig()
-	existing := cfg.LibraryOverrides[libKey]
-
-	var ov config.LibraryOverride
-	if wrapper.Override != nil {
-		ov = *wrapper.Override
-	} else {
-		// Flat format (#12): unmarshal directly into LibraryOverride on top of existing override.
-		ov = existing
-		if err := json.Unmarshal(raw, &ov); err != nil {
-			writeProxyError(w, http.StatusBadRequest, "覆盖配置解析失败: "+err.Error())
-			return
+	cfg, err := p.mutateConfig(r.Context(), func(c *config.Config) error {
+		existing := c.LibraryOverrides[libKey]
+		var ov config.LibraryOverride
+		if wrapper.Override != nil {
+			ov = *wrapper.Override
+		} else {
+			// Flat format (#12): unmarshal directly into LibraryOverride on top of existing override.
+			ov = existing
+			if err := json.Unmarshal(raw, &ov); err != nil {
+				return fmt.Errorf("覆盖配置解析失败: %w", err)
+			}
 		}
-	}
-	// Preserve existing per-library custom StyleID when omitted (clearing style uses /clear_library_style).
-	if strings.TrimSpace(ov.StyleID) == "" && strings.TrimSpace(existing.StyleID) != "" {
-		ov.StyleID = existing.StyleID
-	}
-	ov.Normalize()
-
-	cfg.LibraryOverrides[libKey] = ov
-	if err := p.saveConfig(r.Context(), cfg); err != nil {
+		// Preserve existing per-library custom StyleID when omitted (clearing style uses /clear_library_style).
+		if strings.TrimSpace(ov.StyleID) == "" && strings.TrimSpace(existing.StyleID) != "" {
+			ov.StyleID = existing.StyleID
+		}
+		ov.Normalize()
+		c.LibraryOverrides[libKey] = ov
+		return nil
+	})
+	if err != nil {
 		writeProxyError(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -504,6 +551,10 @@ func (p *Plugin) handleProxyLibraryOverride(w http.ResponseWriter, r *http.Reque
 }
 
 func (p *Plugin) handleProxyLibraryItems(w http.ResponseWriter, r *http.Request) {
+	if !p.getHostCapabilities().MediaServerLibraryMedia {
+		writeProxyError(w, http.StatusNotImplemented, "当前宿主版本不支持读取媒体库条目（缺少 mediaserver.library_media.v1），请升级 MoviePilot-Neo 核心")
+		return
+	}
 	q := r.URL.Query()
 	serverID := strings.TrimSpace(q.Get("server_id"))
 	libraryID := strings.TrimSpace(q.Get("library_id"))
@@ -517,6 +568,9 @@ func (p *Plugin) handleProxyLibraryItems(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	start, _ := strconv.Atoi(q.Get("start"))
+	if start < 0 {
+		start = 0
+	}
 	limit, _ := strconv.Atoi(q.Get("limit"))
 	if limit <= 0 {
 		limit = 60
@@ -559,12 +613,18 @@ func (p *Plugin) handleProxyLibraryItems(w http.ResponseWriter, r *http.Request)
 	writeProxyOK(w, map[string]any{
 		"library_id": resp.LibraryID,
 		"total":      resp.Total,
+		"start":      start,
+		"limit":      limit,
 		"sort_by":    resp.SortBy,
 		"items":      items,
 	}, "")
 }
 
 func (p *Plugin) handleProxyItemThumb(w http.ResponseWriter, r *http.Request) {
+	if !p.getHostCapabilities().MediaServerLibraryMedia {
+		writeProxyError(w, http.StatusNotImplemented, "当前宿主版本不支持读取媒体库缩略图（缺少 mediaserver.library_media.v1）")
+		return
+	}
 	q := r.URL.Query()
 	serverID := strings.TrimSpace(q.Get("server_id"))
 	itemID := strings.TrimSpace(q.Get("item_id"))
@@ -644,11 +704,19 @@ func (p *Plugin) handleProxyApplySavedCover(w http.ResponseWriter, r *http.Reque
 		LibraryKey string `json:"library_key"`
 		Library    string `json:"library"`
 	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&body); err != nil {
-		writeProxyError(w, http.StatusBadRequest, "参数无效")
+	if err := decodeProxyJSON(r, 1<<20, &body, false); err != nil {
+		writeProxyError(w, http.StatusBadRequest, "参数无效: "+err.Error())
+		return
+	}
+	if strings.TrimSpace(body.File) == "" {
+		writeProxyError(w, http.StatusBadRequest, "file 不能为空")
 		return
 	}
 	if err := p.ApplySavedCover(r.Context(), body.File, body.ServerID, body.LibraryID, firstNonEmpty(body.LibraryKey, body.Library)); err != nil {
+		if errors.Is(err, errInvalidTargetLibrary) {
+			writeProxyError(w, http.StatusBadRequest, err.Error())
+			return
+		}
 		writeProxyFail(w, err.Error(), nil)
 		return
 	}
@@ -659,14 +727,19 @@ func (p *Plugin) handleProxyDeleteSavedCover(w http.ResponseWriter, r *http.Requ
 	var body struct {
 		File string `json:"file"`
 	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&body); err != nil {
-		writeProxyError(w, http.StatusBadRequest, "参数无效")
+	if err := decodeProxyJSON(r, 1<<20, &body, false); err != nil {
+		writeProxyError(w, http.StatusBadRequest, "参数无效: "+err.Error())
+		return
+	}
+	if strings.TrimSpace(body.File) == "" {
+		writeProxyError(w, http.StatusBadRequest, "file 不能为空")
 		return
 	}
 	if err := p.getMediaService().Storage().DeleteSavedCover(body.File); err != nil {
 		writeProxyFail(w, err.Error(), nil)
 		return
 	}
+	p.clearDeletedCoverFromStatus(body.File)
 	writeProxyOK(w, map[string]any{"deleted": body.File}, "历史封面已删除")
 }
 
@@ -676,7 +749,17 @@ func (p *Plugin) handleProxyUploadMaterial(w http.ResponseWriter, r *http.Reques
 		writeProxyError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	savedName, count, err := p.getMediaService().Storage().SaveMaterial(libKey, filename, data)
+	st := p.getMediaService().Storage()
+	maxMB := p.getConfig().MaxCacheMB
+	var (
+		savedName string
+		count     int
+	)
+	if saver, ok := any(st).(materialSaverWithLimit); ok {
+		savedName, count, err = saver.SaveMaterialWithLimit(libKey, filename, data, maxMB)
+	} else {
+		savedName, count, err = st.SaveMaterial(libKey, filename, data)
+	}
 	if err != nil {
 		writeProxyFail(w, err.Error(), nil)
 		return
@@ -694,7 +777,14 @@ func (p *Plugin) handleProxyUploadFont(w http.ResponseWriter, r *http.Request) {
 		writeProxyError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	opt, err := p.getMediaService().Fonts().SaveUploadedFont(filename, data)
+	fm := p.getMediaService().Fonts()
+	maxMB := p.getConfig().MaxCacheMB
+	var opt media.FontOption
+	if saver, ok := any(fm).(fontSaverWithLimit); ok {
+		opt, err = saver.SaveUploadedFontWithLimit(filename, data, maxMB)
+	} else {
+		opt, err = fm.SaveUploadedFont(filename, data)
+	}
 	if err != nil {
 		writeProxyFail(w, err.Error(), nil)
 		return
@@ -704,7 +794,7 @@ func (p *Plugin) handleProxyUploadFont(w http.ResponseWriter, r *http.Request) {
 
 func (p *Plugin) handleProxyLivePreview(w http.ResponseWriter, r *http.Request) {
 	var req LivePreviewRequest
-	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
+	if err := decodeProxyJSON(r, 1<<20, &req, false); err != nil {
 		writeProxyError(w, http.StatusBadRequest, "预览参数无效: "+err.Error())
 		return
 	}
@@ -721,31 +811,61 @@ func (p *Plugin) handleProxyLivePreview(w http.ResponseWriter, r *http.Request) 
 	}, "")
 }
 
+func validateCleanCacheScope(raw string) (string, error) {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	switch s {
+	case "history", "materials", "all":
+		return s, nil
+	case "":
+		return "", errors.New("必须显式指定清理范围 scope（history / materials / all）")
+	default:
+		return "", fmt.Errorf("不支持的清理范围 scope: %s（仅支持 history / materials / all）", s)
+	}
+}
+
 func (p *Plugin) handleProxyCleanCache(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Scope      string `json:"scope"`
 		LibraryKey string `json:"library_key"`
 		Library    string `json:"library"`
+		Confirmed  bool   `json:"confirmed"`
 	}
-	_ = json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&body)
+	if err := decodeProxyJSON(r, 1<<20, &body, false); err != nil {
+		writeProxyError(w, http.StatusBadRequest, "请求参数 JSON 无效: "+err.Error())
+		return
+	}
+	if !body.Confirmed {
+		writeProxyError(w, http.StatusBadRequest, "清理缓存需要显式确认（confirmed=true）")
+		return
+	}
+	scope, err := validateCleanCacheScope(body.Scope)
+	if err != nil {
+		writeProxyError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	libKey := firstNonEmpty(body.LibraryKey, body.Library)
 	svc := p.getMediaService()
-	removed, err := svc.Storage().CleanCache(body.Scope, firstNonEmpty(body.LibraryKey, body.Library))
+	removed, err := svc.Storage().CleanCache(scope, libKey)
 	if err != nil {
 		writeProxyFail(w, err.Error(), nil)
 		return
 	}
+	if scope == "history" || scope == "all" {
+		p.clearLibraryStatusFiles(libKey)
+	}
 	stats := svc.Storage().Stats(p.getConfig().MaxCacheMB, svc.Fonts())
 	writeProxyOK(w, map[string]any{
 		"removed": removed,
+		"scope":   scope,
 		"cache":   stats,
 		"storage": stats,
 	}, fmt.Sprintf("已清理 %d 个缓存文件", removed))
 }
 
 func (p *Plugin) handleProxyImportPreset(w http.ResponseWriter, r *http.Request) {
-	raw, err := io.ReadAll(io.LimitReader(r.Body, 4<<20))
+	raw, err := readBoundedBody(r, 4<<20)
 	if err != nil {
-		writeProxyError(w, http.StatusBadRequest, "读取预设失败")
+		writeProxyError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	payload, err := decodeJSONMap(raw)
@@ -757,13 +877,11 @@ func (p *Plugin) handleProxyImportPreset(w http.ResponseWriter, r *http.Request)
 	if m, ok := payload["merge"].(bool); ok {
 		merge = m
 	}
-	cfg := p.getConfig()
-	if err := cfg.ApplyPreset(payload, merge); err != nil {
+	cfg, err := p.mutateConfig(r.Context(), func(c *config.Config) error {
+		return c.ApplyPreset(payload, merge)
+	})
+	if err != nil {
 		writeProxyError(w, http.StatusBadRequest, "导入预设失败: "+err.Error())
-		return
-	}
-	if err := p.saveConfig(r.Context(), cfg); err != nil {
-		writeProxyError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	writeProxyOK(w, cfg, "预设已导入")
@@ -776,6 +894,11 @@ func extractUploadedFile(r *http.Request, maxBytes int64) (libraryKey, filename 
 		if parseErr := r.ParseMultipartForm(maxBytes + (1 << 20)); parseErr != nil {
 			return "", "", nil, fmt.Errorf("解析上传表单失败: %w", parseErr)
 		}
+		defer func() {
+			if r.MultipartForm != nil {
+				_ = r.MultipartForm.RemoveAll()
+			}
+		}()
 		libraryKey = firstNonEmpty(r.FormValue("library_key"), r.FormValue("library"))
 		f, hdr, formErr := r.FormFile("file")
 		if formErr != nil {
@@ -799,7 +922,7 @@ func extractUploadedFile(r *http.Request, maxBytes int64) (libraryKey, filename 
 		Filename   string `json:"filename"`
 		DataBase64 string `json:"data_base64"`
 	}
-	if decErr := json.NewDecoder(io.LimitReader(r.Body, (maxBytes*4/3)+(1<<20))).Decode(&jsonBody); decErr != nil {
+	if decErr := decodeProxyJSON(r, (maxBytes*4/3)+(1<<20), &jsonBody, false); decErr != nil {
 		return "", "", nil, fmt.Errorf("解析 JSON 上传内容失败: %w", decErr)
 	}
 	b64 := strings.TrimSpace(jsonBody.DataBase64)
@@ -814,6 +937,28 @@ func extractUploadedFile(r *http.Request, maxBytes int64) (libraryKey, filename 
 		return "", "", nil, fmt.Errorf("文件大小超过限制 (%d MiB)", maxBytes>>20)
 	}
 	return firstNonEmpty(jsonBody.LibraryKey, jsonBody.Library), jsonBody.Filename, decoded, nil
+}
+
+func readBoundedBody(r *http.Request, maxBytes int64) ([]byte, error) {
+	if r == nil || r.Body == nil {
+		return nil, nil
+	}
+	raw, err := io.ReadAll(io.LimitReader(r.Body, maxBytes+1))
+	if err != nil {
+		return nil, errors.New("读取请求体失败")
+	}
+	if int64(len(raw)) > maxBytes {
+		return nil, fmt.Errorf("请求体超过大小限制 (%d bytes)", maxBytes)
+	}
+	return raw, nil
+}
+
+func decodeProxyJSON(r *http.Request, maxBytes int64, dst any, allowEmpty bool) error {
+	raw, err := readBoundedBody(r, maxBytes)
+	if err != nil {
+		return err
+	}
+	return decodeStrictJSONBytes(raw, dst, allowEmpty)
 }
 
 func writeProxyOK(w http.ResponseWriter, data any, msg string) {
@@ -836,6 +981,14 @@ func writeProxyError(w http.ResponseWriter, status int, msg string) {
 	writeProxyJSON(w, status, pluginsdk.APIResponse{
 		Success: false,
 		Message: msg,
+	})
+}
+
+func writeProxyErrorWithData(w http.ResponseWriter, status int, msg string, data any) {
+	writeProxyJSON(w, status, pluginsdk.APIResponse{
+		Success: false,
+		Message: msg,
+		Data:    data,
 	})
 }
 

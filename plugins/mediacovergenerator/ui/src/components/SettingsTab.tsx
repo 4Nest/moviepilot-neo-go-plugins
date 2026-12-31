@@ -40,7 +40,7 @@ interface SettingsTabProps {
   onDraftChange: (patch: Partial<WorkshopConfig>, triggerPreview?: boolean) => void
   onExportPreset: () => Promise<void>
   onOpenImportPreset: () => void
-  onRequestCleanCache: (scope: 'history' | 'all') => void
+  onRequestCleanCache: (scope: 'history' | 'materials' | 'all') => void
   onStateChanged: () => Promise<void>
   client: WorkshopClient
   sdk: any
@@ -991,9 +991,13 @@ export function SettingsTab({
                 <Trash2 className="h-3.5 w-3.5" />
                 清理历史封面
               </Button>
-              <Button size="sm" variant="danger" onClick={() => onRequestCleanCache('all')}>
+              <Button size="sm" variant="secondary" onClick={() => onRequestCleanCache('all')}>
                 <Trash2 className="h-3.5 w-3.5" />
-                清理全部缓存
+                清理生成历史与选图缓存
+              </Button>
+              <Button size="sm" variant="danger" onClick={() => onRequestCleanCache('materials')}>
+                <Trash2 className="h-3.5 w-3.5" />
+                清空自定义上传素材
               </Button>
             </div>
             <div className="flex flex-wrap items-center gap-2">

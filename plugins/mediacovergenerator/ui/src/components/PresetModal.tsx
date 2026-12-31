@@ -1,6 +1,50 @@
 import { useEffect, useRef, useState } from 'react'
 import type { WorkshopClient } from '../api'
-import { copyTextSafe } from '../constants'
+import { copyTextSafe, DEFAULT_CONFIG } from '../constants'
+
+const KNOWN_CONFIG_KEYS = new Set<string>(Object.keys(DEFAULT_CONFIG))
+
+function isPlainObject(val: unknown): val is Record<string, unknown> {
+  return Boolean(val) && typeof val === 'object' && !Array.isArray(val)
+}
+
+function validatePresetPayload(parsed: unknown): string | null {
+  if (!isPlainObject(parsed)) {
+    return '预设 JSON 顶层必须是对象（不支持数组、字符串或空值）'
+  }
+  const topKeys = Object.keys(parsed)
+  if (topKeys.length === 0) {
+    return '预设 JSON 对象为空，未包含任何配置项'
+  }
+  if (typeof parsed.plugin === 'string' && parsed.plugin.trim() !== '') {
+    if (parsed.plugin.trim().toLowerCase() !== 'mediacovergenerator') {
+      return `预设所属插件不匹配（期望 MediaCoverGenerator，实际为 ${parsed.plugin}）`
+    }
+  }
+  let candidate: Record<string, unknown> = parsed
+  if ('preset' in parsed) {
+    if (!isPlainObject(parsed.preset)) {
+      return '预设字段 preset 必须是非空对象'
+    }
+    candidate = parsed.preset
+    if (typeof candidate.plugin === 'string' && candidate.plugin.trim() !== '') {
+      if (candidate.plugin.trim().toLowerCase() !== 'mediacovergenerator') {
+        return `预设所属插件不匹配（期望 MediaCoverGenerator，实际为 ${candidate.plugin}）`
+      }
+    }
+  }
+  if ('config' in candidate) {
+    if (!isPlainObject(candidate.config) || Object.keys(candidate.config).length === 0) {
+      return '预设字段 config 必须是非空配置对象'
+    }
+    candidate = candidate.config
+  }
+  const hasKnownKey = Object.keys(candidate).some(k => KNOWN_CONFIG_KEYS.has(k))
+  if (!hasKnownKey) {
+    return '预设 JSON 中未识别到任何有效的 MediaCoverGenerator 配置字段，请检查文件是否正确'
+  }
+  return null
+}
 
 interface PresetModalProps {
   mode: 'export' | 'import' | null
@@ -31,15 +75,18 @@ export function PresetModal({
     Button,
     Textarea,
     Switch,
+    InlineNote,
   } = ui
   const { Copy, Download, Upload, Check } = lucide
 
   const [text, setText] = useState('')
   const [merge, setMerge] = useState(false)
   const [importing, setImporting] = useState(false)
+  const [importError, setImportError] = useState('')
   const fileRef = useRef<HTMLInputElement | null>(null)
 
   useEffect(() => {
+    setImportError('')
     if (mode === 'export') {
       setText(initialJson)
     } else if (mode === 'import') {
@@ -78,23 +125,37 @@ export function PresetModal({
     try {
       const content = await file.text()
       setText(content)
+      setImportError('')
       toast?.info?.(`已读取文件：${file.name}`)
     } catch (err: any) {
-      toast?.error?.('读取预设文件失败', err?.message)
+      const msg = err?.message || '读取预设文件失败'
+      setImportError(msg)
+      toast?.error?.('读取预设文件失败', msg)
     }
   }
 
   const handleConfirmImport = async () => {
+    setImportError('')
     const raw = text.trim()
     if (!raw) {
-      toast?.warning?.('请先粘贴或选择预设 JSON 文件')
+      const msg = '请先粘贴或选择预设 JSON 文件'
+      setImportError(msg)
+      toast?.warning?.(msg)
       return
     }
     let parsed: unknown
     try {
       parsed = JSON.parse(raw)
     } catch (err: any) {
+      const msg = `JSON 语法无效：${err?.message || '无法解析'}`
+      setImportError(msg)
       toast?.error?.('JSON 格式无效', err?.message)
+      return
+    }
+    const validationErr = validatePresetPayload(parsed)
+    if (validationErr) {
+      setImportError(validationErr)
+      toast?.error?.('预设内容无效', validationErr)
       return
     }
     setImporting(true)
@@ -104,14 +165,16 @@ export function PresetModal({
       await onImported()
       onClose()
     } catch (err: any) {
-      toast?.error?.('导入预设失败', err?.message)
+      const msg = err?.message || '后端拒绝导入该预设'
+      setImportError(msg)
+      toast?.error?.('导入预设失败', msg)
     } finally {
       setImporting(false)
     }
   }
 
   return (
-    <Dialog open={Boolean(mode)} onOpenChange={open => !open && onClose()}>
+    <Dialog open={Boolean(mode)} onOpenChange={(open: boolean) => !open && onClose()}>
       <DialogContent size="md">
         <DialogHeader>
           <DialogTitle>{mode === 'export' ? '导出工坊预设 JSON' : '导入工坊预设 JSON'}</DialogTitle>
@@ -149,11 +212,18 @@ export function PresetModal({
             </div>
           )}
 
+          {mode === 'import' && importError && <InlineNote tone="err">{importError}</InlineNote>}
+
           <Textarea
             rows={12}
             readOnly={mode === 'export'}
             value={text}
-            onChange={(e: any) => mode === 'import' && setText(e.target.value)}
+            onChange={(e: any) => {
+              if (mode === 'import') {
+                setText(e.target.value)
+                if (importError) setImportError('')
+              }
+            }}
             placeholder={mode === 'import' ? '在此粘贴预设 JSON 内容…' : ''}
             className="font-mono text-xs"
           />

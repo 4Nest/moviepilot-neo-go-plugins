@@ -23,20 +23,21 @@ export function SignedImage({
   const [src, setSrc] = useState('')
   const [failed, setFailed] = useState(false)
   const retriedRef = useRef(false)
+  const genRef = useRef(0)
 
   useEffect(() => {
-    let active = true
+    const gen = ++genRef.current
     retriedRef.current = false
     setFailed(false)
+    setSrc('')
     if (!path) {
-      setSrc('')
       setFailed(true)
       return
     }
     client
       .getSignedUrl(path, refreshNonce > 0)
       .then(url => {
-        if (!active) return
+        if (gen !== genRef.current) return
         if (url) {
           setSrc(url)
         } else {
@@ -44,14 +45,15 @@ export function SignedImage({
         }
       })
       .catch(() => {
-        if (active) setFailed(true)
+        if (gen === genRef.current) setFailed(true)
       })
     return () => {
-      active = false
+      genRef.current += 1
     }
   }, [client, path, refreshNonce])
 
   const handleError = () => {
+    const gen = genRef.current
     if (!path) {
       setFailed(true)
       return
@@ -64,10 +66,13 @@ export function SignedImage({
     client
       .getSignedUrl(path, true)
       .then(url => {
+        if (gen !== genRef.current) return
         if (url) setSrc(url)
         else setFailed(true)
       })
-      .catch(() => setFailed(true))
+      .catch(() => {
+        if (gen === genRef.current) setFailed(true)
+      })
   }
 
   if (failed || !src) {

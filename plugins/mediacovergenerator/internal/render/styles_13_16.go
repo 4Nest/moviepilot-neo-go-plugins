@@ -2420,7 +2420,13 @@ func (ap *abyssPeekCover) buildScratchedTitle(seed int64) *image.NRGBA {
 	padX := max(12, int(math.Round(48.0*s)))
 	padTop := max(6, int(math.Round(22.0*s)))
 	padBot := max(10, int(math.Round(46.0*s)))
-	tw, th := cw+padX*2, ch+padTop+padBot
+	tw, th := clampTextLayerDims(cw+padX*2, ch+padTop+padBot, W, H)
+	if cw+padX*2 > tw {
+		cw = max(1, tw-padX*2)
+	}
+	if ch+padTop+padBot > th {
+		ch = max(1, th-padTop-padBot)
+	}
 
 	baseM := make([]float64, tw*th)
 	for y := 0; y < ch; y++ {

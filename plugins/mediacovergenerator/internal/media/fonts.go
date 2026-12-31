@@ -7,7 +7,9 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 
+	"github.com/4Nest/moviepilot-neo-go-plugins/plugins/mediacovergenerator/internal/config"
 	"golang.org/x/image/font/opentype"
 )
 
@@ -32,8 +34,12 @@ type FontInventory struct {
 
 // FontManager resolves bundled and user-uploaded TTF/OTF fonts.
 type FontManager struct {
+	mu         sync.Mutex
 	bundledDir string
 	uploadDir  string
+	dataDir    string
+	maxCacheMB int
+	storage    *Storage
 }
 
 type builtinFontMeta struct {
@@ -54,7 +60,25 @@ func NewFontManager(pluginDir, dataDir string) *FontManager {
 	return &FontManager{
 		bundledDir: filepath.Join(pluginDir, "assets", "fonts"),
 		uploadDir:  filepath.Join(dataDir, "fonts"),
+		dataDir:    dataDir,
+		maxCacheMB: config.DefaultMaxCacheMB,
 	}
+}
+
+// SetMaxCacheMB updates the aggregate storage quota (in MiB) applied to font uploads.
+func (fm *FontManager) SetMaxCacheMB(maxCacheMB int) {
+	if maxCacheMB <= 0 {
+		return
+	}
+	fm.mu.Lock()
+	fm.maxCacheMB = maxCacheMB
+	fm.mu.Unlock()
+}
+
+func (fm *FontManager) attachStorage(st *Storage) {
+	fm.mu.Lock()
+	fm.storage = st
+	fm.mu.Unlock()
 }
 
 // ListFonts inspects bundled and uploaded fonts.
@@ -112,8 +136,15 @@ func (fm *FontManager) ListFonts() FontInventory {
 	return inv
 }
 
-// SaveUploadedFont validates a TTF/OTF payload and stores it under dataDir/fonts.
+// SaveUploadedFont validates a TTF/OTF payload and stores it under dataDir/fonts
+// while enforcing aggregate storage quota and atomic temp-file replacement.
 func (fm *FontManager) SaveUploadedFont(filename string, data []byte) (FontOption, error) {
+	return fm.SaveUploadedFontWithLimit(filename, data, 0)
+}
+
+// SaveUploadedFontWithLimit validates a TTF/OTF payload and stores it under dataDir/fonts
+// while enforcing an explicit aggregate quota (in MiB) across history, materials, and fonts.
+func (fm *FontManager) SaveUploadedFontWithLimit(filename string, data []byte, maxCacheMB int) (FontOption, error) {
 	if len(data) == 0 {
 		return FontOption{}, errors.New("字体文件为空")
 	}
@@ -127,16 +158,45 @@ func (fm *FontManager) SaveUploadedFont(filename string, data []byte) (FontOptio
 	if _, err := opentype.Parse(data); err != nil {
 		return FontOption{}, fmt.Errorf("无效的 TTF/OTF 字体文件: %w", err)
 	}
+
+	fm.mu.Lock()
+	defer fm.mu.Unlock()
+
 	if err := os.MkdirAll(fm.uploadDir, 0o755); err != nil {
 		return FontOption{}, fmt.Errorf("创建字体目录失败: %w", err)
 	}
 	dst := filepath.Join(fm.uploadDir, base)
-	tmp := dst + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
-		return FontOption{}, fmt.Errorf("写入字体文件失败: %w", err)
+
+	effectiveMB := maxCacheMB
+	if effectiveMB <= 0 {
+		effectiveMB = fm.maxCacheMB
 	}
-	if err := os.Rename(tmp, dst); err != nil {
-		_ = os.Remove(tmp)
+	if effectiveMB <= 0 {
+		effectiveMB = config.DefaultMaxCacheMB
+	}
+	maxBytes := int64(effectiveMB) << 20
+	if maxBytes > 0 {
+		var existingDstBytes int64
+		if info, err := os.Stat(dst); err == nil && !info.IsDir() {
+			existingDstBytes = info.Size()
+		}
+		materialsBytes := dirImageBytes(filepath.Join(fm.dataDir, "materials"))
+		fontsBytes := dirFontBytes(fm.uploadDir)
+		projectedUserAssets := materialsBytes + fontsBytes - existingDstBytes + int64(len(data))
+		if fm.storage != nil {
+			usedMB, ok := fm.storage.evictHistoryForExternalQuota(projectedUserAssets, effectiveMB)
+			if !ok {
+				return FontOption{}, fmt.Errorf("超出缓存配额上限 (%d MiB)：上传该字体后素材与字体总计 %.2f MiB", usedMB, float64(projectedUserAssets)/(1024*1024))
+			}
+		} else {
+			outputBytes := dirImageBytes(filepath.Join(fm.dataDir, "output"))
+			if projectedUserAssets > maxBytes || outputBytes+projectedUserAssets > maxBytes {
+				return FontOption{}, fmt.Errorf("超出缓存配额上限 (%d MiB)：上传该字体后总计 %.2f MiB", effectiveMB, float64(outputBytes+projectedUserAssets)/(1024*1024))
+			}
+		}
+	}
+
+	if err := writeFileAtomic(fm.uploadDir, ".font-*.tmp", dst, data); err != nil {
 		return FontOption{}, fmt.Errorf("保存字体文件失败: %w", err)
 	}
 	return FontOption{

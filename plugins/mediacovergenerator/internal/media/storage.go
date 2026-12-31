@@ -54,8 +54,10 @@ type Storage struct {
 	dataDir      string
 	outputDir    string
 	materialsDir string
+	fontsDir     string
 	historyPath  string
 	recentPath   string
+	maxCacheMB   int
 	history      []HistoryEntry
 	recent       map[string][][]string
 }
@@ -66,8 +68,10 @@ func NewStorage(dataDir string) *Storage {
 		dataDir:      dataDir,
 		outputDir:    filepath.Join(dataDir, "output"),
 		materialsDir: filepath.Join(dataDir, "materials"),
+		fontsDir:     filepath.Join(dataDir, "fonts"),
 		historyPath:  filepath.Join(dataDir, "output", "history.json"),
 		recentPath:   filepath.Join(dataDir, "recent_picks.json"),
+		maxCacheMB:   config.DefaultMaxCacheMB,
 		history:      []HistoryEntry{},
 		recent:       map[string][][]string{},
 	}
@@ -76,6 +80,26 @@ func NewStorage(dataDir string) *Storage {
 	s.loadHistoryLocked()
 	s.loadRecentLocked()
 	return s
+}
+
+// SetMaxCacheMB updates the aggregate storage quota (in MiB) applied to history, materials, and fonts.
+func (s *Storage) SetMaxCacheMB(maxCacheMB int) {
+	if maxCacheMB <= 0 {
+		return
+	}
+	s.mu.Lock()
+	s.maxCacheMB = maxCacheMB
+	s.mu.Unlock()
+}
+
+func (s *Storage) effectiveMaxCacheMBLocked(override int) int {
+	if override > 0 {
+		return override
+	}
+	if s.maxCacheMB > 0 {
+		return s.maxCacheMB
+	}
+	return config.DefaultMaxCacheMB
 }
 
 // SaveCover writes a generated cover image to output/, updates history.json, and enforces limits.
@@ -111,13 +135,21 @@ func (s *Storage) SaveCover(entry HistoryEntry, data []byte, perLibLimit, maxCac
 	if err := os.MkdirAll(s.outputDir, 0o755); err != nil {
 		return HistoryEntry{}, err
 	}
-	fullPath := filepath.Join(s.outputDir, entry.File)
-	tmpPath := fullPath + ".tmp"
-	if err := os.WriteFile(tmpPath, data, 0o644); err != nil {
-		return HistoryEntry{}, err
+	if maxCacheMB > 0 {
+		s.maxCacheMB = maxCacheMB
 	}
-	if err := os.Rename(tmpPath, fullPath); err != nil {
-		_ = os.Remove(tmpPath)
+	effectiveMB := s.effectiveMaxCacheMBLocked(maxCacheMB)
+	maxBytes := int64(effectiveMB) << 20
+	nonHistory := s.nonHistoryBytesLocked()
+	if maxBytes > 0 && nonHistory+entry.SizeBytes > maxBytes {
+		// Evict all older history entries to reclaim space, but refuse to exceed aggregate quota.
+		s.evictHistoryUntilLocked(0)
+		s.saveHistoryLocked()
+		return HistoryEntry{}, fmt.Errorf("缓存配额已满（上限 %d MiB），当前用户素材与字体已占用 %.2f MiB", effectiveMB, float64(nonHistory)/(1024*1024))
+	}
+
+	fullPath := filepath.Join(s.outputDir, entry.File)
+	if err := writeFileAtomic(s.outputDir, ".cover-*.tmp", fullPath, data); err != nil {
 		return HistoryEntry{}, err
 	}
 
@@ -132,7 +164,7 @@ func (s *Storage) SaveCover(entry HistoryEntry, data []byte, perLibLimit, maxCac
 	s.history = next
 
 	s.enforcePerLibraryLimitLocked(entry.LibraryKey, perLibLimit)
-	s.enforceMaxCacheMBLocked(maxCacheMB)
+	s.enforceMaxCacheMBLocked(effectiveMB)
 	s.saveHistoryLocked()
 	return entry, nil
 }
@@ -229,8 +261,15 @@ func (s *Storage) DeleteSavedCover(filename string) error {
 	return nil
 }
 
-// SaveMaterial validates and saves a custom uploaded material image for a library.
+// SaveMaterial validates and saves a custom uploaded material image for a library,
+// enforcing image-bomb bounds and aggregate storage quota.
 func (s *Storage) SaveMaterial(libraryKey, filename string, data []byte) (string, int, error) {
+	return s.SaveMaterialWithLimit(libraryKey, filename, data, 0)
+}
+
+// SaveMaterialWithLimit validates and saves a custom uploaded material image while enforcing
+// an explicit aggregate quota (in MiB) across history, materials, and uploaded fonts.
+func (s *Storage) SaveMaterialWithLimit(libraryKey, filename string, data []byte, maxCacheMB int) (string, int, error) {
 	if strings.TrimSpace(libraryKey) == "" {
 		return "", 0, errors.New("library_key 不能为空")
 	}
@@ -264,12 +303,26 @@ func (s *Storage) SaveMaterial(libraryKey, filename string, data []byte) (string
 		return "", 0, err
 	}
 	dst := filepath.Join(dir, base)
-	tmp := dst + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
-		return "", 0, err
+
+	effectiveMB := s.effectiveMaxCacheMBLocked(maxCacheMB)
+	maxBytes := int64(effectiveMB) << 20
+	if maxBytes > 0 {
+		var existingDstBytes int64
+		if info, err := os.Stat(dst); err == nil && !info.IsDir() {
+			existingDstBytes = info.Size()
+		}
+		projectedUserAssets := s.nonHistoryBytesLocked() - existingDstBytes + int64(len(data))
+		if projectedUserAssets > maxBytes {
+			return "", 0, fmt.Errorf("超出缓存配额上限 (%d MiB)：上传该素材后素材与字体总计 %.2f MiB", effectiveMB, float64(projectedUserAssets)/(1024*1024))
+		}
+		allowedHistory := maxBytes - projectedUserAssets
+		if s.historyBytesLocked() > allowedHistory {
+			s.evictHistoryUntilLocked(allowedHistory)
+			s.saveHistoryLocked()
+		}
 	}
-	if err := os.Rename(tmp, dst); err != nil {
-		_ = os.Remove(tmp)
+
+	if err := writeFileAtomic(dir, ".mat-*.tmp", dst, data); err != nil {
 		return "", 0, err
 	}
 	count := s.countDirImagesLocked(dir)
@@ -305,11 +358,19 @@ func (s *Storage) MaterialCount(libraryKey string) int {
 	return s.countDirImagesLocked(dir)
 }
 
-// CleanCache removes saved covers and/or materials according to scope ("history"|"materials"|"all").
+// CleanCache removes saved covers, selection memory, or uploaded materials according to scope:
+//   - "history": removes generated cover history (all or matching libraryKey)
+//   - "all": removes generated cover history AND selection memory ONLY (preserves uploaded original materials)
+//   - "materials": explicitly removes uploaded original materials (all or matching libraryKey)
 func (s *Storage) CleanCache(scope, libraryKey string) (int, error) {
 	sc := strings.ToLower(strings.TrimSpace(scope))
 	if sc == "" {
 		sc = "history"
+	}
+	switch sc {
+	case "history", "all", "materials":
+	default:
+		return 0, fmt.Errorf("不支持的清理范围: %q", scope)
 	}
 	libFilter := strings.TrimSpace(libraryKey)
 	removed := 0
@@ -345,7 +406,7 @@ func (s *Storage) CleanCache(scope, libraryKey string) (int, error) {
 		s.saveHistoryLocked()
 	}
 
-	if sc == "materials" || sc == "all" {
+	if sc == "materials" {
 		if libFilter == "" {
 			entries, _ := os.ReadDir(s.materialsDir)
 			for _, e := range entries {
@@ -365,7 +426,11 @@ func (s *Storage) CleanCache(scope, libraryKey string) (int, error) {
 	}
 
 	if sc == "all" {
-		s.recent = map[string][][]string{}
+		if libFilter == "" {
+			s.recent = map[string][][]string{}
+		} else {
+			delete(s.recent, libFilter)
+		}
 		s.saveRecentLocked()
 	}
 
@@ -504,16 +569,116 @@ func (s *Storage) enforceMaxCacheMBLocked(maxCacheMB int) {
 		return
 	}
 	maxBytes := int64(maxCacheMB) << 20
-	var total int64
-	for _, item := range s.history {
-		total += item.SizeBytes
+	allowedHistory := maxBytes - s.nonHistoryBytesLocked()
+	if allowedHistory < 0 {
+		allowedHistory = 0
 	}
-	for total > maxBytes && len(s.history) > 1 {
+	s.evictHistoryUntilLocked(allowedHistory)
+}
+
+func (s *Storage) evictHistoryUntilLocked(maxHistoryBytes int64) {
+	if maxHistoryBytes < 0 {
+		maxHistoryBytes = 0
+	}
+	total := s.historyBytesLocked()
+	for total > maxHistoryBytes && len(s.history) > 0 {
 		last := s.history[len(s.history)-1]
 		s.history = s.history[:len(s.history)-1]
 		_ = os.Remove(filepath.Join(s.outputDir, last.File))
 		total -= last.SizeBytes
 	}
+}
+
+func (s *Storage) historyBytesLocked() int64 {
+	var total int64
+	for _, item := range s.history {
+		total += item.SizeBytes
+	}
+	return total
+}
+
+func (s *Storage) nonHistoryBytesLocked() int64 {
+	return dirImageBytes(s.materialsDir) + dirFontBytes(s.fontsDir)
+}
+
+// evictHistoryForExternalQuota shrinks cover history so aggregate usage (history + projectedNonHistory)
+// fits within maxCacheMB. Returns true if projectedNonHistory itself fits within maxCacheMB.
+func (s *Storage) evictHistoryForExternalQuota(projectedNonHistory int64, maxCacheMB int) (int, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	effectiveMB := s.effectiveMaxCacheMBLocked(maxCacheMB)
+	maxBytes := int64(effectiveMB) << 20
+	if maxBytes <= 0 {
+		return effectiveMB, true
+	}
+	if projectedNonHistory > maxBytes {
+		return effectiveMB, false
+	}
+	allowedHistory := maxBytes - projectedNonHistory
+	if s.historyBytesLocked() > allowedHistory {
+		s.evictHistoryUntilLocked(allowedHistory)
+		s.saveHistoryLocked()
+	}
+	return effectiveMB, true
+}
+
+func dirImageBytes(root string) int64 {
+	var total int64
+	_ = filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() || !isAllowedImageExt(d.Name()) {
+			return nil
+		}
+		if info, infoErr := d.Info(); infoErr == nil {
+			total += info.Size()
+		}
+		return nil
+	})
+	return total
+}
+
+func dirFontBytes(root string) int64 {
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return 0
+	}
+	var total int64
+	for _, e := range entries {
+		if e.IsDir() || !isAllowedFontExt(e.Name()) {
+			continue
+		}
+		if info, infoErr := e.Info(); infoErr == nil {
+			total += info.Size()
+		}
+	}
+	return total
+}
+
+func writeFileAtomic(dir, pattern, dst string, data []byte) error {
+	tmpFile, err := os.CreateTemp(dir, pattern)
+	if err != nil {
+		return err
+	}
+	tmpPath := tmpFile.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if _, err := tmpFile.Write(data); err != nil {
+		_ = tmpFile.Close()
+		return err
+	}
+	if err := tmpFile.Close(); err != nil {
+		return err
+	}
+	_ = os.Chmod(tmpPath, 0o644)
+	if err := os.Rename(tmpPath, dst); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }
 
 func (s *Storage) countDirImagesLocked(dir string) int {
@@ -546,10 +711,7 @@ func (s *Storage) saveHistoryLocked() {
 	if err != nil {
 		return
 	}
-	tmp := s.historyPath + ".tmp"
-	if os.WriteFile(tmp, raw, 0o644) == nil {
-		_ = os.Rename(tmp, s.historyPath)
-	}
+	_ = writeFileAtomic(s.outputDir, ".history-*.tmp", s.historyPath, raw)
 }
 
 func (s *Storage) loadRecentLocked() {
@@ -568,10 +730,7 @@ func (s *Storage) saveRecentLocked() {
 	if err != nil {
 		return
 	}
-	tmp := s.recentPath + ".tmp"
-	if os.WriteFile(tmp, raw, 0o644) == nil {
-		_ = os.Rename(tmp, s.recentPath)
-	}
+	_ = writeFileAtomic(s.dataDir, ".recent-*.tmp", s.recentPath, raw)
 }
 
 // DetectRasterMIME inspects magic bytes and returns a Neo-accepted raster MIME or "".

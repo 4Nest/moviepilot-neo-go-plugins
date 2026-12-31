@@ -171,3 +171,115 @@ func TestStyles09To16ParsingAndPool(t *testing.T) {
 		}
 	}
 }
+
+func TestCoverStyleVariantAndBasePartialPatch(t *testing.T) {
+	// Start from static_4, patch only cover_style_variant=animated -> must become animated_4!
+	cfg := DefaultConfig()
+	if err := cfg.ApplyPatch(map[string]any{"cover_style": "static_4"}); err != nil {
+		t.Fatalf("initial patch failed: %v", err)
+	}
+	if err := cfg.ApplyPatch(map[string]any{"cover_style_variant": "animated"}); err != nil {
+		t.Fatalf("variant-only patch failed: %v", err)
+	}
+	if cfg.CoverStyle != "animated_4" || cfg.CoverStyleBase != "static_4" || cfg.CoverStyleVariant != "animated" {
+		t.Fatalf("expected animated_4/static_4/animated, got %s/%s/%s", cfg.CoverStyle, cfg.CoverStyleBase, cfg.CoverStyleVariant)
+	}
+
+	// Patch only cover_style_base=static_11 while animated -> must remain animated_11!
+	if err := cfg.ApplyPatch(map[string]any{"cover_style_base": "static_11"}); err != nil {
+		t.Fatalf("base-only patch failed: %v", err)
+	}
+	if cfg.CoverStyle != "animated_11" || cfg.CoverStyleBase != "static_11" || cfg.CoverStyleVariant != "animated" {
+		t.Fatalf("expected animated_11/static_11/animated, got %s/%s/%s", cfg.CoverStyle, cfg.CoverStyleBase, cfg.CoverStyleVariant)
+	}
+
+	// Patch only cover_style_variant=static -> must become static_11!
+	if err := cfg.ApplyPatch(map[string]any{"cover_style_variant": "static"}); err != nil {
+		t.Fatalf("variant->static patch failed: %v", err)
+	}
+	if cfg.CoverStyle != "static_11" || cfg.CoverStyleBase != "static_11" || cfg.CoverStyleVariant != "static" {
+		t.Fatalf("expected static_11/static_11/static, got %s/%s/%s", cfg.CoverStyle, cfg.CoverStyleBase, cfg.CoverStyleVariant)
+	}
+}
+
+func TestTypographyAndTextClamping(t *testing.T) {
+	cfg := DefaultConfig()
+	longTitle := ""
+	for i := 0; i < 200; i++ {
+		longTitle += "影"
+	}
+	err := cfg.ApplyPatch(map[string]any{
+		"blur_size":         0,
+		"color_ratio":       0.0,
+		"title_scale":       9.5,
+		"zh_font_size":      5,
+		"en_font_size":      999,
+		"zh_font_offset":    -9999,
+		"title_spacing":     50000,
+		"en_line_spacing":   -500,
+		"zh_letter_spacing": 300,
+		"en_letter_spacing": -100,
+		"library_overrides": map[string]any{
+			"emby1::lib1": map[string]any{
+				"title":    longTitle,
+				"subtitle": longTitle,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("ApplyPatch failed: %v", err)
+	}
+	if cfg.BlurSize != 0 || cfg.ColorRatio != 0 {
+		t.Fatalf("expected explicit zeros preserved, got blur=%d ratio=%v", cfg.BlurSize, cfg.ColorRatio)
+	}
+	if cfg.TitleScale != 2.0 || cfg.ZHFontSize != MinFontSize || cfg.ENFontSize != MaxFontSize {
+		t.Fatalf("unexpected font size/scale clamps: %+v", cfg)
+	}
+	if cfg.ZHFontOffset != MinZHFontOffset || cfg.TitleSpacing != MaxTitleSpacing ||
+		cfg.ENLineSpacing != MinENLineSpacing || cfg.ZHLetterSpacing != MaxLetterSpacing ||
+		cfg.ENLetterSpacing != MinLetterSpacing {
+		t.Fatalf("unexpected spacing/offset clamps: offset=%d titleSp=%d enLine=%d zhLet=%d enLet=%d",
+			cfg.ZHFontOffset, cfg.TitleSpacing, cfg.ENLineSpacing, cfg.ZHLetterSpacing, cfg.ENLetterSpacing)
+	}
+	ov := cfg.LibraryOverrides["emby1::lib1"]
+	if len([]rune(ov.Title)) != MaxTitleRunes || len([]rune(ov.Subtitle)) != MaxSubtitleRunes {
+		t.Fatalf("expected override title/subtitle truncated to %d runes, got %d / %d",
+			MaxTitleRunes, len([]rune(ov.Title)), len([]rune(ov.Subtitle)))
+	}
+}
+
+func TestStrictPresetValidationAndFromMapStrict(t *testing.T) {
+	orig := DefaultConfig()
+	orig.CoverStyle = "static_9"
+	orig.CoverStyleBase = "static_9"
+	orig.CoverStyleVariant = "static"
+	orig.BlurSize = 25
+	orig.LibraryOverrides["emby1::lib1"] = LibraryOverride{Title: "KeepMe", Locked: true}
+
+	badPresets := []struct {
+		name string
+		raw  map[string]any
+	}{
+		{"empty", map[string]any{}},
+		{"unknown_root_fields", map[string]any{"hello": "world"}},
+		{"non_object_preset", map[string]any{"preset": []any{1, 2, 3}}},
+		{"wrong_plugin", map[string]any{"plugin": "OtherPlugin", "config": map[string]any{"blur_size": 10}}},
+		{"empty_config", map[string]any{"plugin": "MediaCoverGenerator", "config": map[string]any{}}},
+		{"unknown_config_field", map[string]any{"plugin": "MediaCoverGenerator", "config": map[string]any{"bogus_key": 123}}},
+		{"invalid_cron", map[string]any{"plugin": "MediaCoverGenerator", "config": map[string]any{"cron": "bad cron expr"}}},
+		{"bad_type", map[string]any{"plugin": "MediaCoverGenerator", "config": map[string]any{"blur_size": "not-an-int"}}},
+	}
+	for _, tc := range badPresets {
+		cfg := orig.Clone()
+		if err := cfg.ApplyPreset(tc.raw, false); err == nil {
+			t.Fatalf("case %s: expected ApplyPreset to reject invalid preset", tc.name)
+		}
+		if cfg.CoverStyle != "static_9" || cfg.BlurSize != 25 || !cfg.LibraryOverrides["emby1::lib1"].Locked {
+			t.Fatalf("case %s: failed ApplyPreset mutated receiver: %+v", tc.name, cfg)
+		}
+	}
+
+	if _, err := FromMapStrict(map[string]any{"blur_size": "invalid-string"}); err == nil {
+		t.Fatal("expected FromMapStrict to return type decode error")
+	}
+}

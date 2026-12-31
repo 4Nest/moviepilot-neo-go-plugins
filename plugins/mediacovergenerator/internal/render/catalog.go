@@ -49,20 +49,23 @@ type MotionConfig struct {
 
 // RenderRequest is the input to Engine.Render and Engine.RenderLivePreview.
 type RenderRequest struct {
-	StyleID     string
-	Animated    bool
-	Title       string
-	Subtitle    string
-	Resolution  string  // "480p" | "720p" | "1080p" (16:9: 854x480 / 1280x720 / 1920x1080)
-	BlurSize    int     // 0..200, default 50
-	ColorRatio  float64 // 0..1, default 0.8
-	BGColorMode string  // "auto" | "image" | "custom"
-	CustomBG    string  // "#rrggbb"
-	Images      []image.Image
-	AltImages   []image.Image // optional alternate aspect images for dual styles (04, 16)
-	Typography  TypographyConfig
-	Motion      MotionConfig
-	FFmpegPath  string
+	StyleID                   string
+	Animated                  bool
+	Title                     string
+	Subtitle                  string
+	Resolution                string  // "480p" | "720p" | "1080p" (16:9: 854x480 / 1280x720 / 1920x1080)
+	BlurSize                  int     // 0..200, default 50
+	BlurSizeSet               bool    // when true, explicit BlurSize == 0 is honored (skips blur)
+	ColorRatio                float64 // 0..1, default 0.8
+	ColorRatioSet             bool    // when true, explicit ColorRatio == 0 is honored
+	AllowSyntheticPlaceholder bool    // only true for live preview / example generation; false for real cover writes
+	BGColorMode               string  // "auto" | "image" | "custom"
+	CustomBG                  string  // "#rrggbb"
+	Images                    []image.Image
+	AltImages                 []image.Image // optional alternate aspect images for dual styles (04, 16)
+	Typography                TypographyConfig
+	Motion                    MotionConfig
+	FFmpegPath                string
 }
 
 // RenderResult is the encoded cover output returned by the rendering engine.
@@ -514,47 +517,101 @@ func NormalizeStyleID(id string, animated bool) string {
 	return fmt.Sprintf("static_%d", num)
 }
 
-func applyTypeOverrides(base typeSpec, cfg TypographyConfig) typeSpec {
+const (
+	maxTitleRunes        = 120
+	minTitleScale        = 0.5
+	maxTitleScale        = 2.0
+	minFontSize          = 8
+	maxFontSize          = 240
+	minFontOffset        = -200
+	maxFontOffset        = 200
+	minTitleSpacing      = -60
+	maxTitleSpacing      = 200
+	minLetterSpacing     = -20
+	maxLetterSpacing     = 80
+)
+
+func truncateRunes(s string, maxRunes int) string {
+	s = strings.TrimSpace(s)
+	if maxRunes <= 0 || s == "" {
+		return s
+	}
+	runes := []rune(s)
+	if len(runes) <= maxRunes {
+		return s
+	}
+	return string(runes[:maxRunes])
+}
+
+func clampIntRange(v, lo, hi int) int {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
+}
+
+func sanitizeTypographyConfig(cfg TypographyConfig) TypographyConfig {
+	out := cfg
+	if out.TitleScale <= 0 {
+		out.TitleScale = 1.0
+	} else {
+		out.TitleScale = clampF(out.TitleScale, minTitleScale, maxTitleScale)
+	}
+	if out.ZHFontSize != 0 {
+		out.ZHFontSize = clampIntRange(out.ZHFontSize, minFontSize, maxFontSize)
+	}
+	if out.ENFontSize != 0 {
+		out.ENFontSize = clampIntRange(out.ENFontSize, minFontSize, maxFontSize)
+	}
+	out.ZHFontOffset = clampIntRange(out.ZHFontOffset, minFontOffset, maxFontOffset)
+	if out.TitleSpacing != 0 {
+		out.TitleSpacing = clampIntRange(out.TitleSpacing, minTitleSpacing, maxTitleSpacing)
+	}
+	if out.ENLineSpacing != 0 {
+		out.ENLineSpacing = clampIntRange(out.ENLineSpacing, minTitleSpacing, maxTitleSpacing)
+	}
+	out.ZHLetterSpacing = clampIntRange(out.ZHLetterSpacing, minLetterSpacing, maxLetterSpacing)
+	out.ENLetterSpacing = clampIntRange(out.ENLetterSpacing, minLetterSpacing, maxLetterSpacing)
+	return out
+}
+
+func applyTypeOverrides(base typeSpec, rawCfg TypographyConfig) typeSpec {
+	cfg := sanitizeTypographyConfig(rawCfg)
 	out := base
 	scale := cfg.TitleScale
-	if scale <= 0 {
-		scale = 1.0
-	}
-	if scale < 0.5 {
-		scale = 0.5
-	} else if scale > 2.0 {
-		scale = 2.0
-	}
 	if cfg.ZHFontSize > 0 {
 		out.mainSize = float64(cfg.ZHFontSize)
 	}
 	if cfg.ENFontSize > 0 {
 		out.subSize = float64(cfg.ENFontSize)
 	}
-	out.mainSize *= scale
-	out.subSize *= scale
-	if cfg.TitleSpacing > 0 {
+	out.mainSize = clampF(out.mainSize*scale, float64(minFontSize), float64(maxFontSize)*maxTitleScale)
+	out.subSize = clampF(out.subSize*scale, float64(minFontSize), float64(maxFontSize)*maxTitleScale)
+	if cfg.TitleSpacing != 0 {
 		out.spacing = float64(cfg.TitleSpacing)
 	}
-	out.spacing *= scale
-	if cfg.ENLineSpacing > 0 {
+	out.spacing = clampF(out.spacing*scale, float64(minTitleSpacing), float64(maxTitleSpacing)*maxTitleScale)
+	if cfg.ENLineSpacing != 0 {
 		out.subLineGap = float64(cfg.ENLineSpacing)
 	}
-	out.subLineGap *= scale
+	out.subLineGap = clampF(out.subLineGap*scale, float64(minTitleSpacing), float64(maxTitleSpacing)*maxTitleScale)
 	if cfg.ZHFontOffset != 0 {
 		out.offsetY = float64(cfg.ZHFontOffset)
 	}
 	if cfg.ZHLetterSpacing != 0 {
 		// Convert pixel tracking override at 1080p baseline to font-size ratio.
 		if out.mainSize > 0 {
-			r := float64(cfg.ZHLetterSpacing) / out.mainSize
+			r := clampF(float64(cfg.ZHLetterSpacing)/out.mainSize, -0.5, 1.5)
 			out.mainTracking = r
 			out.mainTrackingLatin = r
 		}
 	}
 	if cfg.ENLetterSpacing != 0 {
 		if out.subSize > 0 {
-			out.subTracking = float64(cfg.ENLetterSpacing) / out.subSize
+			out.subTracking = clampF(float64(cfg.ENLetterSpacing)/out.subSize, -0.5, 1.5)
 		}
 	}
 	return out

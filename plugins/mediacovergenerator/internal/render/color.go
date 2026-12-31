@@ -249,11 +249,6 @@ func resolveAccentAndTint(first image.Image, entry styleInternal, req RenderRequ
 	accent = entry.accent
 	customAccent = false
 
-	// Typography ColorHex takes highest priority as explicit accent override.
-	if c, ok := parseColorString(req.Typography.ColorHex); ok {
-		return c, tint, true
-	}
-
 	mode := strings.ToLower(strings.TrimSpace(req.BGColorMode))
 	switch mode {
 	case "image":
@@ -266,6 +261,12 @@ func resolveAccentAndTint(first image.Image, entry styleInternal, req RenderRequ
 			tint = c
 			customAccent = true
 		}
+	}
+
+	// Typography ColorHex overrides accent/title color without discarding custom background tint.
+	if c, ok := parseColorString(req.Typography.ColorHex); ok {
+		accent = c
+		customAccent = true
 	}
 	return accent, tint, customAccent
 }

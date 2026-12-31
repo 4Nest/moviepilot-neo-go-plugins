@@ -3,14 +3,20 @@ package render
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"image"
 	"image/color"
 	"image/gif"
 	"image/jpeg"
 	"math"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 func makeTestImage(w, h int, seed int) image.Image {
@@ -213,7 +219,10 @@ func TestAllStylesStaticAndMotionPhases(t *testing.T) {
 			}
 
 			// Verify animated phases actually move smoothly across the cycle.
-			cov, _ := eng.buildCover(req, 320, 180, true)
+			cov, _, err := eng.buildCover(req, 320, 180, true)
+			if err != nil {
+				t.Fatalf("buildCover animated failed: %v", err)
+			}
 			f0 := cov.frame(0.0)
 			moved := false
 			for _, ph := range []float64{0.18, 0.35, 0.55, 0.82} {
@@ -315,18 +324,30 @@ func TestRenderLivePreviewAndTypographyOverrides(t *testing.T) {
 	}
 }
 
-func TestEmptyImagesResilience(t *testing.T) {
+func TestEmptyImagesProtectionAndSyntheticOptIn(t *testing.T) {
 	eng := NewEngine("")
+	// Production Render (AllowSyntheticPlaceholder=false) must refuse to synthesize placeholders.
+	if _, err := eng.Render(context.Background(), RenderRequest{
+		StyleID:    "static_1",
+		Title:      "真实媒体库",
+		Resolution: "480p",
+		Images:     nil,
+	}); !errors.Is(err, ErrNoUsableImages) {
+		t.Fatalf("expected ErrNoUsableImages when AllowSyntheticPlaceholder is false, got %v", err)
+	}
+
+	// Explicit synthetic opt-in (examples) and RenderLivePreview succeed across all 16 styles.
 	for _, st := range Catalog() {
 		res, err := eng.Render(context.Background(), RenderRequest{
-			StyleID:    st.BaseID,
-			Title:      st.Name,
-			Subtitle:   "Empty Pool Fallback",
-			Resolution: "480p",
-			Images:     nil,
+			StyleID:                   st.BaseID,
+			Title:                     st.Name,
+			Subtitle:                  "Empty Pool Fallback",
+			Resolution:                "480p",
+			AllowSyntheticPlaceholder: true,
+			Images:                    nil,
 		})
 		if err != nil {
-			t.Fatalf("style %d empty images failed: %v", st.Number, err)
+			t.Fatalf("style %d empty images (opted in) failed: %v", st.Number, err)
 		}
 		if len(res.Data) < 1000 {
 			t.Fatalf("style %d empty images output suspiciously small: %d bytes", st.Number, len(res.Data))
@@ -502,4 +523,239 @@ func TestColorParsing(t *testing.T) {
 		t.Errorf("expected light ink on black")
 	}
 	_ = color.NRGBA{}
+}
+
+func TestZeroBlurSizeZeroColorRatioAndCustomBGWithTitleColor(t *testing.T) {
+	// 1. Explicit BlurSize=0 & ColorRatio=0 must be honored, while unset falls back to defaults.
+	b0, r0 := resolveBlurAndRatio(RenderRequest{BlurSize: 0, BlurSizeSet: true, ColorRatio: 0, ColorRatioSet: true})
+	if b0 != 0 || r0 != 0 {
+		t.Fatalf("expected (0, 0) when explicitly set, got (%.2f, %.2f)", b0, r0)
+	}
+	bDef, rDef := resolveBlurAndRatio(RenderRequest{BlurSize: 0, ColorRatio: 0})
+	if bDef != 50 || rDef != 0.8 {
+		t.Fatalf("expected defaults (50, 0.8) when unset, got (%.2f, %.2f)", bDef, rDef)
+	}
+
+	// Verify backdrop() skips blur when blurSize == 0 (high-frequency checkerboard preserves variance).
+	checker := image.NewNRGBA(image.Rect(0, 0, 160, 90))
+	for y := 0; y < 90; y++ {
+		for x := 0; x < 160; x++ {
+			v := uint8(20)
+			if ((x / 4) + (y / 4))%2 == 0 {
+				v = 235
+			}
+			checker.SetNRGBA(x, y, color.NRGBA{v, v, v, 255})
+		}
+	}
+	pics, err := buildPictures([]image.Image{checker}, nil, 1, "wide", false)
+	if err != nil {
+		t.Fatalf("buildPictures failed: %v", err)
+	}
+	baseZero := coverBase{W: 160, H: 90, s: 90.0 / 1080.0, pics: pics, blurSize: 0}
+	baseBlur := coverBase{W: 160, H: 90, s: 90.0 / 1080.0, pics: pics, blurSize: 60}
+	vZero := imageVariance(baseZero.backdrop(0, 1.0))
+	vBlur := imageVariance(baseBlur.backdrop(0, 1.0))
+	if vZero <= vBlur*2.0 {
+		t.Fatalf("expected blurSize=0 backdrop (var=%.1f) to remain much sharper than blurred (var=%.1f)", vZero, vBlur)
+	}
+
+	// 2. Custom BG + Title ColorHex must set BOTH custom tint AND title accent.
+	accent, tint, customAccent := resolveAccentAndTint(checker, styleTable[0], RenderRequest{
+		BGColorMode: "custom",
+		CustomBG:    "#ff3300",
+		Typography:  TypographyConfig{ColorHex: "#00ff88"},
+	})
+	if !customAccent {
+		t.Fatal("expected customAccent=true")
+	}
+	if tint != (rgb{255, 51, 0}) {
+		t.Fatalf("expected custom BG tint {255,51,0}, got %+v", tint)
+	}
+	if accent != (rgb{0, 255, 136}) {
+		t.Fatalf("expected title accent {0,255,136}, got %+v", accent)
+	}
+}
+
+func TestAltImagesExactSlotPairing(t *testing.T) {
+	p0 := makeTestImage(300, 450, 1)
+	p1 := makeTestImage(300, 450, 2)
+	b1 := makeTestImage(480, 270, 9)
+
+	pics, err := buildPictures([]image.Image{p0, p1}, []image.Image{nil, b1}, 2, "dual", false)
+	if err != nil {
+		t.Fatalf("buildPictures failed: %v", err)
+	}
+	if len(pics) != 2 {
+		t.Fatalf("expected 2 pictureItems, got %d", len(pics))
+	}
+	if len(pics[0].sources) != 1 {
+		t.Fatalf("expected slot 0 (nil alt) to have 1 source, got %d", len(pics[0].sources))
+	}
+	if len(pics[1].sources) != 2 {
+		t.Fatalf("expected slot 1 (present alt) to have 2 sources, got %d", len(pics[1].sources))
+	}
+}
+
+func TestBoundedTypographyAllocations(t *testing.T) {
+	eng := NewEngine("")
+	longTitle := strings.Repeat("电影收藏", 100) // 400 runes
+	longSub := strings.Repeat("SUBTITLE ", 60)
+
+	for _, styleID := range []string{"static_1", "static_12", "static_16"} {
+		res, err := eng.RenderLivePreview(context.Background(), RenderRequest{
+			StyleID:    styleID,
+			Title:      longTitle,
+			Subtitle:   longSub,
+			Resolution: "320x180",
+			Typography: TypographyConfig{
+				TitleScale:      99.0,
+				ZHFontSize:      99999,
+				ENFontSize:      99999,
+				ZHFontOffset:    99999,
+				TitleSpacing:    99999,
+				ENLineSpacing:   99999,
+				ZHLetterSpacing: 99999,
+				ENLetterSpacing: 99999,
+			},
+		})
+		if err != nil {
+			t.Fatalf("bounded typography render failed for %s: %v", styleID, err)
+		}
+		if len(res.Data) == 0 {
+			t.Fatalf("empty output for %s", styleID)
+		}
+	}
+}
+
+func TestFontCacheInvalidationOnReplacement(t *testing.T) {
+	_, file, _, _ := runtime.Caller(0)
+	fontsDir := filepath.Clean(filepath.Join(filepath.Dir(file), "..", "..", "assets", "fonts"))
+	antonBytes, err := os.ReadFile(filepath.Join(fontsDir, "anton.ttf"))
+	if err != nil {
+		t.Fatalf("read anton.ttf: %v", err)
+	}
+	poppinsBytes, err := os.ReadFile(filepath.Join(fontsDir, "poppinsxb.ttf"))
+	if err != nil {
+		t.Fatalf("read poppinsxb.ttf: %v", err)
+	}
+
+	tmpPath := filepath.Join(t.TempDir(), "custom.ttf")
+	if err := os.WriteFile(tmpPath, antonBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	f1 := loadParsedFont(tmpPath)
+	if f1 == nil {
+		t.Fatal("expected parsed font f1")
+	}
+
+	// Replace file at same path with different font & explicit newer mtime.
+	if err := os.WriteFile(tmpPath, poppinsBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	future := time.Now().Add(2 * time.Second)
+	_ = os.Chtimes(tmpPath, future, future)
+
+	f2 := loadParsedFont(tmpPath)
+	if f2 == nil {
+		t.Fatal("expected parsed font f2")
+	}
+	if f1 == f2 {
+		t.Fatal("expected font cache to invalidate and return newly parsed font after file replacement")
+	}
+}
+
+func TestFFmpegEnvIsolationAndNonPermanentProbeFailure(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fake ffmpeg test is unix-only")
+	}
+	t.Setenv("MP_HOST_TOKEN", "secret-host-token-should-not-leak")
+	t.Setenv("MP_HOST_SOCKET", "/tmp/secret-host.sock")
+
+	dir := t.TempDir()
+	envDumpPath := filepath.Join(dir, "env.txt")
+	markerPath := filepath.Join(dir, "probed_once")
+	fakeFFmpeg := filepath.Join(dir, "fake-ffmpeg.sh")
+
+	// Script fails first probe (creating marker), then succeeds on subsequent probe and dumps env.
+	script := fmt.Sprintf(`#!/bin/sh
+env > %q
+if [ ! -f %q ]; then
+  touch %q
+  exit 1
+fi
+echo "Encoders:"
+echo " V..... gif                  GIF (Graphics Interchange Format)"
+exit 0
+`, envDumpPath, markerPath, markerPath)
+	if err := os.WriteFile(fakeFFmpeg, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	prevTTL := ffmpegProbeFailTTL
+	ffmpegProbeFailTTL = 20 * time.Millisecond
+	defer func() { ffmpegProbeFailTTL = prevTTL }()
+
+	eng := NewEngine(fakeFFmpeg)
+	caps1 := eng.Capabilities(context.Background())
+	if caps1.HasFFmpeg || caps1.SupportsGIF {
+		t.Fatalf("expected initial failed probe to report unavailable, got %+v", caps1)
+	}
+
+	// Verify sensitive host env vars were NOT passed to subprocess.
+	dumped, err := os.ReadFile(envDumpPath)
+	if err != nil {
+		t.Fatalf("read env dump: %v", err)
+	}
+	envText := string(dumped)
+	if strings.Contains(envText, "MP_HOST_TOKEN") || strings.Contains(envText, "MP_HOST_SOCKET") {
+		t.Fatalf("ffmpeg subprocess inherited sensitive host env vars:\n%s", envText)
+	}
+
+	// After fail TTL elapses, probe must retry and succeed!
+	time.Sleep(35 * time.Millisecond)
+	caps2 := eng.Capabilities(context.Background())
+	if !caps2.HasFFmpeg || !caps2.SupportsGIF || caps2.SupportsWebP {
+		t.Fatalf("expected re-probe after TTL to succeed with GIF only, got %+v", caps2)
+	}
+}
+
+func TestFFmpegOutputSizeCapRejectedBeforeReadFile(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fake ffmpeg test is unix-only")
+	}
+	dir := t.TempDir()
+	fakeFFmpeg := filepath.Join(dir, "oversized-ffmpeg.sh")
+	// Script handles -encoders, and for encoding writes a sparse 20 MiB file at the last argument path.
+	script := `#!/bin/sh
+for a in "$@"; do
+  if [ "$a" = "-encoders" ]; then
+    echo " V..... gif                  GIF"
+    exit 0
+  fi
+  last="$a"
+done
+cat >/dev/null
+dd if=/dev/zero of="$last" bs=1048576 count=0 seek=20 2>/dev/null
+exit 0
+`
+	if err := os.WriteFile(fakeFFmpeg, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	eng := NewEngine(fakeFFmpeg)
+	_, err := eng.Render(context.Background(), RenderRequest{
+		StyleID:  "animated_1",
+		Animated: true,
+		Title:    "超限动图测试",
+		Images:   makeSamplePosters(4),
+		Motion: MotionConfig{
+			Format:      "gif",
+			Resolution:  "320x180",
+			DurationSec: 1,
+			FPS:         4,
+		},
+	})
+	if err == nil || !errors.Is(err, errEncodedOutputTooLarge) {
+		t.Fatalf("expected errEncodedOutputTooLarge for 20 MiB GIF output, got %v", err)
+	}
 }

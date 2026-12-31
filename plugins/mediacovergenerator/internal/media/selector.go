@@ -2,15 +2,33 @@ package media
 
 import (
 	"bytes"
+	"errors"
+	"fmt"
 	"image"
 	_ "image/gif"
 	_ "image/jpeg"
 	_ "image/png"
 	"math"
 	"sort"
+	"sync"
 
+	xdraw "golang.org/x/image/draw"
 	_ "golang.org/x/image/webp"
 )
+
+const (
+	// DefaultMaxImageDim bounds the maximum width or height accepted for any single decoded image.
+	DefaultMaxImageDim = 8192
+	// DefaultMaxImagePixels bounds the maximum decoded pixel count (~96 MiB RGBA) for a single image.
+	DefaultMaxImagePixels = 24_000_000
+	// DefaultAggregatePixelBudget bounds total decoded/retained pixels across one material batch (~192 MiB RGBA).
+	DefaultAggregatePixelBudget = 48_000_000
+	// MaxRetainedImageDim downsamples overly large decoded images before retaining them in memory.
+	MaxRetainedImageDim = 1920
+)
+
+// ErrImageTooLarge indicates an image exceeds dimension, single-image pixel, or aggregate pixel limits.
+var ErrImageTooLarge = errors.New("image dimensions or pixel count exceed safety limit")
 
 // CandidateScore breaks down the visual quality heuristics for a media candidate image.
 type CandidateScore struct {
@@ -35,10 +53,158 @@ type ScoredCandidate struct {
 	Preview   image.Image
 }
 
-// DecodeImage decodes JPEG, PNG, GIF, or WebP raster bytes into an image.Image.
+// DecodeImage decodes JPEG, PNG, GIF, or WebP raster bytes into an image.Image
+// while enforcing default dimension and pixel limits to protect against image bombs.
 func DecodeImage(data []byte) (image.Image, error) {
+	return DecodeImageBounded(data, DefaultMaxImagePixels, DefaultMaxImageDim)
+}
+
+// DecodeImageBounded inspects image dimensions via image.DecodeConfig before decoding
+// to prevent decompression bombs from exhausting process memory.
+func DecodeImageBounded(data []byte, maxPixels, maxDim int) (image.Image, error) {
+	if maxPixels <= 0 {
+		maxPixels = DefaultMaxImagePixels
+	}
+	if maxDim <= 0 {
+		maxDim = DefaultMaxImageDim
+	}
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
+	if err != nil {
+		return nil, err
+	}
+	if cfg.Width <= 0 || cfg.Height <= 0 {
+		return nil, errors.New("无效图片尺寸")
+	}
+	if cfg.Width > maxDim || cfg.Height > maxDim {
+		return nil, fmt.Errorf("%w: %dx%d 超过最大边长 %d", ErrImageTooLarge, cfg.Width, cfg.Height, maxDim)
+	}
+	if int64(cfg.Width) > math.MaxInt64/int64(cfg.Height) {
+		return nil, fmt.Errorf("%w: 像素计算溢出", ErrImageTooLarge)
+	}
+	pixels := int64(cfg.Width) * int64(cfg.Height)
+	if pixels > int64(maxPixels) {
+		return nil, fmt.Errorf("%w: %dx%d (%d 像素) 超过上限 %d", ErrImageTooLarge, cfg.Width, cfg.Height, pixels, maxPixels)
+	}
 	img, _, err := image.Decode(bytes.NewReader(data))
-	return img, err
+	if err != nil {
+		return nil, err
+	}
+	b := img.Bounds()
+	w, h := b.Dx(), b.Dy()
+	if w <= 0 || h <= 0 || w > maxDim || h > maxDim || int64(w)*int64(h) > int64(maxPixels) {
+		return nil, fmt.Errorf("%w: 解码后尺寸 %dx%d 超限", ErrImageTooLarge, w, h)
+	}
+	return img, nil
+}
+
+// DownsampleIfLarge proportionally downscales an image if either dimension exceeds maxDim.
+func DownsampleIfLarge(img image.Image, maxDim int) image.Image {
+	if img == nil || maxDim <= 0 {
+		return img
+	}
+	b := img.Bounds()
+	w, h := b.Dx(), b.Dy()
+	if w <= maxDim && h <= maxDim {
+		return img
+	}
+	scale := float64(maxDim) / float64(w)
+	if h > w {
+		scale = float64(maxDim) / float64(h)
+	}
+	nw := int(math.Round(float64(w) * scale))
+	nh := int(math.Round(float64(h) * scale))
+	if nw < 1 {
+		nw = 1
+	}
+	if nh < 1 {
+		nh = 1
+	}
+	dst := image.NewNRGBA(image.Rect(0, 0, nw, nh))
+	xdraw.BiLinear.Scale(dst, dst.Bounds(), img, b, xdraw.Src, nil)
+	return dst
+}
+
+// PixelBudget tracks aggregate decoded and retained pixel memory safely across goroutines.
+type PixelBudget struct {
+	mu          sync.Mutex
+	maxPixels   int64
+	usedPixels  int64
+	peakPixels  int64
+}
+
+// NewPixelBudget creates a thread-safe pixel budget capped at maxPixels.
+func NewPixelBudget(maxPixels int64) *PixelBudget {
+	if maxPixels <= 0 {
+		maxPixels = DefaultAggregatePixelBudget
+	}
+	return &PixelBudget{maxPixels: maxPixels}
+}
+
+// DecodeBounded decodes an image under both per-image limits and the aggregate pixel budget,
+// downsampling to retainMaxDim before accounting for long-term retention.
+func (pb *PixelBudget) DecodeBounded(data []byte, maxPixels, maxDim, retainMaxDim int) (image.Image, error) {
+	if maxPixels <= 0 {
+		maxPixels = DefaultMaxImagePixels
+	}
+	if maxDim <= 0 {
+		maxDim = DefaultMaxImageDim
+	}
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
+	if err != nil {
+		return nil, err
+	}
+	if cfg.Width <= 0 || cfg.Height <= 0 {
+		return nil, errors.New("无效图片尺寸")
+	}
+	if cfg.Width > maxDim || cfg.Height > maxDim {
+		return nil, fmt.Errorf("%w: %dx%d 超过最大边长 %d", ErrImageTooLarge, cfg.Width, cfg.Height, maxDim)
+	}
+	if int64(cfg.Width) > math.MaxInt64/int64(cfg.Height) {
+		return nil, fmt.Errorf("%w: 像素计算溢出", ErrImageTooLarge)
+	}
+	decodePx := int64(cfg.Width) * int64(cfg.Height)
+	if decodePx > int64(maxPixels) {
+		return nil, fmt.Errorf("%w: %dx%d (%d 像素) 超过单图上限 %d", ErrImageTooLarge, cfg.Width, cfg.Height, decodePx, maxPixels)
+	}
+
+	if pb != nil {
+		pb.mu.Lock()
+		if pb.usedPixels+decodePx > pb.maxPixels {
+			pb.mu.Unlock()
+			return nil, fmt.Errorf("%w: 累计像素预算耗尽 (%d+%d > %d)", ErrImageTooLarge, pb.usedPixels, decodePx, pb.maxPixels)
+		}
+		pb.usedPixels += decodePx
+		if pb.usedPixels > pb.peakPixels {
+			pb.peakPixels = pb.usedPixels
+		}
+		pb.mu.Unlock()
+	}
+
+	img, _, err := image.Decode(bytes.NewReader(data))
+	if err != nil {
+		if pb != nil {
+			pb.mu.Lock()
+			pb.usedPixels -= decodePx
+			pb.mu.Unlock()
+		}
+		return nil, err
+	}
+
+	if retainMaxDim > 0 {
+		img = DownsampleIfLarge(img, retainMaxDim)
+	}
+	b := img.Bounds()
+	retainedPx := int64(b.Dx()) * int64(b.Dy())
+	if pb != nil {
+		pb.mu.Lock()
+		// Release the difference between transient decode raster and retained downsampled raster.
+		pb.usedPixels += retainedPx - decodePx
+		if pb.usedPixels < 0 {
+			pb.usedPixels = 0
+		}
+		pb.mu.Unlock()
+	}
+	return img, nil
 }
 
 // ScoreCandidate scores a candidate preview image for cover suitability.

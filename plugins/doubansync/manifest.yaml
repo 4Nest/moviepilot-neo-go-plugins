@@ -3,7 +3,7 @@ runtime: binary
 id: DoubanSync
 storage_namespace: DoubanSync
 name: 豆瓣想看
-version: 1.1.0
+version: 1.1.1
 min_core_version: 1.0.17
 description: 填写豆瓣用户 ID，自动抓取豆瓣「想看」列表并识别后添加到 MoviePilot-Neo 订阅；支持 Cron 定时、同步天数、历史去重、媒体库与订阅查重、运行诊断与通知。移植自 MoviePilot 原版插件「豆瓣想看（DoubanSync）」，感谢原作者 jxxghp、dwhmofly。
 author: Kev1nT (Neo 移植)

@@ -9,7 +9,7 @@ import (
 const (
 	pluginID          = "DoubanSync"
 	pluginName        = "豆瓣想看"
-	pluginVersion     = "1.1.0"
+	pluginVersion     = "1.1.1"
 	defaultCronExpr   = "*/30 * * * *"
 	defaultDays       = 7
 	maxHistoryRecords = 2000

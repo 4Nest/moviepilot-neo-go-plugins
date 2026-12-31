@@ -12,6 +12,12 @@ import (
 	"github.com/4Nest/moviepilot-neo-go/pkg/pluginsdk"
 )
 
+const (
+	doubanRSSFetchAttempts   = 2
+	doubanRSSFetchTimeoutSec = 45
+	doubanRSSRetryDelay      = 2 * time.Second
+)
+
 // HostAPI 抽象插件依赖的宿主能力桥，便于单元测试注入假实现。
 type HostAPI interface {
 	FetchRSSFeed(ctx context.Context, req pluginsdk.RSSFetchRequest) (*pluginsdk.RSSFetchResponse, error)
@@ -624,7 +630,7 @@ func (p *DoubanSyncPlugin) runSync(ctx context.Context) *RunReport {
 	for _, uid := range users {
 		ur := UserRunReport{UserID: uid}
 		feedURL := fmt.Sprintf("https://www.douban.com/feed/people/%s/interests", url.PathEscape(uid))
-		resp, err := host.FetchRSSFeed(ctx, pluginsdk.RSSFetchRequest{URL: feedURL, UseProxy: cfg.UseProxy, TimeoutSec: 30})
+		resp, err := fetchDoubanFeedWithRetry(ctx, host, feedURL, cfg.UseProxy, doubanRSSRetryDelay)
 		if err != nil {
 			ur.Errors++
 			ur.Message = "抓取豆瓣 RSS 失败: " + err.Error()
@@ -772,6 +778,73 @@ func (p *DoubanSyncPlugin) runSync(ctx context.Context) *RunReport {
 		p.sendSummaryNotification(ctx, host, report)
 	}
 	return report
+}
+
+// shouldRetryDoubanRSS 仅对网络/超时错误与 429/5xx 做重试；4xx 参数或权限错误直接返回。
+func shouldRetryDoubanRSS(err error, resp *pluginsdk.RSSFetchResponse) bool {
+	if err != nil {
+		return true
+	}
+	if resp == nil {
+		return true
+	}
+	return resp.StatusCode == 429 || resp.StatusCode >= 500
+}
+
+func doubanRSSStatusCode(resp *pluginsdk.RSSFetchResponse) int {
+	if resp == nil {
+		return 0
+	}
+	return resp.StatusCode
+}
+
+func doubanRSSErrorText(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
+}
+
+// fetchDoubanFeedWithRetry 抓取豆瓣 RSS；豆瓣偶发 503 或请求超时时，短暂等待后重试一次。
+func fetchDoubanFeedWithRetry(
+	ctx context.Context,
+	host HostAPI,
+	feedURL string,
+	useProxy bool,
+	retryDelay time.Duration,
+) (*pluginsdk.RSSFetchResponse, error) {
+	var lastResp *pluginsdk.RSSFetchResponse
+	var lastErr error
+	for attempt := 1; attempt <= doubanRSSFetchAttempts; attempt++ {
+		resp, err := host.FetchRSSFeed(ctx, pluginsdk.RSSFetchRequest{
+			URL:        feedURL,
+			UseProxy:   useProxy,
+			TimeoutSec: doubanRSSFetchTimeoutSec,
+		})
+		lastResp, lastErr = resp, err
+		if err == nil && resp != nil && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			return resp, nil
+		}
+		if attempt >= doubanRSSFetchAttempts || !shouldRetryDoubanRSS(err, resp) || ctx.Err() != nil {
+			break
+		}
+		pluginsdk.LogInfo("豆瓣想看 RSS 请求失败，准备重试", map[string]any{
+			"url":     feedURL,
+			"attempt": attempt,
+			"status":  doubanRSSStatusCode(resp),
+			"error":   doubanRSSErrorText(err),
+		})
+		if retryDelay > 0 {
+			timer := time.NewTimer(retryDelay * time.Duration(attempt))
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return lastResp, lastErr
+			case <-timer.C:
+			}
+		}
+	}
+	return lastResp, lastErr
 }
 
 func (p *DoubanSyncPlugin) sendSummaryNotification(ctx context.Context, host HostAPI, report *RunReport) {

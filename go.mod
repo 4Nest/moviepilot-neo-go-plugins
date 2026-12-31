@@ -3,7 +3,7 @@ module github.com/4Nest/moviepilot-neo-go-plugins
 go 1.27.5
 
 require (
-	github.com/4Nest/moviepilot-neo-go/pkg/pluginsdk v0.0.0-20261228163237-36eaa7da97ae
+	github.com/4Nest/moviepilot-neo-go/pkg/pluginsdk v0.0.0-20261231114926-ca27ad03c55e
 	github.com/dlclark/regexp2 v1.12.0
 	golang.org/x/net v0.65.0
 	golang.org/x/text v0.45.0

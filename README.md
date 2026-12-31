@@ -17,6 +17,7 @@
 | `plugins/doubanrankplus` | `DoubanRankPlus` | 豆瓣榜单 Plus 定时同步与智能自动订阅 |
 | `plugins/embyusermanager` | `EmbyUserManager` | Emby 用户自助管理、延期审批与通知联动 |
 | `plugins/feishuwebhook` | `FeishuWebhook` | 飞书机器人卡片通知、审批回调与事件推送 |
+| `plugins/mediacovergenerator` | `MediaCoverGenerator` | Emby/Jellyfin 媒体库 16 款动态（GIF/Animated WebP）与静态海报封面自动生成、智能选图与排版工坊 |
 | `plugins/ranksubscribe` | `RankSubscribe` | 多平台榜单自动订阅与媒体库查重熔断 |
 | `plugins/seedcleaner` | `SeedCleaner` | 基于云盘/整理状态的安全自动辅种与做种清理 |
 | `plugins/smartrename` | `SmartRename` | 规则驱动的智能重命名与模板沙盒推演 |

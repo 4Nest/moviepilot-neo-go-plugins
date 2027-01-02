@@ -124,6 +124,7 @@ export default function SubscribeAssistantPanel({
   const [error, setError] = useState<string | null>(null)
   const [confirmReset, setConfirmReset] = useState(false)
   const [confirmResetOnSave, setConfirmResetOnSave] = useState(false)
+  const [confirmRefresh, setConfirmRefresh] = useState(false)
 
   const refreshSummary = async () => {
     try {
@@ -220,12 +221,15 @@ export default function SubscribeAssistantPanel({
         return
       }
       const nextConfig = normalizedConfig({ ...config, ...(res?.data || {}) })
+      for (const key of ['onlyonce', 'reset_task', 'backfill_best_version_now']) {
+        if (Object.prototype.hasOwnProperty.call(nextConfig, key)) nextConfig[key] = false
+      }
       setConfig(nextConfig)
       setSavedConfig(nextConfig)
       toast.success(res?.message || '配置已保存')
       window.setTimeout(() => {
-        void load(true)
-      }, 1000)
+        void refreshSummary()
+      }, 600)
     } catch (err: any) {
       toast.error(err?.message || '保存配置失败')
     } finally {
@@ -241,6 +245,14 @@ export default function SubscribeAssistantPanel({
     void saveConfig()
   }
 
+  const requestRefresh = () => {
+    if (isDirty) {
+      setConfirmRefresh(true)
+      return
+    }
+    void load(false)
+  }
+
   const runAction = async (name: string, successText: string) => {
     if (busy) return
     setBusy(name)
@@ -251,13 +263,9 @@ export default function SubscribeAssistantPanel({
         return
       }
       toast.success(res?.message || successText)
-      if (name === 'reset') {
-        await load(true)
-      } else {
-        window.setTimeout(() => {
-          void refreshSummary()
-        }, 1200)
-      }
+      window.setTimeout(() => {
+        void refreshSummary()
+      }, name === 'reset' ? 300 : 1200)
     } catch (err: any) {
       toast.error(err?.message || '操作失败')
     } finally {
@@ -462,7 +470,7 @@ export default function SubscribeAssistantPanel({
           />
         </div>
         <div className="flex items-center gap-2">
-          <Button size="sm" variant="secondary" loading={loading} onClick={() => void load(false)}>
+          <Button size="sm" variant="secondary" loading={loading} onClick={requestRefresh}>
             <RefreshCw className="h-3.5 w-3.5" /> 刷新
           </Button>
           {view === 'overview' && (
@@ -668,6 +676,20 @@ export default function SubscribeAssistantPanel({
         onConfirm={() => {
           setConfirmResetOnSave(false)
           void saveConfig()
+        }}
+      />
+
+      <ConfirmDialog
+        open={confirmRefresh}
+        onOpenChange={setConfirmRefresh}
+        title="放弃未保存的更改并刷新？"
+        description="刷新会重新读取插件配置与运行概览，当前尚未保存的修改将丢失。"
+        confirmText="放弃并刷新"
+        tone="danger"
+        loading={loading}
+        onConfirm={() => {
+          setConfirmRefresh(false)
+          void load(false)
         }}
       />
     </div>

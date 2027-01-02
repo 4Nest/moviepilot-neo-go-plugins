@@ -346,10 +346,11 @@ func (p *Plugin) tmdbMetadata(ctx context.Context, mediaType string, tmdbID int)
 		return e.meta, nil
 	}
 	p.tmdbMu.Unlock()
-	if p.host == nil {
+	host := p.hostClient()
+	if host == nil {
 		return nil, fmt.Errorf("宿主客户端未初始化")
 	}
-	meta, err := p.host.GetTMDBMetadata(ctx, mt, tmdbID, "")
+	meta, err := host.GetTMDBMetadata(ctx, mt, tmdbID, "")
 	if err != nil {
 		return nil, err
 	}
@@ -376,12 +377,13 @@ func (p *Plugin) tmdbEpisodes(ctx context.Context, tmdbID, season int, episodeGr
 		return out, nil
 	}
 	p.tmdbMu.Unlock()
-	if p.host == nil {
+	host := p.hostClient()
+	if host == nil {
 		return nil, fmt.Errorf("宿主客户端未初始化")
 	}
 	seasonCopy := season
 	opts := pluginsdk.TMDBTVEpisodesOptions{Season: &seasonCopy, EpisodeGroup: group}
-	resp, err := p.host.GetTMDBTVEpisodesWithOptions(ctx, tmdbID, opts)
+	resp, err := host.GetTMDBTVEpisodesWithOptions(ctx, tmdbID, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -406,19 +408,20 @@ func (p *Plugin) recognizeMedia(ctx context.Context, title, subtitle, year, medi
 		return e.resp, nil
 	}
 	p.recogMu.Unlock()
-	if p.host == nil {
+	host := p.hostClient()
+	if host == nil {
 		return nil, fmt.Errorf("宿主客户端未初始化")
 	}
-	resp, err := p.host.RecognizeMedia(ctx, pluginsdk.MediaRecognizeRequest{
+	resp, err := host.RecognizeMedia(ctx, pluginsdk.MediaRecognizeRequest{
 		Title: title, Subtitle: subtitle, Year: year, MediaType: mediaType, Season: season,
 	})
 	if err != nil {
 		return nil, err
 	}
+	p.recogMu.Lock()
 	if p.recogCache == nil {
 		p.recogCache = map[string]recogCacheEntry{}
 	}
-	p.recogMu.Lock()
 	if len(p.recogCache) > maxInt(p.config().RecognitionCacheMax, 100) {
 		p.recogCache = map[string]recogCacheEntry{}
 	}
@@ -437,7 +440,7 @@ func ptrInt(p *int) int {
 // -------------------- 日期与集数工具 --------------------
 
 var (
-	reEpisodeRange  = regexp.MustCompile(`(?i)(?:S\d{1,3})?E(\d{1,4})(?:\s*[-~]\s*E?(\d{1,4}))?`)
+	reEpisodeRange  = regexp.MustCompile(`(?i)(?:S\d{1,3}|^|[^A-Za-z])E(\d{1,4})(?:\s*[-~]\s*E?(\d{1,4}))?`)
 	reEpisodeCN     = regexp.MustCompile(`第\s*(\d{1,4})(?:\s*[-~]\s*(\d{1,4}))?\s*[集话期]`)
 	reSeasonEpisode = regexp.MustCompile(`(?i)\bS(\d{1,3})(?:E(\d{1,4}))?\b`)
 	reYear          = regexp.MustCompile(`(?:19|20)\d{2}`)

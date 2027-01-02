@@ -33,7 +33,12 @@ func (p *Plugin) runBackfillNow(ctx context.Context) {
 			skipped++
 			continue
 		}
-		if _, err := p.host.BackfillSubscribeEpisodes(ctx, pluginsdk.BackfillSubscribeEpisodesRequest{SubscribeID: sub.ID, Episodes: episodes, MarkBestSatisfied: true}); err != nil {
+		host := p.hostClient()
+		if host == nil {
+			skipped++
+			continue
+		}
+		if _, err := host.BackfillSubscribeEpisodes(ctx, pluginsdk.BackfillSubscribeEpisodesRequest{SubscribeID: sub.ID, Episodes: episodes, MarkBestSatisfied: true}); err != nil {
 			logWarn("洗版回填失败", map[string]any{"sub_id": sub.ID, "error": err.Error()})
 			skipped++
 			continue
@@ -113,7 +118,11 @@ func (p *Plugin) startBestVersion(ctx context.Context, sub *Sub) (int64, error) 
 	if strings.TrimSpace(req.Username) == "" {
 		req.Username = pluginName
 	}
-	res, err := p.host.CreateSubscribe(ctx, req)
+	host := p.hostClient()
+	if host == nil {
+		return 0, fmt.Errorf("宿主客户端未初始化")
+	}
+	res, err := host.CreateSubscribe(ctx, req)
 	if err != nil {
 		p.notifyStatus(sub, sub.label()+" 添加洗版订阅失败", err.Error(), "best_version")
 		return 0, err
@@ -132,7 +141,11 @@ func (p *Plugin) startBestVersion(ctx context.Context, sub *Sub) (int64, error) 
 }
 
 func (p *Plugin) relatedDownloadCount(ctx context.Context, sub *Sub) int {
-	page, err := p.host.ListTransferHistory(ctx, pluginsdk.ListTransferHistoryRequest{SubscribeID: sub.ID, Count: 200})
+	host := p.hostClient()
+	if host == nil {
+		return 0
+	}
+	page, err := host.ListTransferHistory(ctx, pluginsdk.ListTransferHistoryRequest{SubscribeID: sub.ID, Count: 200})
 	if err != nil || page == nil {
 		return 0
 	}
@@ -165,7 +178,11 @@ func (p *Plugin) backfillBestVersion(ctx context.Context, sub *Sub, scene string
 	if len(eps) == 0 {
 		return
 	}
-	if _, err := p.host.BackfillSubscribeEpisodes(ctx, pluginsdk.BackfillSubscribeEpisodesRequest{SubscribeID: sub.ID, Episodes: eps, MarkBestSatisfied: true}); err != nil {
+	host := p.hostClient()
+	if host == nil {
+		return
+	}
+	if _, err := host.BackfillSubscribeEpisodes(ctx, pluginsdk.BackfillSubscribeEpisodesRequest{SubscribeID: sub.ID, Episodes: eps, MarkBestSatisfied: true}); err != nil {
 		logWarn("订阅事件回填洗版失败", map[string]any{"sub_id": sub.ID, "scene": scene, "error": err.Error()})
 	} else {
 		logInfo("已回填洗版已下载集", map[string]any{"sub_id": sub.ID, "episodes": eps})
@@ -202,24 +219,28 @@ func (p *Plugin) runBestVersionCheck(ctx context.Context) {
 			if p.episodeBestVersionOverdue(ctx, sub, satisfied) {
 				target := sub.targetEpisodes()
 				if len(target) > 0 {
-					if _, err := p.host.MutateSubscribeBestVersion(ctx, pluginsdk.MutateSubscribeBestVersionRequest{SubscribeID: sub.ID, Action: "mark_satisfied", Episodes: target}); err != nil {
-						logWarn("标记分集洗版完成失败", map[string]any{"sub_id": sub.ID, "error": err.Error()})
-					} else {
-						p.notifyStatus(sub, sub.label()+" 分集洗版超过时限，已标记洗版优先级为完成", fmt.Sprintf("时限 %d 天", cfg.BestVersionEpisodeDays), "best_version")
+					if host := p.hostClient(); host != nil {
+						if _, err := host.MutateSubscribeBestVersion(ctx, pluginsdk.MutateSubscribeBestVersionRequest{SubscribeID: sub.ID, Action: "mark_satisfied", Episodes: target}); err != nil {
+							logWarn("标记分集洗版完成失败", map[string]any{"sub_id": sub.ID, "error": err.Error()})
+						} else {
+							p.notifyStatus(sub, sub.label()+" 分集洗版超过时限，已标记洗版优先级为完成", fmt.Sprintf("时限 %d 天", cfg.BestVersionEpisodeDays), "best_version")
+						}
 					}
 				}
 			}
 			continue
 		}
 		if p.fullBestVersionOverdue(sub) {
-			if _, err := p.host.MutateSubscribeBestVersion(ctx, pluginsdk.MutateSubscribeBestVersionRequest{SubscribeID: sub.ID, Action: "mark_satisfied", Episodes: []int{0}}); err != nil {
-				logWarn("标记洗版完成失败", map[string]any{"sub_id": sub.ID, "error": err.Error()})
-			} else {
-				days := cfg.BestVersionTVRemainingDays
-				if sub.isMovie() {
-					days = cfg.BestVersionMovieDays
+			if host := p.hostClient(); host != nil {
+				if _, err := host.MutateSubscribeBestVersion(ctx, pluginsdk.MutateSubscribeBestVersionRequest{SubscribeID: sub.ID, Action: "mark_satisfied", Episodes: []int{0}}); err != nil {
+					logWarn("标记洗版完成失败", map[string]any{"sub_id": sub.ID, "error": err.Error()})
+				} else {
+					days := cfg.BestVersionTVRemainingDays
+					if sub.isMovie() {
+						days = cfg.BestVersionMovieDays
+					}
+					p.notifyStatus(sub, fmt.Sprintf("%s 洗版超过时限（%d天），已标记洗版优先级为完成", sub.label(), days), "", "best_version")
 				}
-				p.notifyStatus(sub, fmt.Sprintf("%s 洗版超过时限（%d天），已标记洗版优先级为完成", sub.label(), days), "", "best_version")
 			}
 		}
 	}
@@ -282,7 +303,11 @@ func (p *Plugin) convertEpisodeBestVersionToFull(ctx context.Context, sub *Sub, 
 	if strings.TrimSpace(cfg.BestVersionTVSavePath) != "" {
 		req.SavePath = stringPtr(strings.TrimSpace(cfg.BestVersionTVSavePath))
 	}
-	if _, err := p.host.UpdateSubscribe(ctx, req); err != nil {
+	host := p.hostClient()
+	if host == nil {
+		return false
+	}
+	if _, err := host.UpdateSubscribe(ctx, req); err != nil {
 		logWarn("分集洗版转全集失败", map[string]any{"sub_id": sub.ID, "error": err.Error()})
 		return false
 	}

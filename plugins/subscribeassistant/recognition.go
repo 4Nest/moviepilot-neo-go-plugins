@@ -193,7 +193,8 @@ func (p *Plugin) evaluateRecognition(ctx context.Context, sub *Sub, cand plugins
 		candidateSet[ep] = true
 	}
 	candidateYear := tmdbYearFromTitle(cand.Title)
-	episodeSignal := len(episodes) > 0 || matchKeywordPatterns(strategy.Keywords.TV, text) != ""
+	candHasSeason := cand.IsSeasonPack || len(cand.SeasonList) > 0 || (cand.BeginSeason != nil && *cand.BeginSeason > 0)
+	episodeSignal := len(episodes) > 0 || candHasSeason || matchKeywordPatterns(strategy.Keywords.TV, text) != ""
 	movieMatch := matchKeywordPatterns(strategy.Keywords.Movie, text)
 	targetAnimation := isAnimationSub(sub)
 	targetType := sub.mediaType()
@@ -205,31 +206,33 @@ func (p *Plugin) evaluateRecognition(ctx context.Context, sub *Sub, cand plugins
 		}
 		return d
 	}
-	// 范围：目标范围不可用时 fail-open；已知候选季冲突直接硬拒。
-	if len(targetEpisodes) == 0 {
-		d := RecognitionDecision{CandidateID: cand.CandidateID, Action: "fail_open", FinalAction: "observe", Code: "target_range_unknown", Reason: "目标范围不可用，范围 veto fail-open", Risk: "none"}
-		if cfg.RecognitionMode != "audit" {
-			d.Action, d.FinalAction = "allow", "allow"
-		}
-		return d
-	}
-	if seasonConflict(sub.Season, cand) {
-		return recognitionDecisionWithMode(cfg.RecognitionMode, cand.CandidateID, "block", "target_range_not_covered", "候选季与订阅目标季不一致", "hard")
-	}
-	if len(candidateSet) > 0 {
-		disjoint := true
-		for ep := range candidateSet {
-			if targetSet[ep] {
-				disjoint = false
-				break
+	// 范围：仅对剧集订阅执行目标集数范围校验；目标范围不可用时 fail-open，已知候选季冲突直接硬拒。
+	if sub.isTV() {
+		if len(targetEpisodes) == 0 {
+			d := RecognitionDecision{CandidateID: cand.CandidateID, Action: "fail_open", FinalAction: "observe", Code: "target_range_unknown", Reason: "目标范围不可用，范围 veto fail-open", Risk: "none"}
+			if cfg.RecognitionMode != "audit" {
+				d.Action, d.FinalAction = "allow", "allow"
 			}
+			return d
 		}
-		if disjoint {
-			return recognitionDecisionWithMode(cfg.RecognitionMode, cand.CandidateID, "block", "target_range_not_covered", "候选集数范围与订阅目标完全不相交", "hard")
+		if seasonConflict(sub.Season, cand) {
+			return recognitionDecisionWithMode(cfg.RecognitionMode, cand.CandidateID, "block", "target_range_not_covered", "候选季与订阅目标季不一致", "hard")
 		}
-		oversized := len(candidateSet) >= maxInt(len(targetSet)*3, len(targetSet)+24) && setContainsAll(episodes, targetEpisodes)
-		if oversized {
-			return recognitionDecisionWithMode(cfg.RecognitionMode, cand.CandidateID, strategy.actionFor("target_range_oversized"), "target_range_oversized", "候选全集范围明显大于本次目标窗口", "soft")
+		if len(candidateSet) > 0 {
+			disjoint := true
+			for ep := range candidateSet {
+				if targetSet[ep] {
+					disjoint = false
+					break
+				}
+			}
+			if disjoint {
+				return recognitionDecisionWithMode(cfg.RecognitionMode, cand.CandidateID, "block", "target_range_not_covered", "候选集数范围与订阅目标完全不相交", "hard")
+			}
+			oversized := len(candidateSet) >= maxInt(len(targetSet)*3, len(targetSet)+24) && setContainsAll(episodes, targetEpisodes)
+			if oversized {
+				return recognitionDecisionWithMode(cfg.RecognitionMode, cand.CandidateID, strategy.actionFor("target_range_oversized"), "target_range_oversized", "候选全集范围明显大于本次目标窗口", "soft")
+			}
 		}
 	}
 	if targetAnimation && liveActionMatch != "" {
@@ -257,7 +260,11 @@ func (p *Plugin) evaluateRecognition(ctx context.Context, sub *Sub, cand plugins
 		if blockMatch != "" || len(episodes) == 0 || cfg.RecognitionRecheck == "strict" || cfg.RecognitionRecheck == "balanced_strict" {
 			*budget = *budget - 1
 			rctx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
-			resp, err := p.recognizeMedia(rctx, cand.Title, cand.Description, candidateYear, sub.Type, sub.seasonPtr())
+			var season *int
+			if sub.isTV() {
+				season = sub.seasonPtr()
+			}
+			resp, err := p.recognizeMedia(rctx, cand.Title, cand.Description, candidateYear, sub.Type, season)
 			cancel()
 			if err != nil || resp == nil {
 				consider("observe", "secondary_recognition_fail_open", "二次识别失败，按 fail-open 放行")
@@ -390,7 +397,11 @@ func (p *Plugin) recordRecognitionAudit(sub *Sub, decisions []RecognitionDecisio
 			detailLines = append(detailLines, fmt.Sprintf("- %s：%s；%s", it.Code, it.Reason, it.Title))
 		}
 	}
-	go p.notifyStatus(sub, "识别增强："+(sub.Name)+" 候选风险", strings.Join(detailLines, "\n"), "recognition")
+	subCopy := *sub
+	msg := strings.Join(detailLines, "\n")
+	p.startBackground(func(_ context.Context) {
+		p.notifyStatus(&subCopy, "识别增强："+subCopy.Name+" 候选风险", msg, "recognition")
+	})
 }
 
 func sortRecognitionRejects(reject map[string]string) []string {

@@ -354,10 +354,11 @@ func (p *Plugin) shouldResumeAiringGap(ctx context.Context, sub *Sub, meta *plug
 }
 
 func (p *Plugin) lastDownloadDate(ctx context.Context, sub *Sub) (time.Time, bool) {
-	if p.host == nil || sub == nil || sub.ID <= 0 {
+	host := p.hostClient()
+	if host == nil || sub == nil || sub.ID <= 0 {
 		return time.Time{}, false
 	}
-	page, err := p.host.ListDownloadHistory(ctx, pluginsdk.ListDownloadHistoryRequest{SubscribeID: sub.ID, Count: 50})
+	page, err := host.ListDownloadHistory(ctx, pluginsdk.ListDownloadHistoryRequest{SubscribeID: sub.ID, Count: 50})
 	if err != nil || page == nil {
 		return time.Time{}, false
 	}
@@ -471,11 +472,15 @@ func (p *Plugin) runNoDownloadCheck(ctx context.Context) {
 			}
 		case "complete":
 			_ = p.archiveSubscribe(ctx, sub)
-			_, _ = p.host.RemoveSubscribes(ctx, []int64{sub.ID})
+			if host := p.hostClient(); host != nil {
+				_, _ = host.RemoveSubscribes(ctx, []int64{sub.ID})
+			}
 			p.clearSubscribeState(sub.ID)
 			p.notifyStatus(sub, "长期无下载，订阅已完成并归档", decision.Reason, "no_download")
 		case "delete":
-			_, _ = p.host.RemoveSubscribes(ctx, []int64{sub.ID})
+			if host := p.hostClient(); host != nil {
+				_, _ = host.RemoveSubscribes(ctx, []int64{sub.ID})
+			}
 			p.clearSubscribeState(sub.ID)
 			p.notifyStatus(sub, "长期无下载，订阅已删除", decision.Reason, "no_download")
 		}
@@ -535,7 +540,11 @@ func (p *Plugin) runPausedProbe(ctx context.Context) {
 			task.ProbeLastAt = now
 			task.ProbeReason = rec.Reason
 		})
-		if _, err := p.host.ForceSearchSubscribe(ctx, sub.ID); err != nil {
+		host := p.hostClient()
+		if host == nil {
+			continue
+		}
+		if _, err := host.ForceSearchSubscribe(ctx, sub.ID); err != nil {
 			logWarn("暂停订阅低频补搜失败", map[string]any{"sub_id": sub.ID, "error": err.Error()})
 		} else {
 			logInfo("暂停订阅低频补搜已触发", map[string]any{"sub_id": sub.ID, "reason": rec.Reason})
@@ -567,11 +576,12 @@ func (p *Plugin) handlePausedDownloadResume(ctx context.Context, sub *Sub) bool 
 }
 
 func (p *Plugin) archiveSubscribe(ctx context.Context, sub *Sub) error {
-	if p.host == nil || sub == nil {
+	host := p.hostClient()
+	if host == nil || sub == nil {
 		return fmt.Errorf("参数无效")
 	}
 	req := addRequestFromSub(sub)
-	return p.host.AddSubscribeHistory(ctx, req)
+	return host.AddSubscribeHistory(ctx, req)
 }
 
 func (p *Plugin) clearSubscribeState(id int64) {

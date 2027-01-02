@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -36,12 +37,23 @@ type fakeHost struct {
 	history        []pluginsdk.TransferHistoryEntry
 	createdReqs    []pluginsdk.AddSubscribeRequest
 	notifications  []pluginsdk.NotifyMessageRequest
+	savedConfigs   []map[string]any
+	recognizeReqs  []pluginsdk.MediaRecognizeRequest
+	recognizeResp  *pluginsdk.MediaRecognizeResponse
+	getSubCalls    int
+	onGetSubscribe func(id int64)
 }
 
 func startFakeHost(t *testing.T) (*fakeHost, *pluginsdk.HostClient) {
 	t.Helper()
 	fh := &fakeHost{t: t, subs: map[int64]pluginsdk.SubscribeItem{}, missing: map[int64]pluginsdk.ResolveSubscribeMissingResponse{}, meta: map[string]pluginsdk.TMDBMetadataResponse{}, episodes: map[string]pluginsdk.TMDBTVEpisodesResponse{}, evidence: map[int64]pluginsdk.SubscribeCandidateEvidenceResponse{}, nextID: 1000}
-	sock := filepath.Join(t.TempDir(), "host.sock")
+	sockDir, err := os.MkdirTemp("/tmp", "sae-*")
+	if err != nil {
+		sockDir = t.TempDir()
+	} else {
+		t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	}
+	sock := filepath.Join(sockDir, "h.sock")
 	ln, err := net.Listen("unix", sock)
 	if err != nil {
 		t.Fatalf("listen: %v", err)
@@ -107,6 +119,30 @@ func (f *fakeHost) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_ = json.Unmarshal(body, &req)
 		f.deletedStorage = append(f.deletedStorage, req)
 		write(pluginsdk.StorageDeleteResponse{Success: true, Deleted: true, Storage: req.Storage, Path: req.Path})
+		return
+	case "/host/v1/config":
+		if r.Method == http.MethodPut {
+			var cfg map[string]any
+			_ = json.Unmarshal(body, &cfg)
+			f.savedConfigs = append(f.savedConfigs, cfg)
+			write(map[string]any{"success": true})
+			return
+		}
+		if len(f.savedConfigs) > 0 {
+			write(f.savedConfigs[len(f.savedConfigs)-1])
+			return
+		}
+		write(map[string]any{})
+		return
+	case "/host/v1/media/recognize":
+		var req pluginsdk.MediaRecognizeRequest
+		_ = json.Unmarshal(body, &req)
+		f.recognizeReqs = append(f.recognizeReqs, req)
+		if f.recognizeResp != nil {
+			write(*f.recognizeResp)
+			return
+		}
+		write(pluginsdk.MediaRecognizeResponse{Recognized: false})
 		return
 	}
 	switch {
@@ -177,7 +213,7 @@ func (f *fakeHost) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if req.TMDBID != nil {
 			tmdb = *req.TMDBID
 		}
-		item := pluginsdk.SubscribeItem{ID: id, Name: req.Title, Year: req.Year, Type: req.Type, TMDBID: tmdb, MediaSource: req.MediaSource, MediaID: req.MediaID, Season: req.Season, BestVersion: req.BestVersion != 0, BestVersionFull: req.BestVersionFull, Username: req.Username, State: req.State, StartEpisode: req.StartEpisode, TotalEpisode: req.TotalEpisode}
+		item := pluginsdk.SubscribeItem{ID: id, Name: req.Title, Year: req.Year, Type: req.Type, TMDBID: tmdb, MediaSource: req.MediaSource, MediaID: req.MediaID, Season: req.Season, EpisodeGroup: req.EpisodeGroup, BestVersion: req.BestVersion != 0, BestVersionFull: req.BestVersionFull, Username: req.Username, State: req.State, StartEpisode: req.StartEpisode, TotalEpisode: req.TotalEpisode}
 		f.subs[id] = item
 		write(pluginsdk.CreateSubscribeResponse{Success: true, SubscribeID: id, Subscribe: &item})
 		return
@@ -223,6 +259,15 @@ func (f *fakeHost) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			f.subs[id] = s
 			write(pluginsdk.UpdateSubscribeResponse{Success: true, Subscribe: &s})
 			return
+		}
+		if r.Method == http.MethodGet {
+			f.getSubCalls++
+			cb := f.onGetSubscribe
+			if cb != nil {
+				f.mu.Unlock()
+				cb(id)
+				f.mu.Lock()
+			}
 		}
 		write(s)
 		return
@@ -1077,5 +1122,520 @@ func TestSchemaActionReturnsUITabs(t *testing.T) {
 	}
 	if fields != len(configToMap(DefaultConfig())) {
 		t.Fatalf("/schema 字段数应覆盖全部配置，实际 %d", fields)
+	}
+}
+
+func TestCompletionVerifyPreservesDifferentEpisodeGroupAndRebuildsTarget(t *testing.T) {
+	cfg := testConfig()
+	cfg.Notify = false
+	p, fh := newTestPlugin(t, cfg)
+	// 现存全集洗版订阅属于剧集组 B，不得被剧集组 A 的快照误删。
+	fh.subs[200] = pluginsdk.SubscribeItem{
+		ID: 200, Name: "纠错剧", Year: "2026", Type: "电视剧",
+		TMDBID: 301, MediaSource: "themoviedb", MediaID: "301",
+		Season: intPtr(1), EpisodeGroup: "group-B",
+		BestVersion: true, BestVersionFull: true, State: "R",
+		StartEpisode: intPtr(1), TotalEpisode: intPtr(8),
+	}
+	p.updateState(func(st *State) {
+		st.Snapshots = append(st.Snapshots, &CompletionSnapshot{
+			MediaSource: "themoviedb", MediaID: "301", Season: 1, EpisodeGroupID: "group-A",
+			TotalAtCompletion: 8, CompletedAt: nowFloat(),
+			SubscribeConfig: map[string]any{"name": "纠错剧", "year": "2026", "best_version": 0, "best_version_full": 0},
+		})
+	})
+	eps := make([]pluginsdk.TMDBEpisodeItem, 10)
+	for i := range eps {
+		eps[i] = pluginsdk.TMDBEpisodeItem{SeasonNumber: 1, EpisodeNumber: i + 1, AirDate: "2026-12-01"}
+	}
+	fh.setEpisodes("tv:301", eps)
+
+	p.runCompletionVerify(context.Background())
+
+	fh.mu.Lock()
+	defer fh.mu.Unlock()
+	if _, ok := fh.subs[200]; !ok {
+		t.Fatal("不同剧集组的全集洗版订阅不应被误删")
+	}
+	if len(fh.createdReqs) != 1 {
+		t.Fatalf("应按快照为剧集组 A 新建 1 个订阅，实际 %d", len(fh.createdReqs))
+	}
+	req := fh.createdReqs[0]
+	if req.EpisodeGroup != "group-A" || req.StartEpisode == nil || *req.StartEpisode != 9 || req.TotalEpisode == nil || *req.TotalEpisode != 10 {
+		t.Fatalf("新建订阅剧集组或集数范围异常: %+v", req)
+	}
+	p.readState(func(st *State) {
+		if len(st.Snapshots) != 0 {
+			t.Fatalf("重建成功后应移除快照，实际残留 %d", len(st.Snapshots))
+		}
+	})
+}
+
+func TestHistorySeasonMatchesStrict(t *testing.T) {
+	cases := []struct {
+		raw    string
+		season int
+		want   bool
+	}{
+		{"1", 1, true},
+		{"01", 1, true},
+		{"S1", 1, true},
+		{"S01", 1, true},
+		{"s01", 1, true},
+		{"Season 1", 1, true},
+		{"Season 01", 1, true},
+		{"第1季", 1, true},
+		{"第 01 季", 1, true},
+		{"Season 10", 1, false},
+		{"S11", 1, false},
+		{"10", 1, false},
+		{"第10季", 1, false},
+		{"S01-S02", 1, false},
+		{"Season 1 Part 2", 1, false},
+		{"abc1def", 1, false},
+		{"", 1, false},
+		{"Season 10", 10, true},
+		{"S10", 10, true},
+		{"第10季", 10, true},
+		{"1", 10, false},
+	}
+	for _, tc := range cases {
+		got := historySeasonMatches(pluginsdk.TransferHistoryEntry{Season: tc.raw}, tc.season)
+		if got != tc.want {
+			t.Fatalf("historySeasonMatches(%q, %d) = %v, want %v", tc.raw, tc.season, got, tc.want)
+		}
+	}
+}
+
+func TestTransferInterceptStrictMediaIdentityAndSeason(t *testing.T) {
+	cfg := testConfig()
+	cfg.CleanupHistoryType = "tv"
+	cfg.CleanupScenes = []string{"normal"}
+	cfg.Notify = false
+	p, fh := newTestPlugin(t, cfg)
+	now := nowFloat()
+
+	p.updateState(func(st *State) {
+		st.CleanupHistories["tv-valid"] = &CleanupTask{
+			MediaSource: "themoviedb", MediaID: "100", TMDBID: 100, Scene: "normal",
+			Title: "同名剧", Type: "电视剧", Season: "1", Episodes: []int{1},
+			DestFiles: []StoragePathRef{{Storage: "local", Path: "/media/s1e01.mkv"}},
+			CreatedAt: now, ExpiresAt: now + 3600,
+		}
+		st.CleanupHistories["no-tmdb"] = &CleanupTask{
+			MediaSource: "themoviedb", MediaID: "", TMDBID: 0, Scene: "normal",
+			Title: "无ID剧", Type: "电视剧", Season: "1", Episodes: []int{1},
+			DestFiles: []StoragePathRef{{Storage: "local", Path: "/media/notmdb.mkv"}},
+			CreatedAt: now, ExpiresAt: now + 3600,
+		}
+		st.CleanupHistories["expired"] = &CleanupTask{
+			MediaSource: "themoviedb", MediaID: "999", TMDBID: 999, Scene: "normal",
+			Title: "过期剧", Type: "电视剧", Season: "1", Episodes: []int{1},
+			DestFiles: []StoragePathRef{{Storage: "local", Path: "/media/expired.mkv"}},
+			CreatedAt: now - 7200, ExpiresAt: now - 60,
+		}
+	})
+
+	// 1. 同名但不同 TMDBID：不得误删。
+	if _, err := p.OnTransferIntercept(context.Background(), pluginsdk.TransferInterceptRequest{
+		TMDBID: 200, MediaType: "电视剧", Title: "同名剧", Season: intPtr(1), Episodes: []int{1},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// 2. 缺失 TMDBID（请求侧缺或任务侧缺）：不得仅凭标题删除。
+	if _, err := p.OnTransferIntercept(context.Background(), pluginsdk.TransferInterceptRequest{
+		TMDBID: 0, MediaType: "电视剧", Title: "同名剧", Season: intPtr(1), Episodes: []int{1},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.OnTransferIntercept(context.Background(), pluginsdk.TransferInterceptRequest{
+		TMDBID: 300, MediaType: "电视剧", Title: "无ID剧", Season: intPtr(1), Episodes: []int{1},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// 3. 剧集任务 Season="1" 但请求缺少季号：不得跳过季号直接删除。
+	if _, err := p.OnTransferIntercept(context.Background(), pluginsdk.TransferInterceptRequest{
+		TMDBID: 100, MediaType: "电视剧", Title: "同名剧", Season: nil, Episodes: []int{1},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	fh.mu.Lock()
+	deletedCount := len(fh.deletedStorage)
+	fh.mu.Unlock()
+	if deletedCount != 0 {
+		t.Fatalf("不匹配或缺少身份/季号时不应删除任何旧目标文件，实际删除 %d 个", deletedCount)
+	}
+
+	// 验证过期任务已在磁盘落盘清理，而未消费的有效任务仍然保留。
+	reloaded, err := loadState(p.pluginDataDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, exists := reloaded.CleanupHistories["expired"]; exists {
+		t.Fatal("过期 CleanupHistories 应在 updateState 中删除并落盘")
+	}
+	if _, exists := reloaded.CleanupHistories["tv-valid"]; !exists {
+		t.Fatal("未命中的有效清理任务不应被误移除")
+	}
+}
+
+func TestRecognitionMovieRulesActive(t *testing.T) {
+	cfg := testConfig()
+	cfg.RecognitionMode = "balanced"
+	cfg.RecognitionRecheck = "off"
+	cfg.RecognitionCustomConfig = `
+keywords:
+  block:
+    - 枪版
+`
+	p, fh := newTestPlugin(t, cfg)
+	movie := &Sub{ID: 10, Name: "星际穿越", Year: "2014", Type: "电影", TMDBID: 555, MediaSource: "themoviedb", MediaID: "555", State: "R"}
+	budget := 0
+
+	// 1. 电影订阅命中剧集信号 S01E01 → movie_series_conflict 硬拦截。
+	decSeries := p.evaluateRecognition(context.Background(), movie, pluginsdk.ResourceSelectionCandidate{
+		CandidateID: "m1", Title: "星际穿越 2014 S01E01 1080p",
+	}, cfg, &budget)
+	if decSeries.Code != "movie_series_conflict" || decSeries.FinalAction != "block" {
+		t.Fatalf("电影订阅应拦截剧集资源，实际: %+v", decSeries)
+	}
+
+	// 2. 电影订阅命中普通黑名单关键字 → user_block（balanced 下 soft_block）。
+	decBlock := p.evaluateRecognition(context.Background(), movie, pluginsdk.ResourceSelectionCandidate{
+		CandidateID: "m2", Title: "星际穿越 2014 枪版 1080p",
+	}, cfg, &budget)
+	if decBlock.Code != "user_block" || decBlock.FinalAction != "soft_block" {
+		t.Fatalf("电影订阅应命中 user_block，实际: %+v", decBlock)
+	}
+
+	// 3. strict 模式下电影候选缺少年份 → missing_year 硬拦截。
+	strictCfg := cfg
+	strictCfg.RecognitionMode = "strict"
+	decYear := p.evaluateRecognition(context.Background(), movie, pluginsdk.ResourceSelectionCandidate{
+		CandidateID: "m3", Title: "星际穿越 1080p BluRay",
+	}, strictCfg, &budget)
+	if decYear.Code != "missing_year" || decYear.FinalAction != "block" {
+		t.Fatalf("strict 模式电影候选缺少年份应命中 missing_year block，实际: %+v", decYear)
+	}
+
+	// 4. 正常电影资源（含类似 Cine2014 字幕组后缀）不应误判为剧集信号。
+	decClean := p.evaluateRecognition(context.Background(), movie, pluginsdk.ResourceSelectionCandidate{
+		CandidateID: "m4", Title: "Interstellar.2014.2160p.UHD.BluRay.x265-Cine2014",
+	}, cfg, &budget)
+	if decClean.FinalAction != "allow" || decClean.Code != "allow" {
+		t.Fatalf("正常电影资源不应误拦截，实际: %+v", decClean)
+	}
+
+	// 5. 电影二次识别不一致时应拦截 secondary_identity_conflict，且请求不传季号。
+	recheckCfg := cfg
+	recheckCfg.RecognitionRecheck = "strict"
+	fh.mu.Lock()
+	fh.recognizeResp = &pluginsdk.MediaRecognizeResponse{Recognized: true, TMDBID: 999}
+	fh.mu.Unlock()
+	recheckBudget := 2
+	decRecheck := p.evaluateRecognition(context.Background(), movie, pluginsdk.ResourceSelectionCandidate{
+		CandidateID: "m5", Title: "Other.Movie.2014.1080p.BluRay",
+	}, recheckCfg, &recheckBudget)
+	if decRecheck.Code != "secondary_identity_conflict" || decRecheck.FinalAction != "block" {
+		t.Fatalf("电影二次识别不一致应命中 secondary_identity_conflict，实际: %+v", decRecheck)
+	}
+	fh.mu.Lock()
+	reqs := append([]pluginsdk.MediaRecognizeRequest(nil), fh.recognizeReqs...)
+	fh.mu.Unlock()
+	if len(reqs) != 1 || reqs[0].Season != nil {
+		t.Fatalf("电影二次识别应发送 1 次且不带季号，实际: %+v", reqs)
+	}
+}
+
+func TestRecognizeMediaConcurrentRace(t *testing.T) {
+	cfg := testConfig()
+	p, fh := newTestPlugin(t, cfg)
+	p.recogCache = nil
+	fh.mu.Lock()
+	fh.recognizeResp = &pluginsdk.MediaRecognizeResponse{Recognized: true, TMDBID: 777}
+	fh.mu.Unlock()
+
+	var wg sync.WaitGroup
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			title := "Movie." + strconv.Itoa(idx%4) + ".2026"
+			resp, err := p.recognizeMedia(context.Background(), title, "", "2026", "电影", nil)
+			if err != nil || resp == nil || resp.TMDBID != 777 {
+				t.Errorf("并发识别结果异常: resp=%+v err=%v", resp, err)
+			}
+		}(i)
+	}
+	wg.Wait()
+}
+
+func TestDownloadMonitorTimeoutNoLockDuringRPC(t *testing.T) {
+	cfg := testConfig()
+	cfg.DownloadMonitor = true
+	cfg.Notify = false
+	cfg.AutoSearchOnDelete = false
+	cfg.DownloadRetryLimit = 2
+	p, fh := newTestPlugin(t, cfg)
+	sub := testTVSub()
+	fh.subs[1] = *sub.subscriptionItem()
+
+	now := nowFloat()
+	p.updateState(func(st *State) {
+		st.Torrents["h-lock"] = &TorrentTask{
+			Hash: "h-lock", SubscribeID: 1, Episodes: []int{1}, Downloader: "QB",
+			BaselineAt: now - 3*3600, LastTimeoutCheck: now - 3*3600, Time: now - 3*3600,
+		}
+		st.Subscribes["1"] = &SubscribeTask{
+			TimeoutStates: map[string]TimeoutScopeState{
+				"tv:1:1": {FailCount: 2, IgnoreUntil: now + 3600},
+			},
+		}
+	})
+	fh.downloaders = []pluginsdk.DownloaderSnapshot{{
+		Name:     "QB",
+		Torrents: []map[string]any{{"hash": "h-lock", "progress": 0.01, "completed": false, "queue_waiting": false}},
+	}}
+
+	// 在宿主处理 GetSubscribe RPC 时尝试获取 stateMu；若持锁发 RPC 将直接超时失败。
+	lockCheckErr := make(chan string, 1)
+	fh.mu.Lock()
+	fh.onGetSubscribe = func(_ int64) {
+		done := make(chan struct{})
+		go func() {
+			p.readState(func(_ *State) {})
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(1 * time.Second):
+			select {
+			case lockCheckErr <- "GetSubscribe RPC 期间 stateMu 被长时间持有，存在持锁同步 RPC 风险":
+			default:
+			}
+		}
+	}
+	fh.mu.Unlock()
+
+	p.runDownloadCheck(context.Background())
+
+	select {
+	case msg := <-lockCheckErr:
+		t.Fatal(msg)
+	default:
+	}
+	fh.mu.Lock()
+	calls := fh.getSubCalls
+	deleted := len(fh.deleted)
+	fh.mu.Unlock()
+	if calls != 1 {
+		t.Fatalf("同一次超时检查应仅查询 1 次订阅，实际 %d 次", calls)
+	}
+	if deleted != 0 {
+		t.Fatalf("命中 IgnoreUntil 时不应删种，实际删除 %d 次", deleted)
+	}
+}
+
+func TestTimeoutReasonUsesMinutesUnit(t *testing.T) {
+	cfg := testConfig()
+	cfg.DownloadTimeoutMin = 120
+	p, _ := newTestPlugin(t, cfg)
+	reason := p.timeoutReason(TorrentTask{Time: nowFloat() - 3600}, 0.05, 0, 1)
+	if !strings.Contains(reason, "超时窗口 120 分钟内") || strings.Contains(reason, "超时窗口 120 小时内") {
+		t.Fatalf("超时窗口单位应为分钟，实际: %s", reason)
+	}
+}
+
+func TestTransferCompleteFailureSkipsLibraryUpdated(t *testing.T) {
+	cfg := testConfig()
+	cfg.PauseEnhanced = true
+	cfg.TVAirPauseDays = 14
+	cfg.PendingDownload = true
+	cfg.Notify = false
+	p, fh := newTestPlugin(t, cfg)
+	sub := testTVSub()
+	fh.subs[1] = *sub.subscriptionItem()
+	// 未来开播日期：若触发 handleLibraryUpdated 会将订阅置为 pre_air 暂停状态 S。
+	fh.setMeta("tv:100", pluginsdk.TMDBMetadataResponse{
+		MediaType: "tv", TMDBID: 100, ReleaseDate: "2029-12-01",
+		Seasons: []map[string]any{{"season_number": float64(1), "air_date": "2029-12-01"}},
+	})
+	fh.setEpisodes("tv:100", []pluginsdk.TMDBEpisodeItem{{SeasonNumber: 1, EpisodeNumber: 1, AirDate: "2029-12-01"}})
+	p.updateState(func(st *State) {
+		st.Torrents["h-fail"] = &TorrentTask{Hash: "h-fail", SubscribeID: 1}
+	})
+
+	if err := p.OnEvent(context.Background(), pluginsdk.PluginEvent{
+		Type:    pluginsdk.EventTransferComplete,
+		Payload: map[string]any{"download_hash": "h-fail", "subscribe_id": float64(1), "success": false},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	fh.mu.Lock()
+	stateAfterFail := fh.subs[1].State
+	fh.mu.Unlock()
+	if stateAfterFail != "R" {
+		t.Fatalf("整理失败时不应触发 handleLibraryUpdated 改变订阅状态，实际 %s", stateAfterFail)
+	}
+	p.readState(func(st *State) {
+		if st.Torrents["h-fail"] != nil {
+			t.Fatal("整理失败事件仍应清理对应 torrent 记录")
+		}
+	})
+
+	if err := p.OnEvent(context.Background(), pluginsdk.PluginEvent{
+		Type:    pluginsdk.EventTransferComplete,
+		Payload: map[string]any{"download_hash": "h-ok", "subscribe_id": float64(1), "success": true},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	fh.mu.Lock()
+	stateAfterOK := fh.subs[1].State
+	fh.mu.Unlock()
+	if stateAfterOK != "S" {
+		t.Fatalf("整理成功时应触发 handleLibraryUpdated 并按 pre_air 暂停，实际 %s", stateAfterOK)
+	}
+}
+
+func TestHandleSaveConfigResetsAndTriggersOneTimeActions(t *testing.T) {
+	p, fh := newTestPlugin(t, testConfig())
+	sub := testTVSub()
+	sub.BestVersion = true
+	sub.BestVersionFull = false
+	fh.subs[1] = *sub.subscriptionItem()
+	fh.setMissing(1, pluginsdk.ResolveSubscribeMissingResponse{
+		SubscribeID: 1, Type: "电视剧", LibraryEpisodes: []int{1, 2},
+	})
+	p.updateState(func(st *State) {
+		st.Snapshots = append(st.Snapshots, &CompletionSnapshot{MediaSource: "themoviedb", MediaID: "100", Season: 1, TotalAtCompletion: 8})
+	})
+
+	rawCfg := configToMap(testConfig())
+	rawCfg["notify"] = false
+	rawCfg["onlyonce"] = true
+	rawCfg["reset_task"] = true
+	rawCfg["backfill_best_version_now"] = true
+	body, err := json.Marshal(rawCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	resp := p.HandleAction(context.Background(), &pluginsdk.ActionRequest{Action: "/save", Body: body})
+	if resp == nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("/save 应成功返回 200: %+v", resp)
+	}
+
+	// 验证内存、响应与保存给宿主的配置中三个一次性开关均已复位为 false。
+	savedCfg := p.config()
+	if savedCfg.OnlyOnce || savedCfg.ResetTask || savedCfg.BackfillNow {
+		t.Fatalf("内存中一次性开关应已复位为 false: %+v", savedCfg)
+	}
+	fh.mu.Lock()
+	if len(fh.savedConfigs) != 1 {
+		fh.mu.Unlock()
+		t.Fatalf("应向宿主保存 1 次配置，实际 %d 次", len(fh.savedConfigs))
+	}
+	persisted := fh.savedConfigs[0]
+	fh.mu.Unlock()
+	for _, key := range []string{"onlyonce", "reset_task", "backfill_best_version_now"} {
+		if v, ok := persisted[key].(bool); !ok || v {
+			t.Fatalf("保存给宿主的 %s 应为 false，实际 %#v", key, persisted[key])
+		}
+	}
+
+	// 等待后台一次性任务执行完成，验证 reset 与 backfill 均实际触发且 Stop 能等待收口。
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		fh.mu.Lock()
+		bfCount := len(fh.backfills)
+		fh.mu.Unlock()
+		snapCount := -1
+		p.readState(func(st *State) { snapCount = len(st.Snapshots) })
+		if bfCount >= 1 && snapCount == 0 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if err := p.Stop(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	fh.mu.Lock()
+	bfCount := len(fh.backfills)
+	fh.mu.Unlock()
+	if bfCount < 1 {
+		t.Fatalf("保存配置触发 BackfillNow 后应执行洗版回填，实际 %d 次", bfCount)
+	}
+	p.readState(func(st *State) {
+		if len(st.Snapshots) != 0 {
+			t.Fatalf("保存配置触发 ResetTask 后快照应清空，实际残留 %d", len(st.Snapshots))
+		}
+	})
+}
+
+func TestRuntimeStatusMatchesInitSidebarAndCrons(t *testing.T) {
+	p := &Plugin{}
+	_, client := startFakeHost(t)
+	cfgMap := configToMap(testConfig())
+	initResp, err := p.Init(context.Background(), client, pluginsdk.InitRequest{
+		DataDir: t.TempDir(),
+		Config:  cfgMap,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = p.Stop(context.Background()) })
+
+	enabled, nav, crons := p.RuntimeStatus(context.Background())
+	if !enabled {
+		t.Fatal("RuntimeStatus enabled 应为 true")
+	}
+	if len(nav) != len(initResp.SidebarNav) {
+		t.Fatalf("RuntimeStatus SidebarNav 应与 Init 一致: got %+v want %+v", nav, initResp.SidebarNav)
+	}
+	if len(crons) != len(initResp.CronJobs) {
+		t.Fatalf("RuntimeStatus CronJobs 应与 Init 一致: got %d want %d", len(crons), len(initResp.CronJobs))
+	}
+}
+
+func TestConcurrentInitSaveAndActionsRace(t *testing.T) {
+	p := &Plugin{}
+	_, client := startFakeHost(t)
+	dir := t.TempDir()
+	cfgMap := configToMap(testConfig())
+	cfgMap["notify"] = false
+	if _, err := p.Init(context.Background(), client, pluginsdk.InitRequest{
+		DataDir: dir,
+		Config:  cfgMap,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	saveBody, _ := json.Marshal(cfgMap)
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, _ = p.Init(context.Background(), client, pluginsdk.InitRequest{
+				DataDir: dir,
+				Config:  cfgMap,
+			})
+		}()
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_ = p.HandleAction(context.Background(), &pluginsdk.ActionRequest{Action: "/save", Body: saveBody})
+			_ = p.HandleAction(context.Background(), &pluginsdk.ActionRequest{Action: "/run"})
+			_ = p.HandleAction(context.Background(), &pluginsdk.ActionRequest{Action: "/backfill"})
+			p.notifyMaintenance("并发测试", "detail")
+			p.updateState(func(st *State) {
+				st.LastRecognitionNotifyAt["k"] = nowFloat()
+			})
+		}()
+	}
+	wg.Wait()
+	if err := p.Stop(context.Background()); err != nil {
+		t.Fatal(err)
 	}
 }

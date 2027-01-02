@@ -3,12 +3,15 @@ package main
 import (
 	"context"
 	"fmt"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/4Nest/moviepilot-neo-go/pkg/pluginsdk"
 )
+
+var reHistorySeason = regexp.MustCompile(`(?i)^(?:(?:season[\s._:-]*|s\s*)?(\d+)|第\s*(\d+)\s*季)$`)
 
 func cleanupScene(sub *Sub) string {
 	if sub == nil {
@@ -56,7 +59,11 @@ func (p *Plugin) cleanupBeforeDownload(ctx context.Context, sub *Sub, episodes [
 			return
 		}
 	}
-	page, err := p.host.ListTransferHistory(ctx, pluginsdk.ListTransferHistoryRequest{MediaSource: sub.MediaSource, MediaID: sub.MediaID, Type: sub.Type, Count: 200})
+	host := p.hostClient()
+	if host == nil {
+		return
+	}
+	page, err := host.ListTransferHistory(ctx, pluginsdk.ListTransferHistoryRequest{MediaSource: sub.MediaSource, MediaID: sub.MediaID, Type: sub.Type, Count: 200})
 	if err != nil || page == nil {
 		if err != nil {
 			logWarn("订阅清理查询整理历史失败", map[string]any{"sub_id": sub.ID, "error": err.Error()})
@@ -107,7 +114,7 @@ func (p *Plugin) cleanupBeforeDownload(ctx context.Context, sub *Sub, episodes [
 			}
 			refs = append(refs, StoragePathRef{Storage: storage, Path: h.DestPath})
 		}
-		res, derr := p.host.DeleteTransferHistory(ctx, pluginsdk.DeleteTransferHistoryRequest{ID: h.ID, DeleteSrc: true, DeleteDest: false, DeleteSTRM: false})
+		res, derr := host.DeleteTransferHistory(ctx, pluginsdk.DeleteTransferHistoryRequest{ID: h.ID, DeleteSrc: true, DeleteDest: false, DeleteSTRM: false})
 		if derr != nil {
 			logWarn("订阅清理删除旧整理记录失败", map[string]any{"sub_id": sub.ID, "history_id": h.ID, "error": derr.Error()})
 			continue
@@ -137,20 +144,32 @@ func historyMatchesMedia(h pluginsdk.TransferHistoryEntry, sub *Sub) bool {
 	return true
 }
 
-func historySeasonMatches(h pluginsdk.TransferHistoryEntry, season int) bool {
-	s := strings.TrimSpace(h.Season)
+func parseHistorySeason(raw string) (int, bool) {
+	s := strings.TrimSpace(raw)
 	if s == "" {
+		return 0, false
+	}
+	m := reHistorySeason.FindStringSubmatch(s)
+	if len(m) < 3 {
+		return 0, false
+	}
+	numStr := m[1]
+	if numStr == "" {
+		numStr = m[2]
+	}
+	n, err := strconv.Atoi(numStr)
+	if err != nil {
+		return 0, false
+	}
+	return n, true
+}
+
+func historySeasonMatches(h pluginsdk.TransferHistoryEntry, season int) bool {
+	n, ok := parseHistorySeason(h.Season)
+	if !ok {
 		return false
 	}
-	// 兼容 "1"、S01、Season 1 等写法。
-	digits := strings.TrimLeft(strings.ToUpper(s), "S")
-	if strings.HasPrefix(strings.ToUpper(s), "SEASON") {
-		digits = strings.TrimSpace(strings.TrimPrefix(strings.ToUpper(s), "SEASON"))
-	}
-	if n, err := strconv.Atoi(strings.TrimSpace(digits)); err == nil {
-		return n == season
-	}
-	return strings.Contains(s, strconv.Itoa(season))
+	return n == season
 }
 
 func setContainsAll(haystack, needle []int) bool {
@@ -173,35 +192,62 @@ func (p *Plugin) OnTransferIntercept(ctx context.Context, req pluginsdk.Transfer
 		return pluginsdk.TransferInterceptResponse{}, nil
 	}
 	now := nowFloat()
-	var tasks []*CleanupTask
+	type matchedCleanupTask struct {
+		key  string
+		task *CleanupTask
+	}
+	var expiredKeys []string
+	var tasks []matchedCleanupTask
 	p.readState(func(st *State) {
 		for k, t := range st.CleanupHistories {
 			if t == nil {
+				expiredKeys = append(expiredKeys, k)
 				continue
 			}
 			if t.ExpiresAt > 0 && t.ExpiresAt < now {
-				delete(st.CleanupHistories, k)
+				expiredKeys = append(expiredKeys, k)
 				continue
 			}
-			match := false
-			if t.TMDBID > 0 && req.TMDBID > 0 && t.TMDBID == req.TMDBID {
-				match = true
-			} else if strings.TrimSpace(t.Title) != "" && strings.EqualFold(strings.TrimSpace(t.Title), strings.TrimSpace(req.Title)) {
-				match = true
-			}
-			if match && (req.MediaType == "" || strings.EqualFold(t.Type, req.MediaType)) {
+			// 破坏性删除仅允许基于精确 TMDBID 匹配，禁止退化到按标题匹配。
+			if t.TMDBID > 0 && req.TMDBID > 0 && t.TMDBID == req.TMDBID &&
+				(req.MediaType == "" || strings.EqualFold(t.Type, req.MediaType)) {
 				cp := *t
 				cp.DestFiles = append([]StoragePathRef(nil), t.DestFiles...)
-				tasks = append(tasks, &cp)
+				cp.Episodes = append([]int(nil), t.Episodes...)
+				tasks = append(tasks, matchedCleanupTask{key: k, task: &cp})
 			}
 		}
 	})
+	if len(expiredKeys) > 0 {
+		p.updateState(func(st *State) {
+			for _, k := range expiredKeys {
+				if cur, ok := st.CleanupHistories[k]; ok && (cur == nil || (cur.ExpiresAt > 0 && cur.ExpiresAt < now)) {
+					delete(st.CleanupHistories, k)
+				}
+			}
+		})
+	}
 	if len(tasks) == 0 {
 		return pluginsdk.TransferInterceptResponse{}, nil
 	}
+	host := p.hostClient()
+	if host == nil {
+		return pluginsdk.TransferInterceptResponse{}, nil
+	}
 	deletedAny := false
-	for _, t := range tasks {
-		if t.Season != "" && req.Season != nil && strconv.Itoa(*req.Season) != t.Season {
+	for _, item := range tasks {
+		t := item.task
+		seasonStr := strings.TrimSpace(t.Season)
+		isMovieTask := strings.EqualFold(strings.TrimSpace(t.Type), "电影") || strings.EqualFold(strings.TrimSpace(t.Type), "movie")
+		if !isMovieTask && seasonStr != "" {
+			if req.Season == nil {
+				if seasonStr != "0" {
+					continue
+				}
+			} else if strconv.Itoa(*req.Season) != seasonStr {
+				continue
+			}
+		} else if seasonStr != "" && req.Season != nil && strconv.Itoa(*req.Season) != seasonStr {
 			continue
 		}
 		if t.Scene != "best_version" && len(t.Episodes) > 0 && len(req.Episodes) > 0 {
@@ -229,20 +275,16 @@ func (p *Plugin) OnTransferIntercept(ctx context.Context, req pluginsdk.Transfer
 			if storage == "" {
 				storage = "local"
 			}
-			if res, err := p.host.DeleteStorageFile(ctx, pluginsdk.DeleteStorageFileRequest{Storage: storage, Path: ref.Path}); err != nil {
+			if res, err := host.DeleteStorageFile(ctx, pluginsdk.DeleteStorageFileRequest{Storage: storage, Path: ref.Path}); err != nil {
 				logWarn("清理旧目标文件失败", map[string]any{"path": ref.Path, "error": err.Error()})
 			} else if res != nil && res.Deleted {
 				deletedAny = true
 			}
 		}
 		// 清掉已消费任务。
+		taskKey := item.key
 		p.updateState(func(st *State) {
-			for k, x := range st.CleanupHistories {
-				if x != nil && x.TMDBID == t.TMDBID && x.Season == t.Season && x.CreatedAt == t.CreatedAt {
-					delete(st.CleanupHistories, k)
-					break
-				}
-			}
+			delete(st.CleanupHistories, taskKey)
 		})
 	}
 	if deletedAny {

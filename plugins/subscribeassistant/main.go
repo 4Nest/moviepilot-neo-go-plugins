@@ -131,9 +131,6 @@ func (p *Plugin) Init(ctx context.Context, host *pluginsdk.HostClient, req plugi
 	p.tempDir = strings.TrimSpace(req.TempDir)
 	p.features = features
 	p.cfg = cfg
-	p.tmdbMeta = map[string]tmdbMetaCacheEntry{}
-	p.tmdbEps = map[string]tmdbEpCacheEntry{}
-	p.recogCache = map[string]recogCacheEntry{}
 	if p.cancel != nil {
 		p.cancel()
 	}
@@ -141,6 +138,15 @@ func (p *Plugin) Init(ctx context.Context, host *pluginsdk.HostClient, req plugi
 	p.baseCtx = runCtx
 	p.cancel = cancel
 	p.cfgMu.Unlock()
+
+	p.tmdbMu.Lock()
+	p.tmdbMeta = map[string]tmdbMetaCacheEntry{}
+	p.tmdbEps = map[string]tmdbEpCacheEntry{}
+	p.tmdbMu.Unlock()
+
+	p.recogMu.Lock()
+	p.recogCache = map[string]recogCacheEntry{}
+	p.recogMu.Unlock()
 
 	st, err := loadState(dataDir)
 	if err != nil {
@@ -152,34 +158,36 @@ func (p *Plugin) Init(ctx context.Context, host *pluginsdk.HostClient, req plugi
 
 	if oneTime || oneTimeReset || oneTimeBackfill {
 		cfgToPersist := configToMap(cfg)
-		go func() {
-			time.Sleep(500 * time.Millisecond)
-			_ = p.persistConfig(context.Background(), cfgToPersist)
-		}()
+		p.startBackground(func(bgCtx context.Context) {
+			if !sleepWithContext(bgCtx, 500*time.Millisecond) {
+				return
+			}
+			_ = p.persistConfig(bgCtx, cfgToPersist)
+		})
 	}
 	if oneTime {
-		p.wg.Add(1)
-		go func() {
-			defer p.wg.Done()
-			time.Sleep(3 * time.Second)
-			p.runAllChecks(context.Background())
-		}()
+		p.startBackground(func(bgCtx context.Context) {
+			if !sleepWithContext(bgCtx, 3*time.Second) {
+				return
+			}
+			p.runAllChecks(bgCtx)
+		})
 	}
 	if oneTimeReset {
-		p.wg.Add(1)
-		go func() {
-			defer p.wg.Done()
-			time.Sleep(100 * time.Millisecond)
-			p.resetTaskData(context.Background())
-		}()
+		p.startBackground(func(bgCtx context.Context) {
+			if !sleepWithContext(bgCtx, 100*time.Millisecond) {
+				return
+			}
+			p.resetTaskData(bgCtx)
+		})
 	}
 	if oneTimeBackfill {
-		p.wg.Add(1)
-		go func() {
-			defer p.wg.Done()
-			time.Sleep(100 * time.Millisecond)
-			p.runBackfillNow(context.Background())
-		}()
+		p.startBackground(func(bgCtx context.Context) {
+			if !sleepWithContext(bgCtx, 100*time.Millisecond) {
+				return
+			}
+			p.runBackfillNow(bgCtx)
+		})
 	}
 
 	logInfo("订阅助手（增强版）已启动", map[string]any{
@@ -203,7 +211,7 @@ func (p *Plugin) Stop(_ context.Context) error {
 }
 
 func (p *Plugin) RuntimeStatus(_ context.Context) (bool, []pluginsdk.SidebarNavItem, []pluginsdk.CronJobSpec) {
-	return true, nil, p.cronJobs()
+	return true, p.Manifest().SidebarNav, p.cronJobs()
 }
 
 func (p *Plugin) config() Config {
@@ -212,10 +220,43 @@ func (p *Plugin) config() Config {
 	return p.cfg
 }
 
-func (p *Plugin) persistConfig(ctx context.Context, cfgMap map[string]any) error {
+func (p *Plugin) hostClient() *pluginsdk.HostClient {
 	p.cfgMu.RLock()
-	host := p.host
-	p.cfgMu.RUnlock()
+	defer p.cfgMu.RUnlock()
+	return p.host
+}
+
+func (p *Plugin) pluginDataDir() string {
+	p.cfgMu.RLock()
+	defer p.cfgMu.RUnlock()
+	return p.dataDir
+}
+
+func (p *Plugin) startBackground(fn func(ctx context.Context)) {
+	ctx := p.baseContext()
+	p.wg.Add(1)
+	go func() {
+		defer p.wg.Done()
+		fn(ctx)
+	}()
+}
+
+func sleepWithContext(ctx context.Context, d time.Duration) bool {
+	if d <= 0 {
+		return ctx.Err() == nil
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
+func (p *Plugin) persistConfig(ctx context.Context, cfgMap map[string]any) error {
+	host := p.hostClient()
 	if host == nil {
 		return nil
 	}
@@ -310,9 +351,10 @@ func (p *Plugin) runAllChecks(ctx context.Context) {
 // OnPluginDataReset 在宿主清空本插件数据前恢复由插件持有的订阅状态。
 func (p *Plugin) OnPluginDataReset(ctx context.Context, req pluginsdk.PluginDataResetRequest) (pluginsdk.PluginDataResetResponse, error) {
 	p.restoreOwnedStates(ctx)
+	dir := p.pluginDataDir()
 	p.stateMu.Lock()
 	p.state = newState()
-	_ = p.state.save(p.dataDir)
+	_ = p.state.save(dir)
 	p.stateMu.Unlock()
 	return pluginsdk.PluginDataResetResponse{OK: true, Message: "已恢复插件持有的订阅状态并清空任务数据"}, nil
 }
@@ -337,13 +379,17 @@ func (p *Plugin) HandleAction(ctx context.Context, req *pluginsdk.ActionRequest)
 	case "/summary":
 		return pluginsdk.OK(p.summaryPayload())
 	case "/run":
-		go p.runAllChecks(p.baseContext())
+		p.startBackground(func(bgCtx context.Context) {
+			p.runAllChecks(bgCtx)
+		})
 		return pluginsdk.OK(map[string]any{"started": true}, "已开始全量巡检")
 	case "/reset":
 		p.resetTaskData(ctx)
 		return pluginsdk.OK(map[string]any{"reset": true}, "已恢复订阅状态并清空任务数据")
 	case "/backfill":
-		go p.runBackfillNow(p.baseContext())
+		p.startBackground(func(bgCtx context.Context) {
+			p.runBackfillNow(bgCtx)
+		})
 		return pluginsdk.OK(map[string]any{"started": true}, "已开始扫描并回填洗版订阅")
 	default:
 		return pluginsdk.JSON(http.StatusNotFound, pluginsdk.APIResponse{Success: false, Message: "未知动作: " + path})
@@ -412,13 +458,36 @@ func (p *Plugin) handleSaveConfig(ctx context.Context, req *pluginsdk.ActionRequ
 		return pluginsdk.Fail("配置内容为空或格式无效")
 	}
 	cfg := configFromMap(raw)
+	oneTime := cfg.OnlyOnce
+	oneTimeReset := cfg.ResetTask
+	oneTimeBackfill := cfg.BackfillNow
+	// 一次性开关在内存中立即复位，避免落盘后在宿主重载 Init 时重复触发。
+	cfg.OnlyOnce = false
+	cfg.ResetTask = false
+	cfg.BackfillNow = false
+
 	p.cfgMu.Lock()
 	p.cfg = cfg
 	p.cfgMu.Unlock()
-	if p.host != nil {
-		if err := p.host.ConfigSave(ctx, configToMap(cfg)); err != nil {
+
+	savedMap := configToMap(cfg)
+	if host := p.hostClient(); host != nil {
+		if err := host.ConfigSave(ctx, savedMap); err != nil {
 			return pluginsdk.Fail("保存配置失败: " + err.Error())
 		}
+	}
+	if oneTimeReset || oneTimeBackfill || oneTime {
+		p.startBackground(func(bgCtx context.Context) {
+			if oneTimeReset {
+				p.resetTaskData(bgCtx)
+			}
+			if oneTimeBackfill {
+				p.runBackfillNow(bgCtx)
+			}
+			if oneTime {
+				p.runAllChecks(bgCtx)
+			}
+		})
 	}
 	return pluginsdk.OK(configToMap(p.config()), "配置已保存")
 }

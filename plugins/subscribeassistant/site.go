@@ -269,7 +269,11 @@ func (p *Plugin) runSiteEvidenceScan(ctx context.Context) {
 		if sub == nil || !sub.isTV() || sub.isFullBestVersion() || sub.ManualTotalEpisode || (sub.State != "P" && sub.State != "R") {
 			continue
 		}
-		resp, err := p.host.ListSubscribeCandidateEvidence(ctx, sub.ID)
+		host := p.hostClient()
+		if host == nil {
+			continue
+		}
+		resp, err := host.ListSubscribeCandidateEvidence(ctx, sub.ID)
 		if err != nil || resp == nil {
 			continue
 		}

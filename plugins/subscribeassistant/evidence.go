@@ -225,7 +225,8 @@ func checkCadenceExpired(scope SeasonScope, multiplier float64, minWindowDays, m
 }
 
 func (p *Plugin) resolveMissing(ctx context.Context, sub *Sub) (*pluginsdk.ResolveSubscribeMissingResponse, error) {
-	if p.host == nil || sub == nil {
+	host := p.hostClient()
+	if host == nil || sub == nil {
 		return nil, fmt.Errorf("宿主客户端未初始化")
 	}
 	req := pluginsdk.ResolveSubscribeMissingRequest{
@@ -242,7 +243,7 @@ func (p *Plugin) resolveMissing(ctx context.Context, sub *Sub) (*pluginsdk.Resol
 		req.StartEpisode = intPtr(sub.StartEpisode)
 	}
 	req.CompletedEpisodes = append([]int(nil), sub.CompletedEpisodes...)
-	return p.host.ResolveSubscribeMissing(ctx, req)
+	return host.ResolveSubscribeMissing(ctx, req)
 }
 
 func (p *Plugin) checkLocalSignal(ctx context.Context, sub *Sub) (*CompletionSignal, string) {

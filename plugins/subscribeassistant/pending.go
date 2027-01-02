@@ -392,15 +392,16 @@ func (p *Plugin) restoreOwnedStates(ctx context.Context) {
 
 // setSubscribeStateDB 写入订阅状态；P 使用 UpdateSubscribe，R/S 使用 SetSubscribeState。
 func (p *Plugin) setSubscribeStateDB(ctx context.Context, id int64, state string) error {
-	if p.host == nil || id <= 0 {
+	host := p.hostClient()
+	if host == nil || id <= 0 {
 		return fmt.Errorf("宿主客户端或订阅 ID 无效")
 	}
 	state = strings.ToUpper(strings.TrimSpace(state))
 	if state == "P" {
-		_, err := p.host.UpdateSubscribe(ctx, pluginsdk.UpdateSubscribeRequest{ID: id, State: &state})
+		_, err := host.UpdateSubscribe(ctx, pluginsdk.UpdateSubscribeRequest{ID: id, State: &state})
 		return err
 	}
-	res, err := p.host.SetSubscribeState(ctx, pluginsdk.SetSubscribeStateRequest{IDs: []int64{id}, State: state})
+	res, err := host.SetSubscribeState(ctx, pluginsdk.SetSubscribeStateRequest{IDs: []int64{id}, State: state})
 	if err != nil {
 		return err
 	}
@@ -413,17 +414,19 @@ func (p *Plugin) setSubscribeStateDB(ctx context.Context, id int64, state string
 }
 
 func (p *Plugin) listAllSubscribes(ctx context.Context) ([]pluginsdk.SubscribeItem, error) {
-	if p.host == nil {
+	host := p.hostClient()
+	if host == nil {
 		return nil, fmt.Errorf("宿主客户端未初始化")
 	}
-	return p.host.ListAllSubscribes(ctx, "")
+	return host.ListAllSubscribes(ctx, "")
 }
 
 func (p *Plugin) getSubscribe(ctx context.Context, id int64) (*Sub, error) {
-	if p.host == nil {
+	host := p.hostClient()
+	if host == nil {
 		return nil, fmt.Errorf("宿主客户端未初始化")
 	}
-	it, err := p.host.GetSubscribe(ctx, id)
+	it, err := host.GetSubscribe(ctx, id)
 	if err != nil {
 		return nil, err
 	}

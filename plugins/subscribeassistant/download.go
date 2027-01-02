@@ -204,7 +204,11 @@ func (p *Plugin) runDownloadCheck(ctx context.Context) {
 	if !cfg.Enabled || (!cfg.PendingDownload && !cfg.DownloadMonitor) {
 		return
 	}
-	snaps, err := p.host.ListDownloaders(ctx)
+	host := p.hostClient()
+	if host == nil {
+		return
+	}
+	snaps, err := host.ListDownloaders(ctx)
 	if err != nil {
 		logWarn("读取下载器快照失败", map[string]any{"error": err.Error()})
 		return
@@ -326,11 +330,12 @@ func (p *Plugin) runDownloadCheck(ctx context.Context) {
 		if elapsed < float64(cfg.DownloadTimeoutMin*60) {
 			continue
 		}
+		sub := subFromTorrentScope(ctx, p, task)
+		scope := timeoutScopeKey(task.SubscribeID, task.Episodes, sub)
 		ignore := false
 		p.readState(func(st *State) {
 			subTask := st.Subscribes[strconvFormatInt(task.SubscribeID)]
 			if subTask != nil {
-				scope := timeoutScopeKey(task.SubscribeID, task.Episodes, subFromTorrentScope(ctx, p, task))
 				if ss := subTask.TimeoutStates[scope]; ss.IgnoreUntil > now {
 					ignore = true
 				}
@@ -339,7 +344,6 @@ func (p *Plugin) runDownloadCheck(ctx context.Context) {
 		if ignore {
 			continue
 		}
-		scope := timeoutScopeKey(task.SubscribeID, task.Episodes, subFromTorrentScope(ctx, p, task))
 		failCount := p.recordTimeoutFailure(task.SubscribeID, scope, ts.hash, now)
 		limit := maxInt(cfg.DownloadRetryLimit, 1)
 		if failCount >= limit {
@@ -442,7 +446,7 @@ func (p *Plugin) timeoutReason(task TorrentTask, progress, grace float64, failCo
 	cfg := p.config()
 	hours := maxFloat(nowFloat()-task.Time, 0) / 3600
 	delta := (progress - task.BaselineProgress) * 100
-	return fmt.Sprintf("订阅种子，下载时长 %.2f 小时，排队宽限 %.2f 小时，超时窗口 %d 小时内进度增长 %.2f%%，低于 %d%%（低进度删除 %d/%d 次）", hours, grace/3600, cfg.DownloadTimeoutMin, delta, cfg.ProgressThreshold, failCount, maxInt(cfg.DownloadRetryLimit, 1))
+	return fmt.Sprintf("订阅种子，下载时长 %.2f 小时，排队宽限 %.2f 小时，超时窗口 %d 分钟内进度增长 %.2f%%，低于 %d%%（低进度删除 %d/%d 次）", hours, grace/3600, cfg.DownloadTimeoutMin, delta, cfg.ProgressThreshold, failCount, maxInt(cfg.DownloadRetryLimit, 1))
 }
 
 func maxFloat(a, b float64) float64 {
@@ -468,21 +472,22 @@ func (p *Plugin) handleTorrentDeleted(ctx context.Context, subID int64, hash, re
 	if p.config().SkipDeletion {
 		p.saveDeletedResource(task, reason)
 	}
-	if task.SubscribeID > 0 {
+	host := p.hostClient()
+	if task.SubscribeID > 0 && host != nil {
 		if len(task.Episodes) > 0 {
-			if _, err := p.host.RollbackSubscribeEpisodes(ctx, pluginsdk.RollbackSubscribeEpisodesRequest{SubscribeID: task.SubscribeID, Episodes: task.Episodes}); err != nil {
+			if _, err := host.RollbackSubscribeEpisodes(ctx, pluginsdk.RollbackSubscribeEpisodesRequest{SubscribeID: task.SubscribeID, Episodes: task.Episodes}); err != nil {
 				logWarn("删种后回退订阅集数失败", map[string]any{"sub_id": task.SubscribeID, "error": err.Error()})
 			} else {
-				_, _ = p.host.RefreshSubscribeProgress(ctx, task.SubscribeID)
+				_, _ = host.RefreshSubscribeProgress(ctx, task.SubscribeID)
 			}
 		}
 		if sub, err := p.getSubscribe(ctx, task.SubscribeID); err == nil && sub != nil && sub.BestVersion {
-			if _, err := p.host.MutateSubscribeBestVersion(ctx, pluginsdk.MutateSubscribeBestVersionRequest{SubscribeID: task.SubscribeID, Action: "rollback", Episodes: task.Episodes}); err != nil {
+			if _, err := host.MutateSubscribeBestVersion(ctx, pluginsdk.MutateSubscribeBestVersionRequest{SubscribeID: task.SubscribeID, Action: "rollback", Episodes: task.Episodes}); err != nil {
 				logWarn("删种后回滚洗版优先级失败", map[string]any{"sub_id": task.SubscribeID, "error": err.Error()})
 			}
 		}
 	}
-	if deleteFromDownloader {
+	if deleteFromDownloader && host != nil {
 		dl := strings.TrimSpace(downloader)
 		if dl == "" {
 			dl = task.Downloader
@@ -493,7 +498,7 @@ func (p *Plugin) handleTorrentDeleted(ctx context.Context, subID int64, hash, re
 				v := task.AddedOn
 				added = &v
 			}
-			if _, _, err := p.host.DeleteTorrent(ctx, pluginsdk.DeleteTorrentRequest{Downloader: dl, Hash: hash, AddedOn: added, DeleteFiles: true}); err != nil {
+			if _, _, err := host.DeleteTorrent(ctx, pluginsdk.DeleteTorrentRequest{Downloader: dl, Hash: hash, AddedOn: added, DeleteFiles: true}); err != nil {
 				logWarn("删除下载器种子失败", map[string]any{"hash": hash, "downloader": dl, "error": err.Error()})
 			}
 		}
@@ -512,21 +517,27 @@ func (p *Plugin) handleTorrentDeleted(ctx context.Context, subID int64, hash, re
 			}
 			p.notifyStatus(sub, sub.label()+" "+reasonText+"，已删除", reasonDetail, "download")
 			if searchEnabled && p.config().AutoSearchOnDelete {
-				go p.scheduleForceSearch(sub.ID, 10*time.Second)
+				subID := sub.ID
+				p.startBackground(func(bgCtx context.Context) {
+					p.scheduleForceSearch(bgCtx, subID, 10*time.Second)
+				})
 			}
 		}
 	}
 }
 
-func (p *Plugin) scheduleForceSearch(id int64, delay time.Duration) {
-	select {
-	case <-time.After(delay):
-		ctx, cancel := context.WithTimeout(p.baseContext(), 60*time.Second)
-		defer cancel()
-		if _, err := p.host.ForceSearchSubscribe(ctx, id); err != nil {
-			logWarn("删种后补搜失败", map[string]any{"sub_id": id, "error": err.Error()})
-		}
-	case <-p.baseContext().Done():
+func (p *Plugin) scheduleForceSearch(ctx context.Context, id int64, delay time.Duration) {
+	if !sleepWithContext(ctx, delay) {
+		return
+	}
+	host := p.hostClient()
+	if host == nil {
+		return
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+	if _, err := host.ForceSearchSubscribe(reqCtx, id); err != nil {
+		logWarn("删种后补搜失败", map[string]any{"sub_id": id, "error": err.Error()})
 	}
 }
 

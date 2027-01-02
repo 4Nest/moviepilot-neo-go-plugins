@@ -62,7 +62,7 @@ func (p *Plugin) OnEvent(ctx context.Context, ev pluginsdk.PluginEvent) error {
 				}
 				p.updateState(func(st *State) { delete(st.Torrents, strings.ToLower(d.DownloadHash)) })
 			}
-			if d.SubscribeID > 0 && (d.Success || !d.Success) {
+			if d.SubscribeID > 0 && d.Success {
 				p.handleLibraryUpdated(ctx, d.SubscribeID)
 			}
 		}

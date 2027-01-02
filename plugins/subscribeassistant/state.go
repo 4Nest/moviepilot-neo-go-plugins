@@ -317,13 +317,14 @@ func (s *State) save(dir string) error {
 }
 
 func (p *Plugin) updateState(fn func(*State)) {
+	dir := p.pluginDataDir()
 	p.stateMu.Lock()
 	defer p.stateMu.Unlock()
 	if p.state == nil {
 		p.state = newState()
 	}
 	fn(p.state)
-	if err := p.state.save(p.dataDir); err != nil {
+	if err := p.state.save(dir); err != nil {
 		logWarn("保存订阅助手状态失败", map[string]any{"error": err.Error()})
 	}
 }

@@ -174,7 +174,7 @@ func (p *Plugin) rebuildFromSnapshot(ctx context.Context, snap *CompletionSnapsh
 	var matched, fullBV []*Sub
 	for i := range subs {
 		s := subFromItem(&subs[i])
-		if s == nil || !strings.EqualFold(s.MediaSource, snap.MediaSource) || s.MediaID != snap.MediaID || s.Season != snap.Season || strings.TrimSpace(s.EpisodeGroup) != strings.TrimSpace(s.EpisodeGroup) {
+		if s == nil || !strings.EqualFold(s.MediaSource, snap.MediaSource) || s.MediaID != snap.MediaID || s.Season != snap.Season || strings.TrimSpace(s.EpisodeGroup) != strings.TrimSpace(snap.EpisodeGroupID) {
 			continue
 		}
 		matched = append(matched, s)
@@ -182,12 +182,16 @@ func (p *Plugin) rebuildFromSnapshot(ctx context.Context, snap *CompletionSnapsh
 			fullBV = append(fullBV, s)
 		}
 	}
+	host := p.hostClient()
+	if host == nil {
+		return false, fmt.Errorf("宿主客户端未初始化")
+	}
 	if len(fullBV) > 0 {
 		var ids []int64
 		for _, s := range fullBV {
 			ids = append(ids, s.ID)
 		}
-		if _, err := p.host.RemoveSubscribes(ctx, ids); err != nil {
+		if _, err := host.RemoveSubscribes(ctx, ids); err != nil {
 			return false, err
 		}
 		matched = nil
@@ -243,7 +247,7 @@ func (p *Plugin) rebuildFromSnapshot(ctx context.Context, snap *CompletionSnapsh
 			}
 		}
 	}
-	res, err := p.host.CreateSubscribe(ctx, req)
+	res, err := host.CreateSubscribe(ctx, req)
 	if err != nil {
 		return false, err
 	}

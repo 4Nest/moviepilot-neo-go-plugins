@@ -9,7 +9,8 @@ import (
 )
 
 func (p *Plugin) notifyStatus(sub *Sub, title, detail, noticeType string) {
-	if sub == nil || !p.config().Notify || p.host == nil {
+	host := p.hostClient()
+	if sub == nil || !p.config().Notify || host == nil {
 		return
 	}
 	content := &pluginsdk.NotificationContent{
@@ -43,16 +44,16 @@ func (p *Plugin) notifyStatus(sub *Sub, title, detail, noticeType string) {
 	if req.Text == "" {
 		req.Text = content.PlainText()
 	}
-	if _, err := p.host.SendMessage(context.Background(), req); err != nil {
+	if _, err := host.SendMessage(p.baseContext(), req); err != nil {
 		logWarn("发送订阅助手通知失败", map[string]any{"sub_id": sub.ID, "title": title, "error": err.Error()})
 	}
 }
 
 func (p *Plugin) notifyStatusByID(id int64, title, detail, noticeType string) {
-	if id <= 0 || p.host == nil {
+	if id <= 0 || p.hostClient() == nil {
 		return
 	}
-	sub, err := p.getSubscribe(context.Background(), id)
+	sub, err := p.getSubscribe(p.baseContext(), id)
 	if err != nil || sub == nil {
 		return
 	}
@@ -60,7 +61,8 @@ func (p *Plugin) notifyStatusByID(id int64, title, detail, noticeType string) {
 }
 
 func (p *Plugin) notifyMaintenance(title, detail string) {
-	if !p.config().Notify || p.host == nil {
+	host := p.hostClient()
+	if !p.config().Notify || host == nil {
 		return
 	}
 	content := &pluginsdk.NotificationContent{Title: title, Summary: detail, Footer: "订阅助手（增强版）"}
@@ -71,17 +73,18 @@ func (p *Plugin) notifyMaintenance(title, detail string) {
 	if req.Text == "" {
 		req.Text = content.PlainText()
 	}
-	if _, err := p.host.SendMessage(context.Background(), req); err != nil {
+	if _, err := host.SendMessage(p.baseContext(), req); err != nil {
 		logWarn("发送订阅助手维护通知失败", map[string]any{"title": title, "error": err.Error()})
 	}
 }
 
 func (p *Plugin) sendCommandReply(ctx context.Context, ev pluginsdk.PluginActionEventData, text string) {
-	if p.host == nil {
+	host := p.hostClient()
+	if host == nil {
 		return
 	}
 	req := pluginsdk.NotifyMessageRequest{MType: "插件", Title: "订阅助手", Text: strings.TrimSpace(text), Channel: ev.Channel, ChatID: ev.ChatID, UserID: ev.UserID, ForcePlain: true}
-	if _, err := p.host.SendMessage(ctx, req); err != nil {
+	if _, err := host.SendMessage(ctx, req); err != nil {
 		logWarn("发送命令回复失败", map[string]any{"error": err.Error()})
 	}
 }

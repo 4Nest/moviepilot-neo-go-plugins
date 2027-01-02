@@ -2,6 +2,14 @@
   "schema_version": 1,
   "name": "MoviePilot 官方插件源",
   "updated_at": "2026-12-29T01:24:01Z",
+  "verified_publishers": [
+    {
+      "id": "infinitypacer",
+      "name": "InfinityPacer",
+      "registry_url": "https://raw.githubusercontent.com/InfinityPacer/MoviePilot-Neo-Plugins/main/registry.json",
+      "public_key": "869783b335cf6a3cd042f3cca31e75e8cb1726c109ca5175c6650f9f202283e7"
+    }
+  ],
   "plugins": [
     {
       "id": "AnnualReport",

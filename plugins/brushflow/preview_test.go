@@ -3,9 +3,10 @@ package main
 import (
 	"crypto/sha1"
 	"encoding/hex"
-	"os"
-	"path/filepath"
+	"errors"
 	"testing"
+
+	"github.com/4Nest/moviepilot-neo-go/pkg/pluginsdk"
 )
 
 func TestInspectTorrentBytes_SingleAndMultiFile(t *testing.T) {
@@ -34,6 +35,30 @@ func TestInspectTorrentBytes_SingleAndMultiFile(t *testing.T) {
 	}
 	if meta2.TotalSize != 300 || meta2.FileCount != 2 {
 		t.Fatalf("多文件 meta=%+v", meta2)
+	}
+}
+
+func TestInspectTorrentBytes_RejectsNegativeAndOverflowLength(t *testing.T) {
+	// 单文件负数长度必须被拒绝
+	negSingle := "d6:lengthi-100e4:name4:test12:piece lengthi16384e6:pieces20:aaaaaaaaaaaaaaaaaaaae"
+	if _, err := inspectTorrentBytes([]byte("d4:info" + negSingle + "e")); err == nil {
+		t.Fatal("单文件负长度必须被拒绝")
+	}
+
+	// 多文件包含负数长度（用于抵消大文件体积绕过上限）必须被拒绝
+	e1 := "d6:lengthi5000000000e4:pathl5:a.mkvee"
+	e2 := "d6:lengthi-4999999000e4:pathl5:b.mkvee"
+	infoNeg := "d5:filesl" + e1 + e2 + "e4:name3:dir12:piece lengthi16384e6:pieces20:bbbbbbbbbbbbbbbbbbbb" + "e"
+	if _, err := inspectTorrentBytes([]byte("d4:info" + infoNeg + "e")); err == nil {
+		t.Fatal("多文件包含负长度必须被拒绝")
+	}
+
+	// 多文件整数溢出必须被拒绝
+	ov1 := "d6:lengthi9223372036854775800e4:pathl5:a.mkvee"
+	ov2 := "d6:lengthi100e4:pathl5:b.mkvee"
+	infoOv := "d5:filesl" + ov1 + ov2 + "e4:name3:dir12:piece lengthi16384e6:pieces20:bbbbbbbbbbbbbbbbbbbb" + "e"
+	if _, err := inspectTorrentBytes([]byte("d4:info" + infoOv + "e")); err == nil {
+		t.Fatal("多文件长度整数溢出必须被拒绝")
 	}
 }
 
@@ -79,17 +104,14 @@ func TestSampleUploadAndBaseline(t *testing.T) {
 	}
 }
 
-func TestPlanReclaim_SelectsLowestRateAndRespectsEvidence(t *testing.T) {
-	dir := t.TempDir()
-	write := func(name string, size int) string {
-		p := filepath.Join(dir, name)
-		if err := os.WriteFile(p, make([]byte, size), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		return p
-	}
+func TestPlanReclaim_PureBridgeZeroHostDiskAccess(t *testing.T) {
+	// 使用不存在于本机磁盘的虚拟容器路径，验证容量预演完全不触碰宿主机文件系统（P0-2）。
+	dir := "/virtual/nonexistent/downloads/brushflow"
 	now := int64(1_800_000_000)
-	task := &TaskConfig{ID: "t1", SiteID: 1, Downloader: "qb", SavePath: dir, QbCategory: "", StrictAdmission: true, ExceptSubscribe: true, Freeleech: "free", HR: "yes", NonHRLabel: "免考核"}
+	task := &TaskConfig{
+		ID: "t1", SiteID: 1, Downloader: "qb", SavePath: dir, QbCategory: "",
+		StrictAdmission: true, ExceptSubscribe: true, Freeleech: "free", HR: "yes", NonHRLabel: "免考核",
+	}
 	tag := "刷流-站点1"
 	hit := false
 	mkRec := func(hash string, size int64, uploaded int64) *TorrentRecord {
@@ -99,8 +121,6 @@ func TestPlanReclaim_SelectsLowestRateAndRespectsEvidence(t *testing.T) {
 			SampleAt: now - 3600, UploadSamples: [][]int64{{now - 3600, uploaded - 1000}},
 		}
 	}
-	slowPath := write("slow.mkv", 4096)
-	fastPath := write("fast.mkv", 4096)
 	records := map[string]*TorrentRecord{
 		"aaaa": mkRec("aaaa", 4096, 5000), // 较高速率
 		"bbbb": func() *TorrentRecord {
@@ -110,19 +130,27 @@ func TestPlanReclaim_SelectsLowestRateAndRespectsEvidence(t *testing.T) {
 		}(), // 较低速率（应被选中）
 	}
 	live := map[string]liveTorrent{
-		"aaaa": {Hash: "aaaa", Tags: []string{tag}, Progress: 1, RawState: "stalledUP", UpSpeed: 0, CompletionOn: now - 2*86400, LastActivity: now - 2*3600, Uploaded: 5000, ContentPath: fastPath, SavePath: dir, TotalSize: 4096},
-		"bbbb": {Hash: "bbbb", Tags: []string{tag}, Progress: 1, RawState: "stalledUP", UpSpeed: 0, CompletionOn: now - 2*86400, LastActivity: now - 2*3600, Uploaded: 2000, ContentPath: slowPath, SavePath: dir, TotalSize: 4096},
+		"aaaa": {
+			Hash: "aaaa", Tags: []string{tag}, Progress: 1, RawState: "stalledUP", UpSpeed: 0,
+			CompletionOn: now - 2*86400, LastActivity: now - 2*3600, Uploaded: 5000,
+			ContentPath: dir + "/fast.mkv", SavePath: dir, TotalSize: 4096,
+		},
+		"bbbb": {
+			Hash: "bbbb", Tags: []string{tag}, Progress: 1, RawState: "stalledUP", UpSpeed: 0,
+			CompletionOn: now - 2*86400, LastActivity: now - 2*3600, Uploaded: 2000,
+			ContentPath: dir + "/slow.mkv", SavePath: dir, TotalSize: 4096,
+		},
 	}
 	ev := map[string]ReclaimEvidence{
 		"aaaa": {Duty: "released", Exclusive: true, CheckedAt: now - 10},
 		"bbbb": {Duty: "released", Exclusive: true, CheckedAt: now - 10},
 	}
-	getFiles := func(hash string) ([]downloaderFileItem, error) {
+	getFiles := func(hash string) ([]pluginsdk.DownloaderFileItem, error) {
 		name := "slow.mkv"
 		if hash == "aaaa" {
 			name = "fast.mkv"
 		}
-		return []downloaderFileItem{{Index: 0, Name: name, Size: 4096}}, nil
+		return []pluginsdk.DownloaderFileItem{{Index: 0, Name: name, Size: 4096}}, nil
 	}
 	res := planReclaim(task, tag, records, live, ev, 4096, now, map[string]bool{}, getFiles)
 	sel, _ := res["selected"].([]reclaimCandidate)
@@ -132,31 +160,60 @@ func TestPlanReclaim_SelectsLowestRateAndRespectsEvidence(t *testing.T) {
 	if res["reason"] != "仅预演" {
 		t.Fatalf("reason=%v", res["reason"])
 	}
+	if res["inode_verified"] != false || res["sandbox_notice"] == "" {
+		t.Fatalf("应显式标明沙箱模式无宿主机 inode 证据: %+v", res)
+	}
 
 	// 缺少证据时不得进入计划
-	ev2 := map[string]ReclaimEvidence{}
-	res2 := planReclaim(task, tag, records, live, ev2, 4096, now, map[string]bool{}, getFiles)
-	if sel2, _ := res2["selected"].([]reclaimCandidate); len(sel2) != 0 {
+	res2 := planReclaim(task, tag, records, live, map[string]ReclaimEvidence{}, 4096, now, map[string]bool{}, getFiles)
+	if sel2, _ := res2["selected"].([]reclaimCandidate); len(sel2) != 0 || res2["reason"] != "合格容量不足" {
 		t.Fatalf("缺证据候选不应被选中: %+v", res2)
 	}
-	if res2["reason"] != "合格容量不足" {
-		t.Fatalf("reason=%v", res2["reason"])
+
+	// 宿主文件清单不可用（Fail-Closed）时全部拦截
+	res3 := planReclaim(task, tag, records, live, ev, 4096, now, map[string]bool{}, func(string) ([]pluginsdk.DownloaderFileItem, error) {
+		return nil, errors.New("unsupported")
+	})
+	if sel3, _ := res3["selected"].([]reclaimCandidate); len(sel3) != 0 || res3["reason"] != "合格容量不足" {
+		t.Fatalf("无文件清单时应 Fail-Closed 拦截: %+v", res3)
+	}
+
+	// 跨种子共享同一文件路径时必须拦截
+	liveShared := map[string]liveTorrent{
+		"aaaa": live["aaaa"],
+		"bbbb": live["bbbb"],
+		"cccc": {
+			Hash: "cccc", Tags: []string{"其他"}, Progress: 1, RawState: "stalledUP",
+			ContentPath: dir + "/slow.mkv", SavePath: dir, TotalSize: 4096,
+		},
+	}
+	getFilesShared := func(hash string) ([]pluginsdk.DownloaderFileItem, error) {
+		if hash == "aaaa" {
+			return []pluginsdk.DownloaderFileItem{{Index: 0, Name: "fast.mkv", Size: 4096}}, nil
+		}
+		return []pluginsdk.DownloaderFileItem{{Index: 0, Name: "slow.mkv", Size: 4096}}, nil
+	}
+	res4 := planReclaim(task, tag, records, liveShared, ev, 4096, now, map[string]bool{}, getFilesShared)
+	sel4, _ := res4["selected"].([]reclaimCandidate)
+	if len(sel4) != 1 || sel4[0].Hash != "aaaa" {
+		t.Fatalf("bbbb 与 cccc 共享文件应被拦截，仅允许选 aaaa: %+v", res4)
 	}
 }
 
 func TestProtectionReason_Rules(t *testing.T) {
 	now := int64(1_800_000_000)
-	dir := t.TempDir()
-	path := filepath.Join(dir, "a.mkv")
-	if err := os.WriteFile(path, make([]byte, 100), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	dir := "/virtual/downloads/brushflow"
+	path := dir + "/a.mkv"
 	hit := false
 	task := &TaskConfig{ID: "t1", SiteID: 1, SavePath: dir, QbCategory: "", StrictAdmission: true, ExceptSubscribe: true, Freeleech: "free", HR: "yes"}
-	rec := &TorrentRecord{TaskID: "t1", Site: 1, StrictOwned: true, HitAndRun: &hit, Size: 100, Uploaded: 1000,
-		SampleAt: now - 3600, UploadSamples: [][]int64{{now - 3600, 0}}}
-	lt := liveTorrent{Tags: []string{"刷流-x"}, Progress: 1, RawState: "stalledUP", UpSpeed: 0,
-		CompletionOn: now - 2*86400, LastActivity: now - 2*3600, Uploaded: 1000, ContentPath: path, TotalSize: 100}
+	rec := &TorrentRecord{
+		TaskID: "t1", Site: 1, StrictOwned: true, HitAndRun: &hit, Size: 100, Uploaded: 1000,
+		SampleAt: now - 3600, UploadSamples: [][]int64{{now - 3600, 0}},
+	}
+	lt := liveTorrent{
+		Tags: []string{"刷流-x"}, Progress: 1, RawState: "stalledUP", UpSpeed: 0,
+		CompletionOn: now - 2*86400, LastActivity: now - 2*3600, Uploaded: 1000, ContentPath: path, TotalSize: 100,
+	}
 	proof := &ReclaimEvidence{Duty: "released", Exclusive: true, CheckedAt: now - 5}
 	if r := protectionReason(task, "刷流-x", rec, lt, proof, now); r != "" {
 		t.Fatalf("应通过保护检查: %s", r)
@@ -173,5 +230,10 @@ func TestProtectionReason_Rules(t *testing.T) {
 	badTags.Tags = []string{"刷流-x", "其他"}
 	if r := protectionReason(task, "刷流-x", rec, badTags, proof, now); r != "共享或排除标签" {
 		t.Fatalf("多标签应被拦截: %s", r)
+	}
+	outsidePath := lt
+	outsidePath.ContentPath = "/other/path/a.mkv"
+	if r := protectionReason(task, "刷流-x", rec, outsidePath, proof, now); r == "" {
+		t.Fatal("越出任务保存目录的路径应被拦截")
 	}
 }

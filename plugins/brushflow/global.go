@@ -19,22 +19,20 @@ type globalAssoc struct {
 }
 
 type globalRow struct {
-	task          *TaskConfig
-	rec           *TorrentRecord
-	hash          string
-	downloader    string
-	size          int64
-	addedOn       int64
-	preReason     string
-	condReason    string
-	proxyDelete   bool
-	completed     bool
-	hitAndRun     bool
-	seedingTime   int64
-	associations  []globalAssoc
-	taskReasons   map[string]string
-	deleteReason  string
-	selectedIndex int
+	task         *TaskConfig
+	rec          *TorrentRecord
+	hash         string
+	downloader   string
+	size         int64
+	addedOn      int64
+	preReason    string
+	condReason   string
+	proxyDelete  bool
+	completed    bool
+	hitAndRun    bool
+	seedingTime  int64
+	associations []globalAssoc
+	deleteReason string
 }
 
 func retiredOrdinaryRecord(owner *TaskConfig, rec *TorrentRecord, current *TaskConfig, currentTag string, tags []string, siteNames map[int64]string) bool {
@@ -162,7 +160,56 @@ func (p *BrushFlowPlugin) runGlobalDynamicDeletes(ctx context.Context, report *R
 	}
 	tasks := append([]*TaskConfig(nil), p.state.Tasks...)
 
-	associations := map[string][]globalAssoc{}
+	// 第一步：刷新所有启用任务的托管记录实时状态（与 check.go 统一刷新口径），并缓存下载器快照。
+	type dlSnapParsed struct {
+		live     map[string]liveTorrent
+		liveTags map[string][]string
+	}
+	parsedSnaps := make(map[string]dlSnapParsed, len(snaps))
+	for _, t := range tasks {
+		if t == nil || !t.Enabled {
+			continue
+		}
+		snap := snapByName[t.Downloader]
+		if snap == nil || strings.TrimSpace(snap.Error) != "" {
+			p.mu.Unlock()
+			return 0, fmt.Errorf("全局动态删种获取下载器 [%s] 种子失败，本轮已中止", t.Downloader)
+		}
+		parsed, ok := parsedSnaps[t.Downloader]
+		if !ok {
+			live, liveTags, _ := buildLiveSnapshot(snap.Torrents)
+			parsed = dlSnapParsed{live: live, liveTags: liveTags}
+			parsedSnaps[t.Downloader] = parsed
+		}
+		records := p.state.Torrents[t.ID]
+		if records == nil {
+			continue
+		}
+		for hash, rec := range records {
+			if rec == nil {
+				continue
+			}
+			lt, exists := parsed.live[hash]
+			if !exists {
+				if !t.StrictAdmission && !rec.Deleted {
+					rec.Deleted = true
+					rec.DeletedTime = nowUnix
+				}
+				continue
+			}
+			if rec.Deleted {
+				if rec.AddedOn > 0 && lt.AddedOn > 0 && rec.AddedOn != lt.AddedOn {
+					continue
+				}
+				rec.Deleted = false
+				rec.DeletedTime = 0
+			}
+			refreshRecordFromLive(t, siteNames[t.SiteID], rec, lt, nowUnix)
+		}
+	}
+
+	// 第二步：构建只读、不可变的跨任务关联快照，彻底消除遍历顺序依赖。
+	rawAssociations := map[string][]globalAssoc{}
 	for _, t := range tasks {
 		if t == nil {
 			continue
@@ -172,7 +219,7 @@ func (p *BrushFlowPlugin) runGlobalDynamicDeletes(ctx context.Context, report *R
 				continue
 			}
 			key := t.Downloader + "\x00" + hash
-			associations[key] = append(associations[key], globalAssoc{taskID: t.ID, rec: rec})
+			rawAssociations[key] = append(rawAssociations[key], globalAssoc{taskID: t.ID, rec: rec})
 		}
 	}
 
@@ -184,51 +231,10 @@ func (p *BrushFlowPlugin) runGlobalDynamicDeletes(ctx context.Context, report *R
 		if t == nil || !t.Enabled {
 			continue
 		}
-		snap := snapByName[t.Downloader]
-		if snap == nil || strings.TrimSpace(snap.Error) != "" {
-			p.mu.Unlock()
-			return 0, fmt.Errorf("全局动态删种获取下载器 [%s] 种子失败，本轮已中止", t.Downloader)
-		}
-		live, liveTags, _ := buildLiveSnapshot(snap.Torrents)
+		parsed := parsedSnaps[t.Downloader]
 		records := p.state.Torrents[t.ID]
 		if records == nil {
 			continue
-		}
-
-		// 刷新托管记录状态（与 check 的刷新口径一致）。
-		for hash, rec := range records {
-			if rec == nil {
-				continue
-			}
-			lt, ok := live[hash]
-			if !ok {
-				if !t.StrictAdmission && !rec.Deleted {
-					rec.Deleted = true
-					rec.DeletedTime = nowUnix
-				}
-				continue
-			}
-			if rec.Deleted {
-				rec.Deleted = false
-				rec.DeletedTime = 0
-			}
-			if t.StrictAdmission {
-				sampleUpload(rec, lt.Uploaded, nowUnix)
-			} else {
-				rec.SampleAt = 0
-				rec.UploadSamples = nil
-			}
-			rec.Downloaded = lt.Downloaded
-			rec.Uploaded = lt.Uploaded
-			rec.Ratio = lt.Ratio
-			rec.Progress = lt.Progress
-			rec.SeedingTime = lt.SeedingTime
-			rec.LastActivity = lt.LastActivity
-			rec.State = lt.State
-			rec.Labels = append([]string(nil), lt.Tags...)
-			if rec.Size == 0 {
-				rec.Size = lt.Size
-			}
 		}
 
 		hashes := make([]string, 0, len(records))
@@ -241,7 +247,7 @@ func (p *BrushFlowPlugin) runGlobalDynamicDeletes(ctx context.Context, report *R
 			if rec == nil || rec.Deleted {
 				continue
 			}
-			lt, ok := live[hash]
+			lt, ok := parsed.live[hash]
 			if !ok {
 				continue
 			}
@@ -256,27 +262,30 @@ func (p *BrushFlowPlugin) runGlobalDynamicDeletes(ctx context.Context, report *R
 			}
 		}
 
+		tag := taskTagOf(t, siteNames[t.SiteID])
 		for _, hash := range hashes {
 			rec := records[hash]
 			if rec == nil || rec.Deleted {
 				continue
 			}
-			lt, ok := live[hash]
+			lt, ok := parsed.live[hash]
 			if !ok || tagsExcluded(lt.Tags, t.DeleteExceptTags) {
 				continue
 			}
 			key := t.Downloader + "\x00" + hash
-			tag := taskTagOf(t, siteNames[t.SiteID])
-			if assoc := associations[key]; len(assoc) > 0 {
-				kept := assoc[:0]
-				for _, a := range assoc {
-					owner := taskByID(tasks, a.taskID)
-					if owner == nil || retiredOrdinaryRecord(owner, a.rec, t, tag, liveTags[hash], siteNames) {
-						continue
-					}
-					kept = append(kept, a)
+
+			// 基于不可变 rawAssociations[key] 计算当前任务视角下的有效关联，绝不原地修改共享切片。
+			rawAssoc := rawAssociations[key]
+			activeAssocs := make([]globalAssoc, 0, len(rawAssoc))
+			for _, a := range rawAssoc {
+				owner := taskByID(tasks, a.taskID)
+				if owner == nil {
+					continue
 				}
-				associations[key] = kept
+				if owner.ID != t.ID && retiredOrdinaryRecord(owner, a.rec, t, tag, parsed.liveTags[hash], siteNames) {
+					continue
+				}
+				activeAssocs = append(activeAssocs, a)
 			}
 
 			preReason := ""
@@ -303,18 +312,19 @@ func (p *BrushFlowPlugin) runGlobalDynamicDeletes(ctx context.Context, report *R
 				size = rec.Size
 			}
 			row := &globalRow{
-				task:        t,
-				rec:         rec,
-				hash:        hash,
-				downloader:  t.Downloader,
-				size:        size,
-				addedOn:     lt.AddedOn,
-				preReason:   preReason,
-				condReason:  condReason,
-				proxyDelete: t.ProxyDelete,
-				completed:   lt.Progress >= 1,
-				hitAndRun:   !recordOrdinary(t, rec),
-				seedingTime: lt.SeedingTime,
+				task:         t,
+				rec:          rec,
+				hash:         hash,
+				downloader:   t.Downloader,
+				size:         size,
+				addedOn:      lt.AddedOn,
+				preReason:    preReason,
+				condReason:   condReason,
+				proxyDelete:  t.ProxyDelete,
+				completed:    lt.Progress >= 1,
+				hitAndRun:    !recordOrdinary(t, rec),
+				seedingTime:  derivedSeedingTime(lt.CompletionOn, nowUnix),
+				associations: activeAssocs,
 			}
 			candidateRows[key] = append(candidateRows[key], row)
 		}
@@ -328,19 +338,16 @@ func (p *BrushFlowPlugin) runGlobalDynamicDeletes(ctx context.Context, report *R
 	candidates := make([]*globalRow, 0, len(keys))
 	for _, key := range keys {
 		rows := candidateRows[key]
-		assoc := associations[key]
-		if len(assoc) != 1 || len(rows) != 1 {
+		if len(rows) != 1 || len(rows[0].associations) != 1 {
 			continue
 		}
-		cand := rows[0]
-		cand.associations = append([]globalAssoc(nil), assoc...)
-		candidates = append(candidates, cand)
+		candidates = append(candidates, rows[0])
 	}
 
 	selected, _, _ = selectGlobalDeletePlan(candidates, totalSize, minSize, maxSize)
-	// 先收集任务名/站点名，通知在解锁后发送。
+	// 使用 TaskConfig 值拷贝，避免将 p.state.Tasks 原始指针带出锁外导致并发 Data Race。
 	type notifyItem struct {
-		task     *TaskConfig
+		task     TaskConfig
 		siteName string
 		title    string
 		reason   string
@@ -349,12 +356,19 @@ func (p *BrushFlowPlugin) runGlobalDynamicDeletes(ctx context.Context, report *R
 	p.mu.Unlock()
 
 	if len(selected) == 0 {
+		p.persistStateLogged()
 		return 0, nil
 	}
 
 	deleted := 0
 	for _, entry := range selected {
 		addedOn := entry.addedOn
+		if addedOn <= 0 {
+			if report != nil {
+				report.addReason("缺少 added_on，跳过删除")
+			}
+			continue
+		}
 		ok, msg, derr := host.DeleteTorrent(ctx, pluginsdk.DeleteTorrentRequest{
 			Downloader:  entry.downloader,
 			Hash:        entry.hash,
@@ -363,6 +377,9 @@ func (p *BrushFlowPlugin) runGlobalDynamicDeletes(ctx context.Context, report *R
 		})
 		if derr != nil || !ok {
 			log.Printf("[BrushFlow] 全局动态删种删除种子失败 %s: %v %s", entry.hash, derr, msg)
+			if report != nil {
+				report.addReason("全局动态删种删除失败")
+			}
 			continue
 		}
 		p.mu.Lock()
@@ -372,22 +389,27 @@ func (p *BrushFlowPlugin) runGlobalDynamicDeletes(ctx context.Context, report *R
 			if rows == nil {
 				continue
 			}
+			title := ""
+			if a.rec != nil {
+				title = a.rec.Title
+			}
 			if rec := rows[entry.hash]; rec != nil {
 				rec.Deleted = true
 				rec.DeletedTime = nowUnix
+				if rec.Title != "" {
+					title = rec.Title
+				}
 			}
 			owner := taskByID(p.state.Tasks, a.taskID)
 			if owner == nil {
 				continue
 			}
-			title := ""
-			if a.rec != nil {
-				title = a.rec.Title
-			}
-			if rec := rows[entry.hash]; rec != nil && rec.Title != "" {
-				title = rec.Title
-			}
-			notify = append(notify, notifyItem{task: owner, siteName: siteNames[owner.SiteID], title: title, reason: entry.deleteReason})
+			notify = append(notify, notifyItem{
+				task:     *owner,
+				siteName: siteNames[owner.SiteID],
+				title:    title,
+				reason:   entry.deleteReason,
+			})
 			entryRecorded = true
 		}
 		if entryRecorded {
@@ -396,12 +418,11 @@ func (p *BrushFlowPlugin) runGlobalDynamicDeletes(ctx context.Context, report *R
 		p.mu.Unlock()
 	}
 
-	p.mu.Lock()
-	p.saveLocked()
-	p.mu.Unlock()
+	p.persistStateLogged()
 
-	for _, n := range notify {
-		p.notifyDelete(ctx, host, n.task, n.siteName, n.title, n.reason)
+	for i := range notify {
+		n := &notify[i]
+		p.notifyDelete(ctx, host, &n.task, n.siteName, n.title, n.reason)
 	}
 	return deleted, nil
 }

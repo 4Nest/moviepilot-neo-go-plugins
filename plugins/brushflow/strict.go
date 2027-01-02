@@ -6,6 +6,7 @@ import (
 	"crypto/sha1"
 	"encoding/hex"
 	"errors"
+	"math"
 	"strconv"
 	"strings"
 
@@ -133,6 +134,9 @@ func inspectTorrentBytes(data []byte) (*torrentMeta, error) {
 	sum := sha1.Sum(data[info.start:info.end])
 	meta := &torrentMeta{InfoHash: hex.EncodeToString(sum[:])}
 	if lv, ok := info.d["length"]; ok && lv.kind == 'i' {
+		if lv.i <= 0 {
+			return nil, errBencode
+		}
 		meta.TotalSize = lv.i
 		meta.FileCount = 1
 	} else if fs, ok := info.d["files"]; ok && fs.kind == 'l' {
@@ -142,7 +146,10 @@ func inspectTorrentBytes(data []byte) (*torrentMeta, error) {
 				return nil, errBencode
 			}
 			fv := f.d["length"]
-			if fv == nil || fv.kind != 'i' {
+			if fv == nil || fv.kind != 'i' || fv.i < 0 {
+				return nil, errBencode
+			}
+			if fv.i > math.MaxInt64-meta.TotalSize {
 				return nil, errBencode
 			}
 			meta.TotalSize += fv.i

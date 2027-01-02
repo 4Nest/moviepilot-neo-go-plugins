@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -145,18 +146,99 @@ func rowFloat64(row map[string]any, key string) float64 {
 	return 0
 }
 
-func rowBool(row map[string]any, key string) bool {
-	if v, ok := row[key]; ok {
-		switch t := v.(type) {
-		case bool:
-			return t
-		case string:
-			return strings.EqualFold(strings.TrimSpace(t), "true")
-		case float64:
-			return t != 0
-		}
+// sanitizeHTTPURL 严格校验 URL 仅允许 http:// 或 https:// 协议并剥离内嵌凭据，防止前端同源 XSS。
+func sanitizeHTTPURL(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
 	}
-	return false
+	u, err := url.Parse(s)
+	if err != nil {
+		return ""
+	}
+	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
+	if scheme != "http" && scheme != "https" {
+		return ""
+	}
+	if strings.TrimSpace(u.Host) == "" {
+		return ""
+	}
+	u.User = nil
+	return u.String()
+}
+
+// refreshRecordFromLive 统一刷新在管种子的下载器实时状态（check 与 global 复用同一口径）。
+func refreshRecordFromLive(task *TaskConfig, siteName string, rec *TorrentRecord, lt liveTorrent, nowUnix int64) {
+	if task == nil || rec == nil {
+		return
+	}
+	rec.Hash = lt.Hash
+	rec.TaskID = task.ID
+	rec.TaskName = task.Name
+	rec.Site = task.SiteID
+	if rec.SiteName == "" && siteName != "" {
+		rec.SiteName = siteName
+	}
+	if rec.Title == "" {
+		rec.Title = lt.Name
+	}
+	if rec.Size == 0 {
+		rec.Size = lt.Size
+	}
+	if task.StrictAdmission {
+		sampleUpload(rec, lt.Uploaded, nowUnix)
+	} else {
+		rec.SampleAt = 0
+		rec.UploadSamples = nil
+	}
+	rec.Downloaded = lt.Downloaded
+	rec.Uploaded = lt.Uploaded
+	rec.Ratio = lt.Ratio
+	rec.Progress = lt.Progress
+	rec.ActiveSeedingTime = lt.SeedingTime
+	rec.AddedOn = lt.AddedOn
+	rec.CompletionOn = lt.CompletionOn
+	rec.LastActivity = lt.LastActivity
+	rec.State = lt.State
+	rec.SeedingTime = derivedSeedingTime(lt.CompletionOn, nowUnix)
+	rec.Labels = append([]string(nil), lt.Tags...)
+	if task.SiteHRActive {
+		hit := true
+		rec.HitAndRun = &hit
+		rec.SiteHRActive = true
+	}
+}
+
+// trimRecordMap 限制归档/隔离集合容量，超出上限时按最早记录时间淘汰，防止状态文件无限膨胀。
+func trimRecordMap(m map[string]*TorrentRecord, limit int) {
+	if len(m) <= limit || limit <= 0 {
+		return
+	}
+	type item struct {
+		hash string
+		ts   int64
+	}
+	list := make([]item, 0, len(m))
+	for h, rec := range m {
+		var ts int64
+		if rec != nil {
+			ts = rec.DeletedTime
+			if ts == 0 {
+				ts = rec.Time
+			}
+		}
+		list = append(list, item{hash: h, ts: ts})
+	}
+	sort.Slice(list, func(i, j int) bool {
+		if list[i].ts != list[j].ts {
+			return list[i].ts < list[j].ts
+		}
+		return list[i].hash < list[j].hash
+	})
+	excess := len(m) - limit
+	for i := 0; i < excess; i++ {
+		delete(m, list[i].hash)
+	}
 }
 
 type liveTorrent struct {
@@ -381,9 +463,14 @@ func parseSiteTime(raw string, tzOffset float64) (time.Time, bool) {
 	if s == "" {
 		return time.Time{}, false
 	}
+	// 优先兼容标准 RFC3339 / RFC3339Nano（已自带显式时区偏移或 Z 时不再叠加 tzOffset）。
+	if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
+		return t, true
+	}
+	if t, err := time.Parse(time.RFC3339, s); err == nil {
+		return t, true
+	}
 	s = strings.ReplaceAll(s, "T", " ")
-	s = strings.TrimSuffix(s, "Z")
-	s = strings.TrimSuffix(s, "z")
 	layouts := []string{
 		"2006-01-02 15:04:05",
 		"2006-01-02 15:04",
@@ -395,14 +482,6 @@ func parseSiteTime(raw string, tzOffset float64) (time.Time, bool) {
 		}
 	}
 	return time.Time{}, false
-}
-
-func promotionExpired(freedate string, tzOffset float64, now time.Time) bool {
-	exp, ok := parseSiteTime(freedate, tzOffset)
-	if !ok {
-		return false
-	}
-	return !now.Before(exp)
 }
 
 func isInActiveRange(raw string, now time.Time) bool {

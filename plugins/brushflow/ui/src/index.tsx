@@ -269,6 +269,19 @@ function runResult(run: any): string {
   return '进行中'
 }
 
+function safeHttpUrl(raw: any): string {
+  if (typeof raw !== 'string') return ''
+  const s = raw.trim()
+  if (!s || !/^https?:\/\//i.test(s)) return ''
+  try {
+    const u = new URL(s)
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return ''
+    return u.toString()
+  } catch {
+    return ''
+  }
+}
+
 function ratioText(ratio: any): string {
   if (!ratio || !ratio.enabled) return '未启用'
   const cur = ratio.unlimited ? '无限' : ratio.current == null ? '未知' : Number(ratio.current).toFixed(2)
@@ -350,6 +363,17 @@ export default function BrushFlowPanel({ pluginId = 'BrushFlow', sdk }: PluginPa
   const [confirm, setConfirm] = useState<{ kind: 'delete' | 'clear'; id: string; name: string } | null>(null)
   const selectedIdRef = useRef('')
   selectedIdRef.current = selectedId
+  const detailReqSeqRef = useRef(0)
+  const runTimersRef = useRef<ReturnType<typeof setTimeout>[]>([])
+
+  useEffect(() => {
+    return () => {
+      for (const timer of runTimersRef.current) {
+        clearTimeout(timer)
+      }
+      runTimersRef.current = []
+    }
+  }, [])
 
   const applyStatus = (data: any, resetSettings: boolean) => {
     const d = data && typeof data === 'object' ? data : {}
@@ -388,10 +412,12 @@ export default function BrushFlowPanel({ pluginId = 'BrushFlow', sdk }: PluginPa
 
   const loadDetail = async (id: string, opts?: { silent?: boolean }) => {
     if (!id) {
+      detailReqSeqRef.current += 1
       setDetail(null)
       setDetailError('')
       return
     }
+    const seq = ++detailReqSeqRef.current
     const silent = Boolean(opts?.silent)
     if (!silent) setDetailLoading(true)
     try {
@@ -400,15 +426,17 @@ export default function BrushFlowPanel({ pluginId = 'BrushFlow', sdk }: PluginPa
         page,
         page_size: pageSize,
       })
+      if (seq !== detailReqSeqRef.current || selectedIdRef.current !== id) return
       if (res?.success === false) throw new Error(res?.message || '读取任务失败')
       setDetail(res?.data || null)
       setDetailError('')
     } catch (err: any) {
+      if (seq !== detailReqSeqRef.current || selectedIdRef.current !== id) return
       const message = err?.message || String(err)
       setDetailError(message)
       if (!silent) toast.error('读取任务失败', message)
     } finally {
-      if (!silent) setDetailLoading(false)
+      if (!silent && seq === detailReqSeqRef.current) setDetailLoading(false)
     }
   }
 
@@ -574,20 +602,23 @@ export default function BrushFlowPanel({ pluginId = 'BrushFlow', sdk }: PluginPa
     }
   }
 
+  const scheduleRunRefresh = (id: string, delayMs: number) => {
+    const timer = setTimeout(() => {
+      runTimersRef.current = runTimersRef.current.filter((t) => t !== timer)
+      void loadStatus({ silent: true, resetSettings: false })
+      if (selectedIdRef.current === id) void loadDetail(id, { silent: true })
+    }, delayMs)
+    runTimersRef.current.push(timer)
+  }
+
   const runTask = async (id: string, op: 'run' | 'check') => {
     setBusy(`${op}:${id}`)
     try {
       const res = await api.post(`${base}/tasks/${encodeURIComponent(id)}/${op}`, {})
       if (res?.success === false) throw new Error(res?.message || '提交失败')
       toast.info(op === 'run' ? '已提交刷流' : '已提交检查', '稍后将自动刷新结果')
-      setTimeout(() => {
-        void loadStatus({ silent: true, resetSettings: false })
-        if (selectedIdRef.current === id) void loadDetail(id, { silent: true })
-      }, 1500)
-      setTimeout(() => {
-        void loadStatus({ silent: true, resetSettings: false })
-        if (selectedIdRef.current === id) void loadDetail(id, { silent: true })
-      }, 5000)
+      scheduleRunRefresh(id, 1500)
+      scheduleRunRefresh(id, 5000)
     } catch (err: any) {
       toast.error('提交失败', err?.message || String(err))
     } finally {
@@ -954,6 +985,7 @@ export default function BrushFlowPanel({ pluginId = 'BrushFlow', sdk }: PluginPa
                     ) : (
                       <Badge tone="info">下载中</Badge>
                     )
+                    const safePageUrl = safeHttpUrl(r.page_url)
                     return (
                       <tr key={r.hash || index} className="border-b border-[var(--border-subtle)] last:border-b-0 hover:bg-[var(--tile-bg)] transition-colors">
                         <td className="px-4 py-3 max-w-md">
@@ -961,8 +993,8 @@ export default function BrushFlowPanel({ pluginId = 'BrushFlow', sdk }: PluginPa
                           <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--fg-muted)]">
                             {r.site_name && <span>{r.site_name}</span>}
                             {r.hit_and_run && <Badge tone="warn">H&amp;R</Badge>}
-                            {r.page_url && (
-                              <a href={r.page_url} target="_blank" rel="noreferrer" className="text-[var(--accent-text)] hover:underline">
+                            {safePageUrl && (
+                              <a href={safePageUrl} target="_blank" rel="noopener noreferrer" className="text-[var(--accent-text)] hover:underline">
                                 详情页
                               </a>
                             )}
@@ -1477,7 +1509,7 @@ export default function BrushFlowPanel({ pluginId = 'BrushFlow', sdk }: PluginPa
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 {numberField('做种时间（小时）', 'seed_time', { min: 0, step: 0.1 })}
                 {numberField('H&R 做种时间（小时）', 'hr_seed_time', { min: 0, step: 0.1 })}
-                {numberField('分享率阈值', 'seed_ratio', { min: 0, step: 0.01 })}
+                {numberField('分享率阈值', 'seed_ratio', { min: 0, step: 0.01, hint: 'H&R 种子仅在分享率阈值 ≥ 1.0 时才按分享率豁免删除' })}
                 {numberField('上传量阈值（GB）', 'seed_size', { min: 0, step: 0.1 })}
                 {numberField('下载超时（小时）', 'download_time', { min: 0, step: 0.1 })}
                 {numberField('平均上传速度低于（KB/s）', 'seed_avgspeed', { min: 0, step: 0.1, placeholder: '做种满 30 分钟后生效' })}

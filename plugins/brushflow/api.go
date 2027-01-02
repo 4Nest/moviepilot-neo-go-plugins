@@ -45,67 +45,11 @@ func (p *BrushFlowPlugin) handleAction(ctx context.Context, req *pluginsdk.Actio
 		default:
 			return pluginsdk.JSON(http.StatusMethodNotAllowed, pluginsdk.APIResponse{Success: false, Message: "method not allowed"})
 		}
-	case path == "/debug/browse":
-		if method != http.MethodGet {
-			return pluginsdk.JSON(http.StatusMethodNotAllowed, pluginsdk.APIResponse{Success: false, Message: "method not allowed"})
-		}
-		return p.handleDebugBrowse(ctx, req)
 	case strings.HasPrefix(path, "/tasks/"):
 		return p.handleTaskRoute(ctx, req, method)
 	default:
 		return pluginsdk.JSON(http.StatusNotFound, pluginsdk.APIResponse{Success: false, Message: "未知插件动作: " + path})
 	}
-}
-
-func (p *BrushFlowPlugin) handleDebugBrowse(ctx context.Context, req *pluginsdk.ActionRequest) *pluginsdk.ActionResponse {
-	host := p.hostSnapshot()
-	if host == nil {
-		return pluginsdk.Fail("宿主未连接")
-	}
-	siteID := int64(parseIntDefault(req.Query["site_id"], 0))
-	if siteID <= 0 {
-		return pluginsdk.Fail("缺少 site_id")
-	}
-	resp, err := host.BrowseSite(ctx, pluginsdk.SiteBrowseRequest{SiteID: siteID, Page: 0})
-	if err != nil {
-		return pluginsdk.Fail("站点浏览失败: " + err.Error())
-	}
-	p.mu.Lock()
-	features := make([]string, 0, len(p.features))
-	for k, v := range p.features {
-		if v {
-			features = append(features, k)
-		}
-	}
-	p.mu.Unlock()
-	sort.Strings(features)
-	limit := 5
-	items := make([]map[string]any, 0, limit)
-	for i, it := range resp.Items {
-		if i >= limit {
-			break
-		}
-		items = append(items, map[string]any{
-			"title":                it.Title,
-			"size":                 it.Size,
-			"seeders":              it.Seeders,
-			"pubdate":              it.PubDate,
-			"freedate":             it.FreeDate,
-			"downloadvolumefactor": it.DownloadVolumeFactor,
-			"uploadvolumefactor":   it.UploadVolumeFactor,
-			"hit_and_run":          it.HitAndRun,
-			"page_url":             it.PageURL,
-			"torrent_id":           it.TorrentID,
-			"has_download_ticket":  it.DownloadTicket != "",
-			"download_ticket_len":  len(it.DownloadTicket),
-		})
-	}
-	return pluginsdk.OK(map[string]any{
-		"site_id":  siteID,
-		"count":    len(resp.Items),
-		"features": features,
-		"items":    items,
-	})
 }
 
 func (p *BrushFlowPlugin) handleTaskRoute(ctx context.Context, req *pluginsdk.ActionRequest, method string) *pluginsdk.ActionResponse {
@@ -512,8 +456,8 @@ func (p *BrushFlowPlugin) handleTaskDetail(ctx context.Context, id string, query
 		selected = []*TorrentRecord{}
 	}
 	runs := append([]RunReport(nil), p.state.Runs[id]...)
-	if len(runs) > 20 {
-		runs = runs[:20]
+	if len(runs) > maxRunHistory {
+		runs = runs[:maxRunHistory]
 	}
 	if runs == nil {
 		runs = []RunReport{}
@@ -538,6 +482,7 @@ func copyRecord(rec *TorrentRecord) *TorrentRecord {
 		return nil
 	}
 	cp := *rec
+	cp.PageURL = sanitizeHTTPURL(rec.PageURL)
 	if rec.HitAndRun != nil {
 		v := *rec.HitAndRun
 		cp.HitAndRun = &v
@@ -577,8 +522,8 @@ func (p *BrushFlowPlugin) handleUpdateSettings(req *pluginsdk.ActionRequest) *pl
 			}
 		}
 	}
-	p.saveLocked()
 	p.mu.Unlock()
+	p.persistStateLogged()
 	return pluginsdk.OK(next, "全局设置已保存")
 }
 
@@ -638,8 +583,8 @@ func (p *BrushFlowPlugin) handleCreateTask(ctx context.Context, req *pluginsdk.A
 	p.state.LastBrush[task.ID] = now
 	p.state.LastCheck[task.ID] = now
 	p.state.Runtime[task.ID] = &TaskRuntime{State: "idle"}
-	p.saveLocked()
 	p.mu.Unlock()
+	p.persistStateLogged()
 	return pluginsdk.OK(map[string]any{"id": task.ID, "task": task}, "刷流任务已创建")
 }
 
@@ -685,9 +630,17 @@ func (p *BrushFlowPlugin) handleUpdateTask(ctx context.Context, id string, req *
 		return pluginsdk.Fail(err.Error())
 	}
 	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.tagOwnerLocked(task.Tag, id) != nil {
-		other := p.tagOwnerLocked(task.Tag, id)
+	if p.state == nil {
+		p.mu.Unlock()
+		return pluginsdk.Fail("插件状态未初始化")
+	}
+	// 释放锁期间可能有调度或手动触发启动该任务，重新加锁后必须复核运行状态以消除 TOCTOU。
+	if rt := p.state.Runtime[id]; rt != nil && (rt.State == "queued" || rt.State == "running") {
+		p.mu.Unlock()
+		return pluginsdk.Fail("任务正在执行，稍后再修改")
+	}
+	if other := p.tagOwnerLocked(task.Tag, id); other != nil {
+		p.mu.Unlock()
 		return pluginsdk.Fail(fmt.Sprintf("下载器标签 %q 已被任务「%s」使用，请为任务设置不同标签", task.Tag, other.Name))
 	}
 	replaced := false
@@ -699,6 +652,7 @@ func (p *BrushFlowPlugin) handleUpdateTask(ctx context.Context, id string, req *
 		}
 	}
 	if !replaced {
+		p.mu.Unlock()
 		return pluginsdk.Fail("刷流任务不存在")
 	}
 	if rows := p.state.Torrents[id]; rows != nil {
@@ -708,7 +662,8 @@ func (p *BrushFlowPlugin) handleUpdateTask(ctx context.Context, id string, req *
 			}
 		}
 	}
-	p.saveLocked()
+	p.mu.Unlock()
+	p.persistStateLogged()
 	return pluginsdk.OK(map[string]any{"id": id, "task": task}, "刷流任务已保存")
 }
 
@@ -744,11 +699,12 @@ func (p *BrushFlowPlugin) tagOwnerLocked(tag, exceptID string) *TaskConfig {
 
 func (p *BrushFlowPlugin) handleDeleteTask(id string) *pluginsdk.ActionResponse {
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	if p.state == nil {
+		p.mu.Unlock()
 		return pluginsdk.Fail("插件状态未初始化")
 	}
 	if rt := p.state.Runtime[id]; rt != nil && (rt.State == "queued" || rt.State == "running") {
+		p.mu.Unlock()
 		return pluginsdk.Fail("任务正在执行，无法删除")
 	}
 	idx := -1
@@ -759,6 +715,7 @@ func (p *BrushFlowPlugin) handleDeleteTask(id string) *pluginsdk.ActionResponse 
 		}
 	}
 	if idx < 0 {
+		p.mu.Unlock()
 		return pluginsdk.Fail("刷流任务不存在")
 	}
 	p.state.Tasks = append(p.state.Tasks[:idx], p.state.Tasks[idx+1:]...)
@@ -771,7 +728,8 @@ func (p *BrushFlowPlugin) handleDeleteTask(id string) *pluginsdk.ActionResponse 
 	delete(p.state.LastCheck, id)
 	delete(p.opLocks, id)
 	delete(p.lastCronFired, id)
-	p.saveLocked()
+	p.mu.Unlock()
+	p.persistStateLogged()
 	return pluginsdk.OK(map[string]any{"id": id}, "刷流任务已删除")
 }
 
@@ -783,21 +741,36 @@ func (p *BrushFlowPlugin) handleTaskState(id string, req *pluginsdk.ActionReques
 		return pluginsdk.Fail("缺少 enabled 参数")
 	}
 	p.mu.Lock()
-	defer p.mu.Unlock()
-	task := findTaskLocked(p.state, id)
-	if task == nil {
+	if p.state == nil {
+		p.mu.Unlock()
+		return pluginsdk.Fail("插件状态未初始化")
+	}
+	idx := -1
+	var existing *TaskConfig
+	for i, t := range p.state.Tasks {
+		if t != nil && t.ID == id {
+			idx = i
+			existing = t
+			break
+		}
+	}
+	if existing == nil {
+		p.mu.Unlock()
 		return pluginsdk.Fail("刷流任务不存在")
 	}
-	was := task.Enabled
-	task.Enabled = *payload.Enabled
-	task.UpdatedAt = time.Now().Unix()
-	if !was && task.Enabled {
-		now := time.Now().Unix()
+	now := time.Now().Unix()
+	cp := *existing
+	was := cp.Enabled
+	cp.Enabled = *payload.Enabled
+	cp.UpdatedAt = now
+	p.state.Tasks[idx] = &cp
+	if !was && cp.Enabled {
 		p.state.LastBrush[id] = now
 		p.state.LastCheck[id] = now
 	}
-	p.saveLocked()
-	return pluginsdk.OK(map[string]any{"id": id, "enabled": task.Enabled}, "任务状态已更新")
+	p.mu.Unlock()
+	p.persistStateLogged()
+	return pluginsdk.OK(map[string]any{"id": id, "enabled": cp.Enabled}, "任务状态已更新")
 }
 
 func (p *BrushFlowPlugin) handleTaskRun(ctx context.Context, id, op string, req *pluginsdk.ActionRequest) *pluginsdk.ActionResponse {
@@ -825,21 +798,24 @@ func (p *BrushFlowPlugin) handleTaskRun(ctx context.Context, id, op string, req 
 
 func (p *BrushFlowPlugin) handleTaskClear(id string) *pluginsdk.ActionResponse {
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	if p.state == nil {
+		p.mu.Unlock()
 		return pluginsdk.Fail("插件状态未初始化")
 	}
 	if findTaskLocked(p.state, id) == nil {
+		p.mu.Unlock()
 		return pluginsdk.Fail("刷流任务不存在")
 	}
 	if rt := p.state.Runtime[id]; rt != nil && (rt.State == "queued" || rt.State == "running") {
+		p.mu.Unlock()
 		return pluginsdk.Fail("任务正在执行，无法清除数据")
 	}
 	p.state.Torrents[id] = make(map[string]*TorrentRecord)
 	p.state.Unmanaged[id] = make(map[string]*TorrentRecord)
 	p.state.Archived[id] = make(map[string]*TorrentRecord)
 	p.state.Runs[id] = nil
-	p.saveLocked()
+	p.mu.Unlock()
+	p.persistStateLogged()
 	return pluginsdk.OK(map[string]any{"id": id}, "任务数据已清除")
 }
 

@@ -1198,6 +1198,7 @@
                 <div class="field">
                   <label for="f-seed_ratio">分享率阈值</label>
                   <input id="f-seed_ratio" type="number" min="0" step="0.01" placeholder="不限" />
+                  <span class="field-hint">H&amp;R 种子仅在分享率阈值 ≥ 1.0 时才按分享率豁免删除。</span>
                 </div>
                 <div class="field">
                   <label for="f-seed_size">上传量阈值（GB）</label>
@@ -1424,6 +1425,18 @@
         return String(value == null ? '' : value)
           .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
           .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+      }
+      function safeHttpUrl(raw) {
+        if (typeof raw !== 'string') return '';
+        const s = raw.trim();
+        if (!s || !/^https?:\/\//i.test(s)) return '';
+        try {
+          const u = new URL(s);
+          if (u.protocol !== 'http:' && u.protocol !== 'https:') return '';
+          return u.toString();
+        } catch (e) {
+          return '';
+        }
       }
       function stateClass(value) {
         const v = String(value == null ? '' : value);
@@ -1691,9 +1704,10 @@
             if (r.site_name) meta.push(esc(r.site_name));
             if (r.hit_and_run) meta.push('H&amp;R');
             let metaHtml = meta.join('<span class="meta-sep">·</span>');
-            if (r.page_url) {
+            const safePageUrl = safeHttpUrl(r.page_url);
+            if (safePageUrl) {
               if (metaHtml) metaHtml += '<span class="meta-sep">·</span>';
-              metaHtml += `<a href="${esc(r.page_url)}" target="_blank" rel="noreferrer">详情页</a>`;
+              metaHtml += `<a href="${esc(safePageUrl)}" target="_blank" rel="noopener noreferrer">详情页</a>`;
             }
             return `<tr>
               <td class="title-cell">

@@ -2,10 +2,7 @@ package main
 
 import (
 	"context"
-	"encoding/json"
-	"errors"
 	"log"
-	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -17,6 +14,7 @@ import (
 
 type BrushFlowPlugin struct {
 	mu      sync.Mutex
+	saveMu  sync.Mutex
 	host    *pluginsdk.HostClient
 	dataDir string
 	tempDir string
@@ -28,10 +26,9 @@ type BrushFlowPlugin struct {
 	cancel  context.CancelFunc
 	wg      sync.WaitGroup
 
-	opLocks   map[string]*sync.Mutex
-	brushMu   sync.Mutex
-	globalMu  sync.Mutex
-	tickReady bool
+	opLocks  map[string]*sync.Mutex
+	brushMu  sync.Mutex
+	globalMu sync.Mutex
 
 	aliasMu    sync.Mutex
 	aliasCache map[string]aliasCacheEntry
@@ -73,7 +70,7 @@ func (p *BrushFlowPlugin) Manifest() pluginsdk.Manifest {
 		Version:          "1.1.0",
 		Binary:           "brushflow",
 		SidebarNav: []pluginsdk.SidebarNavItem{
-			{NavKey: "brushflow", Title: "站点刷流", Icon: "brush", Section: "automation", Permission: "admin", Order: 21},
+			{NavKey: "brushflow", Title: "站点刷流", Icon: "workflow", Section: "automation", Permission: "admin", Order: 21},
 		},
 		UI: pluginsdk.UISpec{
 			Mode:          pluginsdk.RenderModeHybrid,
@@ -82,6 +79,36 @@ func (p *BrushFlowPlugin) Manifest() pluginsdk.Manifest {
 			IframeEntry:   "ui/index.html",
 			MountProtocol: pluginsdk.MountProtocolLegacyReact,
 		},
+	}
+}
+
+func (p *BrushFlowPlugin) sidebarNavLocked() []pluginsdk.SidebarNavItem {
+	if p.state == nil || !p.state.Settings.ShowSidebarNav {
+		return nil
+	}
+	m := p.Manifest()
+	return m.SidebarNav
+}
+
+// waitBackground 等待已取消的后台协程退出，支持上下文超时保护。
+func (p *BrushFlowPlugin) waitBackground(ctx context.Context) {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		p.wg.Wait()
+	}()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+	}
+	select {
+	case <-done:
+	case <-ctx.Done():
+		log.Printf("[BrushFlow] 等待后台协程退出超时: %v", ctx.Err())
 	}
 }
 
@@ -96,12 +123,22 @@ func (p *BrushFlowPlugin) Init(ctx context.Context, host *pluginsdk.HostClient, 
 
 	features := make(map[string]bool, len(req.HostFeatures))
 	for _, f := range req.HostFeatures {
-		features[strings.ToLower(strings.TrimSpace(f))] = true
+		if k := strings.ToLower(strings.TrimSpace(f)); k != "" {
+			features[k] = true
+		}
 	}
 
+	// 重入 Init 前先取消并等待旧后台 goroutine 完全退出，避免残留 ticker 或并发写状态。
 	p.mu.Lock()
 	oldCancel := p.cancel
 	p.cancel = nil
+	p.mu.Unlock()
+	if oldCancel != nil {
+		oldCancel()
+		p.waitBackground(ctx)
+	}
+
+	p.mu.Lock()
 	p.host = host
 	p.dataDir = dataDir
 	p.tempDir = strings.TrimSpace(req.TempDir)
@@ -116,12 +153,7 @@ func (p *BrushFlowPlugin) Init(ctx context.Context, host *pluginsdk.HostClient, 
 		p.lastCronFired = make(map[string]string)
 	}
 	needLoad := p.state == nil
-	state := p.state
 	p.mu.Unlock()
-
-	if oldCancel != nil {
-		oldCancel()
-	}
 
 	if needLoad {
 		st, err := loadState(dataDir)
@@ -141,7 +173,6 @@ func (p *BrushFlowPlugin) Init(ctx context.Context, host *pluginsdk.HostClient, 
 				st.LastCheck[t.ID] = now
 			}
 		}
-		state = st
 		p.mu.Lock()
 		p.state = st
 		p.mu.Unlock()
@@ -151,23 +182,21 @@ func (p *BrushFlowPlugin) Init(ctx context.Context, host *pluginsdk.HostClient, 
 	p.mu.Lock()
 	p.baseCtx = runCtx
 	p.cancel = cancel
+	if p.state != nil {
+		p.state.ensureMaps()
+	}
+	enabled := p.state != nil && p.state.Settings.Enabled
+	nav := p.sidebarNavLocked()
 	p.mu.Unlock()
 
 	p.wg.Add(1)
 	go p.tickLoop(runCtx)
 
-	enabled := true
-	if state != nil {
-		state.ensureMaps()
-		p.mu.Lock()
-		enabled = state.Settings.Enabled
-		p.mu.Unlock()
-	}
 	m := p.Manifest()
 	return &pluginsdk.InitResponse{
 		OK:         true,
 		Enabled:    enabled,
-		SidebarNav: m.SidebarNav,
+		SidebarNav: nav,
 		CronJobs:   m.CronJobs,
 	}, nil
 }
@@ -176,23 +205,22 @@ func (p *BrushFlowPlugin) Stop(ctx context.Context) error {
 	p.mu.Lock()
 	cancel := p.cancel
 	p.cancel = nil
-	state := p.state
-	dataDir := p.dataDir
 	p.mu.Unlock()
 	if cancel != nil {
 		cancel()
 	}
-	if state != nil && dataDir != "" {
-		if err := saveState(dataDir, state); err != nil {
-			log.Printf("[BrushFlow] 停止时保存状态失败: %v", err)
-		}
+	p.waitBackground(ctx)
+	if err := p.persistState(); err != nil {
+		log.Printf("[BrushFlow] 停止时保存状态失败: %v", err)
 	}
 	return nil
 }
 
 func (p *BrushFlowPlugin) RuntimeStatus(_ context.Context) (bool, []pluginsdk.SidebarNavItem, []pluginsdk.CronJobSpec) {
-	m := p.Manifest()
-	return p.isEnabled(), m.SidebarNav, nil
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	enabled := p.state != nil && p.state.Settings.Enabled
+	return enabled, p.sidebarNavLocked(), nil
 }
 
 func (p *BrushFlowPlugin) isEnabled() bool {
@@ -261,10 +289,8 @@ func (p *BrushFlowPlugin) tick(ctx context.Context) {
 
 		checkDue := false
 		lastCheck := p.state.LastCheck[task.ID]
-		if task.DelNoFree {
-			if expiry, ok := p.nextPromotionExpiryLocked(task, now); ok && !now.Before(expiry) && lastCheck < expiry.Unix() {
-				checkDue = true
-			}
+		if task.DelNoFree && p.hasExpiredPromotionDueLocked(task, now, lastCheck) {
+			checkDue = true
 		}
 		if !checkDue && (lastCheck == 0 || now.Unix()-lastCheck >= int64(task.CheckInterval)*60) {
 			checkDue = true
@@ -282,28 +308,24 @@ func (p *BrushFlowPlugin) tick(ctx context.Context) {
 	}
 }
 
-// nextPromotionExpiryLocked 返回任务中下一项未完成下载的促销截止时间（需持有 p.mu）。
-func (p *BrushFlowPlugin) nextPromotionExpiryLocked(task *TaskConfig, now time.Time) (time.Time, bool) {
-	if !task.DelNoFree || task.Freeleech == "" {
-		return time.Time{}, false
+// hasExpiredPromotionDueLocked 判断是否存在促销已到期且上次检查早于到期时刻的未完成种子（需持有 p.mu）。
+func (p *BrushFlowPlugin) hasExpiredPromotionDueLocked(task *TaskConfig, now time.Time, lastCheck int64) bool {
+	if task == nil || !task.DelNoFree || task.Freeleech == "" || p.state == nil {
+		return false
 	}
-	var earliest time.Time
 	for _, rec := range p.state.Torrents[task.ID] {
 		if rec == nil || rec.Deleted || rec.Freedate == "" || recordComplete(rec) {
 			continue
 		}
 		exp, ok := parseSiteTime(rec.Freedate, task.TimezoneOffset)
-		if !ok || !exp.After(now) {
+		if !ok {
 			continue
 		}
-		if earliest.IsZero() || exp.Before(earliest) {
-			earliest = exp
+		if !exp.After(now) && lastCheck < exp.Unix() {
+			return true
 		}
 	}
-	if earliest.IsZero() {
-		return time.Time{}, false
-	}
-	return earliest, true
+	return false
 }
 
 func (p *BrushFlowPlugin) taskSnapshot(id string) (*TaskConfig, bool) {
@@ -332,11 +354,28 @@ func findTaskLocked(st *State, id string) *TaskConfig {
 	return nil
 }
 
-func (p *BrushFlowPlugin) saveLocked() {
+// persistState 以严格锁顺序（saveMu -> mu 内存序列化 -> 释放 mu -> 原子写盘）安全持久化状态，
+// 既保证绝不并发遍历共享 map，也避免在全局锁 p.mu 内执行阻塞磁盘 I/O。
+func (p *BrushFlowPlugin) persistState() error {
+	p.saveMu.Lock()
+	defer p.saveMu.Unlock()
+
+	p.mu.Lock()
 	if p.state == nil || p.dataDir == "" {
-		return
+		p.mu.Unlock()
+		return nil
 	}
-	if err := saveState(p.dataDir, p.state); err != nil {
+	dataDir := p.dataDir
+	raw, err := marshalState(p.state)
+	p.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	return writeStateAtomic(dataDir, raw)
+}
+
+func (p *BrushFlowPlugin) persistStateLogged() {
+	if err := p.persistState(); err != nil {
 		log.Printf("[BrushFlow] 保存状态失败: %v", err)
 	}
 }
@@ -344,17 +383,4 @@ func (p *BrushFlowPlugin) saveLocked() {
 // HandleAction 由 api.go 中的分发器实现。
 func (p *BrushFlowPlugin) HandleAction(ctx context.Context, req *pluginsdk.ActionRequest) *pluginsdk.ActionResponse {
 	return p.handleAction(ctx, req)
-}
-
-func writeError(w http.ResponseWriter, status int, msg string) {
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(pluginsdk.APIResponse{Success: false, Message: msg})
-}
-
-func decodeTaskBody(req *pluginsdk.ActionRequest) ([]byte, error) {
-	if req == nil || len(req.Body) == 0 {
-		return nil, errors.New("请求体不能为空")
-	}
-	return req.Body, nil
 }

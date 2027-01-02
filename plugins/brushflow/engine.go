@@ -45,6 +45,31 @@ func (p *BrushFlowPlugin) hostSupports(feature string) bool {
 	return p.features[strings.ToLower(strings.TrimSpace(feature))]
 }
 
+// hasHostFeature 结合 Init 宣告与宿主能力探测接口，安全判断宿主是否支持某特性并缓存探测结果。
+func (p *BrushFlowPlugin) hasHostFeature(ctx context.Context, host *pluginsdk.HostClient, feature string) bool {
+	key := strings.ToLower(strings.TrimSpace(feature))
+	if key == "" {
+		return true
+	}
+	p.mu.Lock()
+	if supported, known := p.features[key]; known {
+		p.mu.Unlock()
+		return supported
+	}
+	p.mu.Unlock()
+	if host == nil {
+		return false
+	}
+	supported := host.HasHostFeature(ctx, feature)
+	p.mu.Lock()
+	if p.features == nil {
+		p.features = make(map[string]bool)
+	}
+	p.features[key] = supported
+	p.mu.Unlock()
+	return supported
+}
+
 func (p *BrushFlowPlugin) operationContext() (context.Context, context.CancelFunc) {
 	p.mu.Lock()
 	base := p.baseCtx
@@ -169,13 +194,17 @@ func (p *BrushFlowPlugin) executeTaskOperation(taskID, op string, lock *sync.Mut
 	}
 	report.finish(time.Now())
 
+	shouldSave := false
 	p.mu.Lock()
 	if findTaskLocked(p.state, taskID) != nil {
 		p.appendRunLocked(taskID, report)
 		p.state.Runtime[taskID] = &TaskRuntime{State: "idle", LastError: report.Error}
-		p.saveLocked()
+		shouldSave = true
 	}
 	p.mu.Unlock()
+	if shouldSave {
+		p.persistStateLogged()
+	}
 	return report, err
 }
 
@@ -278,7 +307,7 @@ func (p *BrushFlowPlugin) doBrush(ctx context.Context, task *TaskConfig, report 
 		report.Result = "downloader_unavailable"
 		return errors.New("宿主未连接")
 	}
-	if !p.hostSupports(pluginsdk.HostFeatureSiteBrowse) {
+	if !p.hasHostFeature(ctx, host, pluginsdk.HostFeatureSiteBrowse) {
 		report.Result = "browse_failed"
 		return errors.New("宿主版本不支持站点浏览能力 site.browse.v1，请升级核心")
 	}
@@ -350,7 +379,7 @@ func (p *BrushFlowPlugin) doBrush(ctx context.Context, task *TaskConfig, report 
 			return nil
 		}
 	}
-	if ok, reason := evaluateGlobalAndTaskLimits(task, settings, snapshots, taskDownloading, globalDownloading, seedingSize, globalSeedingSize, true); !ok {
+	if ok, reason := evaluateGlobalAndTaskLimits(task, settings, snapshots, snap, taskDownloading, globalDownloading, seedingSize, globalSeedingSize, true); !ok {
 		report.Result = "precondition_blocked"
 		report.addReason(reason)
 		return nil
@@ -407,7 +436,44 @@ func (p *BrushFlowPlugin) doBrush(ctx context.Context, task *TaskConfig, report 
 	includeRe, _ := compileCaseInsensitive(task.Include)
 	excludeRe, _ := compileCaseInsensitive(task.Exclude)
 
+	// 跨任务加种临界区使用 brushMu 串行化，并在锁内重新核对最新全局并发/磁盘/带宽上限，
+	// 彻底防止多任务并发加种突破 GlobalMaxDlCount / GlobalDiskSize。
+	p.brushMu.Lock()
+	defer p.brushMu.Unlock()
+
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	snapshots, err = host.ListDownloaders(ctx)
+	if err != nil {
+		report.Result = "downloader_unavailable"
+		return fmt.Errorf("获取下载器列表失败: %w", err)
+	}
+	snap = findSnapshot(snapshots, task.Downloader)
+	if snap == nil {
+		report.Result = "downloader_unavailable"
+		return fmt.Errorf("下载器 %s 不存在", task.Downloader)
+	}
+	knownTags = p.knownBrushTags()
+	taskDownloading = countDownloading(snap, func(tags []string) bool { return containsTag(tags, taskTag) })
+	globalDownloading = countGlobalDownloading(snapshots, knownTags)
+	settings = p.settingsSnapshot()
+	seedingSize, globalSeedingSize = p.seedingSizes(task.ID)
+	if !task.StrictAdmission {
+		if ok, reason := evaluateGlobalAndTaskLimits(task, settings, snapshots, snap, taskDownloading, globalDownloading, seedingSize, globalSeedingSize, true); !ok {
+			report.Result = "precondition_blocked"
+			report.addReason(reason)
+			return nil
+		}
+	}
+
+	supportsTicket := p.hasHostFeature(ctx, host, pluginsdk.HostFeatureSiteBrowseTicket)
+	supportsSkipSystemTags := p.hasHostFeature(ctx, host, pluginsdk.HostFeatureDownloaderAddSkipSystemTags)
+
 	for _, item := range items {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		// 候选循环内只复查并发限制，带宽/容量在开始前已检查。
 		// 严格准入任务改为每次执行全量快照清点（与 v3 __evaluate_pre_conditions_for_brush 一致）。
 		if task.StrictAdmission {
@@ -431,7 +497,7 @@ func (p *BrushFlowPlugin) doBrush(ctx context.Context, task *TaskConfig, report 
 			report.addReason(reason)
 			continue
 		}
-		useTicket := item.DownloadTicket != "" && p.hostSupports(pluginsdk.HostFeatureSiteBrowseTicket)
+		useTicket := item.DownloadTicket != "" && supportsTicket
 		if item.TorrentID == "" && !useTicket {
 			report.addReason("缺少种子下载标识")
 			continue
@@ -510,7 +576,7 @@ func (p *BrushFlowPlugin) doBrush(ctx context.Context, task *TaskConfig, report 
 		if task.DlSpeed != nil {
 			dlLimit = int64(*task.DlSpeed * 1024)
 		}
-		addResp, usedSkipSystemTags, aerr := addTorrentCompat(ctx, host, pluginsdk.AddTorrentRequest{
+		addResp, aerr := host.AddTorrent(ctx, pluginsdk.AddTorrentRequest{
 			Downloader:         task.Downloader,
 			TorrentBase64:      base64.StdEncoding.EncodeToString(torrentResp.Data),
 			SavePath:           task.SavePath,
@@ -518,7 +584,8 @@ func (p *BrushFlowPlugin) doBrush(ctx context.Context, task *TaskConfig, report 
 			Category:           task.QbCategory,
 			UploadLimitBytes:   upLimit,
 			DownloadLimitBytes: dlLimit,
-		}, true, p.hostSupports(hostFeatureDownloaderAddSkipSystem))
+			SkipSystemTags:     supportsSkipSystemTags,
+		})
 		if aerr != nil {
 			log.Printf("[BrushFlow] 添加种子失败 %s: %v", item.Title, aerr)
 			report.addReason("下载器添加失败")
@@ -528,7 +595,8 @@ func (p *BrushFlowPlugin) doBrush(ctx context.Context, task *TaskConfig, report 
 			}
 			continue
 		}
-		if addResp == nil || !addResp.Success || strings.TrimSpace(addResp.Hash) == "" {
+		// 严格拦截 AlreadyExists：下载器中已存在的种子（可能为人工或订阅种子）绝不覆写标签、绝不纳管、绝不删文件。
+		if addResp == nil || !addResp.Success || addResp.AlreadyExists || strings.TrimSpace(addResp.Hash) == "" {
 			reason := "下载器添加失败"
 			if addResp != nil && addResp.AlreadyExists {
 				reason = "下载器已存在该种子"
@@ -542,8 +610,8 @@ func (p *BrushFlowPlugin) doBrush(ctx context.Context, task *TaskConfig, report 
 		}
 		// 刷流种子只由刷流插件自己管理，不能附带宿主系统必需标签（TORRENT_TAG），
 		// 否则会被自动整理（秒传/刮削/入库）、死种巡检等任务接管。
-		// 宿主支持 skip_system_tags 时已在加种请求中跳过；旧宿主则在加种后立即覆盖标签。
-		if !usedSkipSystemTags {
+		// 宿主支持 skip_system_tags 时已在加种请求中跳过；仅对旧宿主且确认新添加的种子覆盖标签。
+		if !supportsSkipSystemTags {
 			tagResp, serr := host.SetTorrentTags(ctx, pluginsdk.SetTorrentTagsRequest{
 				Downloader: task.Downloader,
 				Hashes:     []string{addResp.Hash},
@@ -579,7 +647,7 @@ func (p *BrushFlowPlugin) doBrush(ctx context.Context, task *TaskConfig, report 
 			Description:          item.Description,
 			Size:                 item.Size,
 			Pubdate:              item.PubDate,
-			PageURL:              item.PageURL,
+			PageURL:              sanitizeHTTPURL(item.PageURL),
 			Freedate:             item.FreeDate,
 			TorrentID:            item.TorrentID,
 			DownloadVolumeFactor: item.DownloadVolumeFactor,
@@ -603,8 +671,8 @@ func (p *BrushFlowPlugin) doBrush(ctx context.Context, task *TaskConfig, report 
 			continue
 		}
 		p.state.Torrents[task.ID][hash] = rec
-		p.saveLocked()
 		p.mu.Unlock()
+		p.persistStateLogged()
 
 		taskDownloading++
 		globalDownloading++
@@ -751,7 +819,7 @@ func evaluateConcurrencyLimits(task *TaskConfig, settings *Settings, taskDownloa
 	return true, ""
 }
 
-func evaluateGlobalAndTaskLimits(task *TaskConfig, settings *Settings, snapshots []pluginsdk.DownloaderSnapshot, taskDownloading, globalDownloading int, seedingSize, globalSeedingSize int64, includeNetwork bool) (bool, string) {
+func evaluateGlobalAndTaskLimits(task *TaskConfig, settings *Settings, snapshots []pluginsdk.DownloaderSnapshot, taskSnap *pluginsdk.DownloaderSnapshot, taskDownloading, globalDownloading int, seedingSize, globalSeedingSize int64, includeNetwork bool) (bool, string) {
 	if !task.StrictAdmission {
 		if ok, reason := evaluateConcurrencyLimits(task, settings, taskDownloading, globalDownloading); !ok {
 			return false, reason
@@ -763,22 +831,27 @@ func evaluateGlobalAndTaskLimits(task *TaskConfig, settings *Settings, snapshots
 	if ok, reason := evaluateSizeCondition(task, settings, seedingSize, 0, globalSeedingSize); !ok {
 		return false, reason
 	}
-	var upSpeed, downSpeed float64
+	var totalUpSpeed, totalDownSpeed float64
 	for i := range snapshots {
-		upSpeed += snapshots[i].UploadSpeed
-		downSpeed += snapshots[i].DownloadSpeed
+		totalUpSpeed += snapshots[i].UploadSpeed
+		totalDownSpeed += snapshots[i].DownloadSpeed
 	}
-	if settings != nil && settings.GlobalMaxUpSpeed != nil && upSpeed >= *settings.GlobalMaxUpSpeed*1024 {
+	if settings != nil && settings.GlobalMaxUpSpeed != nil && totalUpSpeed >= *settings.GlobalMaxUpSpeed*1024 {
 		return false, fmt.Sprintf("全局总上传带宽达到上限 %v KB/s", *settings.GlobalMaxUpSpeed)
 	}
-	if settings != nil && settings.GlobalMaxDlSpeed != nil && downSpeed >= *settings.GlobalMaxDlSpeed*1024 {
+	if settings != nil && settings.GlobalMaxDlSpeed != nil && totalDownSpeed >= *settings.GlobalMaxDlSpeed*1024 {
 		return false, fmt.Sprintf("全局总下载带宽达到上限 %v KB/s", *settings.GlobalMaxDlSpeed)
 	}
-	if task.MaxUpSpeed != nil && upSpeed >= *task.MaxUpSpeed*1024 {
-		return false, fmt.Sprintf("总上传带宽达到上限 %v KB/s", *task.MaxUpSpeed)
+	var taskUpSpeed, taskDownSpeed float64
+	if taskSnap != nil {
+		taskUpSpeed = taskSnap.UploadSpeed
+		taskDownSpeed = taskSnap.DownloadSpeed
 	}
-	if task.MaxDlSpeed != nil && downSpeed >= *task.MaxDlSpeed*1024 {
-		return false, fmt.Sprintf("总下载带宽达到上限 %v KB/s", *task.MaxDlSpeed)
+	if task.MaxUpSpeed != nil && taskUpSpeed >= *task.MaxUpSpeed*1024 {
+		return false, fmt.Sprintf("任务下载器上传带宽达到上限 %v KB/s", *task.MaxUpSpeed)
+	}
+	if task.MaxDlSpeed != nil && taskDownSpeed >= *task.MaxDlSpeed*1024 {
+		return false, fmt.Sprintf("任务下载器下载带宽达到上限 %v KB/s", *task.MaxDlSpeed)
 	}
 	return true, ""
 }
@@ -791,6 +864,7 @@ func (p *BrushFlowPlugin) evaluateBrushCandidate(task *TaskConfig, siteName, tas
 	}
 
 	// 同任务重复（包含历史已删除记录，避免删后又被立即重新加种）。
+	safeItemURL := sanitizeHTTPURL(item.PageURL)
 	for _, rec := range p.state.Torrents[task.ID] {
 		if rec == nil {
 			continue
@@ -798,7 +872,7 @@ func (p *BrushFlowPlugin) evaluateBrushCandidate(task *TaskConfig, siteName, tas
 		if rec.Title != "" && rec.Title == item.Title && (rec.SiteName == "" || rec.SiteName == siteName) {
 			return false, "重复种子"
 		}
-		if rec.PageURL != "" && rec.PageURL == item.PageURL && (rec.SiteName == "" || rec.SiteName == siteName) {
+		if rec.PageURL != "" && safeItemURL != "" && rec.PageURL == safeItemURL && (rec.SiteName == "" || rec.SiteName == siteName) {
 			return false, "重复种子"
 		}
 	}
@@ -1010,8 +1084,13 @@ func (p *BrushFlowPlugin) subscribeTitles(ctx context.Context, host *pluginsdk.H
 				ttl = time.Hour
 			}
 			cacheMu.Lock()
+			nowTs := time.Now()
 			p.aliasMu.Lock()
-			p.aliasCache[j.key] = aliasCacheEntry{expiresAt: time.Now().Add(ttl), titles: titles, Resolved: resolved}
+			if p.aliasCache == nil {
+				p.aliasCache = make(map[string]aliasCacheEntry)
+			}
+			p.aliasCache[j.key] = aliasCacheEntry{expiresAt: nowTs.Add(ttl), titles: titles, Resolved: resolved}
+			p.trimAliasCacheLocked(nowTs)
 			p.aliasMu.Unlock()
 			cacheMu.Unlock()
 			if strict && !resolved {
@@ -1080,4 +1159,37 @@ func firstNonEmpty(values ...string) string {
 		}
 	}
 	return ""
+}
+
+// trimAliasCacheLocked 清理过期或超出容量上限的 TMDB 别名缓存条目（需持有 p.aliasMu）。
+func (p *BrushFlowPlugin) trimAliasCacheLocked(now time.Time) {
+	if len(p.aliasCache) <= maxAliasCacheEntries {
+		return
+	}
+	for k, ent := range p.aliasCache {
+		if !now.Before(ent.expiresAt) {
+			delete(p.aliasCache, k)
+		}
+	}
+	if len(p.aliasCache) <= maxAliasCacheEntries {
+		return
+	}
+	type item struct {
+		key string
+		exp time.Time
+	}
+	list := make([]item, 0, len(p.aliasCache))
+	for k, ent := range p.aliasCache {
+		list = append(list, item{key: k, exp: ent.expiresAt})
+	}
+	sort.Slice(list, func(i, j int) bool {
+		if !list[i].exp.Equal(list[j].exp) {
+			return list[i].exp.Before(list[j].exp)
+		}
+		return list[i].key < list[j].key
+	})
+	excess := len(p.aliasCache) - maxAliasCacheEntries
+	for i := 0; i < excess; i++ {
+		delete(p.aliasCache, list[i].key)
+	}
 }

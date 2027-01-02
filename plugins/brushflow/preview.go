@@ -7,16 +7,16 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
-	"path/filepath"
+	"path"
 	"sort"
 	"strings"
-	"syscall"
 	"time"
 	"unicode/utf8"
 
 	"github.com/4Nest/moviepilot-neo-go/pkg/pluginsdk"
 )
+
+const sandboxInodeNotice = "沙箱模式无宿主机 inode/硬链接计数证据，仅基于宿主下载器桥接文件清单与外部独占凭证预演"
 
 // ---------- 上传计数采样（容量预演速率基线） ----------
 
@@ -119,7 +119,13 @@ func parseReclaimPreview(body []byte) (*ReclaimPreview, error) {
 }
 
 func reclaimBlocked(reason string) map[string]any {
-	return map[string]any{"selected": []any{}, "freed": 0, "reason": reason}
+	return map[string]any{
+		"selected":       []any{},
+		"freed":          0,
+		"reason":         reason,
+		"inode_verified": false,
+		"sandbox_notice": sandboxInodeNotice,
+	}
 }
 
 // ---------- 候选条件（预演用，语义对齐 v3 __evaluate_conditions_for_brush / _strict_candidate） ----------
@@ -249,35 +255,79 @@ func (p *BrushFlowPlugin) evaluatePreviewCandidate(task *TaskConfig, siteName st
 	return true, ""
 }
 
-// ---------- 路径独占与硬链接核对（对齐 v3 preview.py） ----------
+// ---------- 纯受控桥接路径独占核对（零 syscall / 零宿主机读盘，全平台兼容） ----------
 
 var errReclaimProof = errors.New("路径或证据无法核对")
 
-func isWithin(base, target string) bool {
-	rel, err := filepath.Rel(base, target)
-	if err != nil {
+// normalizeBridgePath 将宿主下载器返回的路径字符串规范化为 POSIX 风格绝对路径（不访问本地磁盘）。
+// 同时支持 POSIX 绝对路径（/downloads/...）与 Windows 盘符路径（C:\downloads\... -> /c:/downloads/...）。
+func normalizeBridgePath(raw string) (string, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" || strings.ContainsRune(s, '\x00') {
+		return "", false
+	}
+	s = strings.ReplaceAll(s, "\\", "/")
+	if len(s) >= 3 && ((s[0] >= 'A' && s[0] <= 'Z') || (s[0] >= 'a' && s[0] <= 'z')) && s[1] == ':' && s[2] == '/' {
+		drive := strings.ToLower(s[:2])
+		rest := path.Clean("/" + s[2:])
+		return "/" + drive + rest, true
+	}
+	if !strings.HasPrefix(s, "/") {
+		return "", false
+	}
+	cleaned := path.Clean(s)
+	if cleaned == "." || cleaned == "" {
+		return "", false
+	}
+	return cleaned, true
+}
+
+func isWithinBridgePath(base, target string) bool {
+	if base == "" || target == "" {
 		return false
 	}
-	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+	if target == base {
+		return true
+	}
+	if base == "/" {
+		return strings.HasPrefix(target, "/")
+	}
+	return strings.HasPrefix(target, base+"/")
 }
 
 func safeRelativeName(name string) bool {
-	if name == "" || filepath.IsAbs(name) {
+	s := strings.TrimSpace(name)
+	if s == "" || strings.ContainsRune(s, '\x00') {
 		return false
 	}
-	for _, part := range strings.Split(filepath.ToSlash(name), "/") {
-		if part == ".." {
+	slash := strings.ReplaceAll(s, "\\", "/")
+	if strings.HasPrefix(slash, "/") {
+		return false
+	}
+	if len(slash) >= 2 && ((slash[0] >= 'A' && slash[0] <= 'Z') || (slash[0] >= 'a' && slash[0] <= 'z')) && slash[1] == ':' {
+		return false
+	}
+	for _, part := range strings.Split(slash, "/") {
+		if part == "" || part == "." || part == ".." {
 			return false
 		}
 	}
 	return true
 }
 
-// sharedCandidates 返回因文件路径共享、硬链接或无法核对而被排除的候选集合。
-// 任一下载器异常/清单缺失，按「全部候选无法证明独占」处理。
+func bridgeParentDir(p string) string {
+	parent := path.Dir(p)
+	if parent == p || parent == "." {
+		return p
+	}
+	return parent
+}
+
+// sharedCandidates 完全基于宿主下载器桥接快照与 downloader.files.v1 文件清单进行交叉重叠比对，
+// 不访问宿主机文件系统、不依赖 syscall；任一下载器路径或文件清单缺失时按 Fail-Closed 全部拦截。
 func sharedCandidates(
 	live map[string]liveTorrent,
-	getFiles func(hash string) ([]downloaderFileItem, error),
+	getFiles func(hash string) ([]pluginsdk.DownloaderFileItem, error),
 	candidates map[string]*TorrentRecord,
 ) map[string]bool {
 	blocked := map[string]bool{}
@@ -287,6 +337,10 @@ func sharedCandidates(
 			out[k] = true
 		}
 		return out
+	}
+
+	if getFiles == nil {
+		return allBlocked()
 	}
 
 	roots := make(map[string]string, len(live))
@@ -299,28 +353,25 @@ func sharedCandidates(
 
 	for _, key := range keys {
 		item := live[key]
-		if !filepath.IsAbs(item.ContentPath) {
+		resolved, ok := normalizeBridgePath(item.ContentPath)
+		if !ok {
 			return allBlocked()
 		}
-		resolved, err := filepath.EvalSymlinks(item.ContentPath)
-		if err != nil {
-			return allBlocked()
-		}
-		resolved = filepath.Clean(resolved)
 		roots[key] = resolved
-		if owner, ok := owners[resolved]; ok {
+		if owner, exists := owners[resolved]; exists {
 			blocked[key] = true
 			blocked[owner] = true
 		}
 		owners[resolved] = key
 	}
+
 	checkPath := func(key, target string) {
 		for cur := target; ; {
-			if owner, ok := owners[cur]; ok && owner != key {
+			if owner, exists := owners[cur]; exists && owner != key {
 				blocked[key] = true
 				blocked[owner] = true
 			}
-			parent := filepath.Dir(cur)
+			parent := bridgeParentDir(cur)
 			if parent == cur {
 				break
 			}
@@ -328,123 +379,59 @@ func sharedCandidates(
 		}
 	}
 
+	fileOwners := make(map[string]string)
 	for _, key := range keys {
 		root := roots[key]
 		checkPath(key, root)
-		st, err := os.Stat(root)
-		if err != nil {
-			return allBlocked()
-		}
-		if !st.IsDir() {
-			continue
-		}
-		if getFiles == nil {
-			return allBlocked()
-		}
+
 		item := live[key]
-		if !filepath.IsAbs(item.SavePath) {
+		base, ok := normalizeBridgePath(item.SavePath)
+		if !ok {
 			return allBlocked()
 		}
 		files, err := getFiles(key)
-		if err != nil {
+		if err != nil || len(files) == 0 {
 			return allBlocked()
 		}
-		base := filepath.Clean(item.SavePath)
-		children := map[string]map[string]bool{}
+
 		seenPaths := map[string]bool{}
 		var total int64
 		for _, f := range files {
 			if f.Size < 0 || !safeRelativeName(f.Name) {
 				return allBlocked()
 			}
-			p := filepath.Join(base, filepath.FromSlash(f.Name))
-			if p == root || !isWithin(root, p) || seenPaths[p] {
+			rel := strings.ReplaceAll(strings.TrimSpace(f.Name), "\\", "/")
+			joined := path.Clean(base + "/" + rel)
+			if !isWithinBridgePath(base, joined) || !isWithinBridgePath(root, joined) || seenPaths[joined] {
 				return allBlocked()
 			}
-			seenPaths[p] = true
-			target, err := filepath.EvalSymlinks(p)
-			if err != nil {
-				return allBlocked()
+			seenPaths[joined] = true
+			checkPath(key, joined)
+			if owner, exists := fileOwners[joined]; exists && owner != key {
+				blocked[key] = true
+				blocked[owner] = true
 			}
-			target = filepath.Clean(target)
-			tstat, err := os.Stat(target)
-			if err != nil || !tstat.Mode().IsRegular() {
-				return allBlocked()
-			}
-			checkPath(key, target)
-			if _, isCand := candidates[key]; isCand && !blocked[key] {
-				pstat, _ := os.Stat(p)
-				if target != p || pstat == nil || !pstat.Mode().IsRegular() || pstat.Size() != f.Size {
-					blocked[key] = true
-				} else if linkCount(pstat) != 1 {
-					blocked[key] = true
-				}
-			}
-			for cur := p; cur != root; {
-				parent := filepath.Dir(cur)
-				if children[parent] == nil {
-					children[parent] = map[string]bool{}
-				}
-				children[parent][cur] = true
-				if parent == cur || !isWithin(root, parent) {
-					break
-				}
-				cur = parent
-			}
+			fileOwners[joined] = key
 			total += f.Size
 		}
 		if item.TotalSize <= 0 || total != item.TotalSize {
 			return allBlocked()
 		}
-		if _, isCand := candidates[key]; isCand && !blocked[key] {
-			for folder, expected := range children {
-				entries, rerr := os.ReadDir(folder)
-				if rerr != nil {
-					return allBlocked()
-				}
-				if len(entries) != len(expected) {
-					blocked[key] = true
-					break
-				}
-				for _, e := range entries {
-					if !expected[filepath.Join(folder, e.Name())] {
-						blocked[key] = true
-						break
-					}
-				}
-				if blocked[key] {
-					break
-				}
-			}
-		}
 	}
 	return blocked
 }
 
-func unlinkedFile(root, content string, expected int64) bool {
-	if root == "" || content == "" {
+// isBridgeContentWithinSavePath 仅基于规范化字符串检查内容路径位于任务保存路径下，不触碰宿主机磁盘。
+func isBridgeContentWithinSavePath(root, content string) bool {
+	base, ok1 := normalizeBridgePath(root)
+	target, ok2 := normalizeBridgePath(content)
+	if !ok1 || !ok2 {
 		return false
 	}
-	base := filepath.Clean(root)
-	path := filepath.Clean(content)
-	if !filepath.IsAbs(base) || !isWithin(base, path) || path == base || !filepath.IsAbs(path) {
-		return false
-	}
-	resolved, err := filepath.EvalSymlinks(path)
-	if err != nil || filepath.Clean(resolved) != path {
-		return false
-	}
-	st, err := os.Stat(path)
-	if err != nil {
-		return false
-	}
-	if st.IsDir() {
-		return true
-	}
-	return st.Mode().IsRegular() && linkCount(st) == 1 && st.Size() == expected
+	return target != base && isWithinBridgePath(base, target)
 }
 
-// protectionReason 返回不能进入容量预演汰换计划的原因；缺证据即保留。
+// protectionReason 返回不能进入容量预演汰换计划的原因；缺证据即保留（Fail-Closed）。
 func protectionReason(task *TaskConfig, taskTag string, rec *TorrentRecord, lt liveTorrent, proof *ReclaimEvidence, now int64) string {
 	if proof == nil || !proof.Exclusive || now-proof.CheckedAt < 0 || now-proof.CheckedAt > 300 {
 		return "缺少近期独占与考核证据"
@@ -483,8 +470,11 @@ func protectionReason(task *TaskConfig, taskTag string, rec *TorrentRecord, lt l
 	if count < 0 || count > rec.Uploaded || rec.Uploaded > lt.Uploaded {
 		return "上传计数不可比"
 	}
-	if !unlinkedFile(task.SavePath, lt.ContentPath, rec.Size) {
-		return "文件共享、链接或路径无法核对"
+	if lt.TotalSize <= 0 || lt.TotalSize != rec.Size {
+		return "下载器体积与托管记录不一致"
+	}
+	if !isBridgeContentWithinSavePath(task.SavePath, lt.ContentPath) {
+		return "文件路径不在任务保存目录下或无法核对"
 	}
 	return ""
 }
@@ -504,13 +494,15 @@ func planReclaim(
 	deficit int64,
 	now int64,
 	protected map[string]bool,
-	getFiles func(hash string) ([]downloaderFileItem, error),
+	getFiles func(hash string) ([]pluginsdk.DownloaderFileItem, error),
 ) map[string]any {
 	result := map[string]any{
-		"deficit":   deficit,
-		"selected":  []reclaimCandidate{},
-		"protected": map[string]string{},
-		"freed":     int64(0),
+		"deficit":        deficit,
+		"selected":       []reclaimCandidate{},
+		"protected":      map[string]string{},
+		"freed":          int64(0),
+		"inode_verified": false,
+		"sandbox_notice": sandboxInodeNotice,
 	}
 	if deficit <= 0 {
 		result["reason"] = "容量充足"
@@ -554,7 +546,7 @@ func planReclaim(
 			continue
 		}
 		if shared[key] {
-			protectedOut[key] = "文件路径共享或未知"
+			protectedOut[key] = "文件路径共享或桥接清单无法核对"
 			continue
 		}
 		lt := live[key]
@@ -696,18 +688,13 @@ func (p *BrushFlowPlugin) previewReclaim(ctx context.Context, host *pluginsdk.Ho
 	if !pl.SubscriptionExcluded {
 		return reclaimBlocked("未排除订阅")
 	}
-	subs, err := host.ListSubscribes(ctx, "")
+	// 复用严格模式订阅标题/关键词/TMDB别名集合：命中订阅内容时拦截，未命中（含无活跃订阅）时放行。
+	subscribeTitles, err := p.subscribeTitles(ctx, host, true)
 	if err != nil {
-		return reclaimBlocked("未排除订阅")
+		return reclaimBlocked("无法核对订阅")
 	}
-	names := make([]string, 0, len(subs))
-	for _, s := range subs {
-		if n := strings.TrimSpace(s.Name); n != "" {
-			names = append(names, n)
-		}
-	}
-	if len(names) == 0 || !containsAnyFold(pl.Title, pl.Description, names) {
-		return reclaimBlocked("未排除订阅")
+	if len(subscribeTitles) > 0 && containsAnyFold(pl.Title, pl.Description, subscribeTitles) {
+		return reclaimBlocked("命中订阅内容")
 	}
 	if ok, reason := p.evaluatePreviewCandidate(task, siteName, pl); !ok {
 		return reclaimBlocked(reason)
@@ -752,22 +739,16 @@ func (p *BrushFlowPlugin) previewReclaim(ctx context.Context, host *pluginsdk.Ho
 	}
 	taskTag := taskTagOf(task, siteName)
 	protected := p.previewProtected(task, taskTag, live, siteNames)
-	getFiles := func(hash string) ([]downloaderFileItem, error) {
-		if !p.hostSupports(hostFeatureDownloaderFiles) {
+	supportsFiles := p.hasHostFeature(ctx, host, pluginsdk.HostFeatureDownloaderFiles)
+	getFiles := func(hash string) ([]pluginsdk.DownloaderFileItem, error) {
+		if !supportsFiles {
 			return nil, errReclaimProof
 		}
-		files, ferr := listDownloaderFilesCompat(ctx, host, task.Downloader, hash)
-		if ferr != nil {
+		resp, ferr := host.ListDownloaderFiles(ctx, task.Downloader, hash)
+		if ferr != nil || resp == nil {
 			return nil, errReclaimProof
 		}
-		return files, nil
+		return resp.Files, nil
 	}
 	return planReclaim(task, taskTag, records, live, pl.Evidence, deficit, time.Now().Unix(), protected, getFiles)
-}
-
-func linkCount(fi os.FileInfo) uint64 {
-	if st, ok := fi.Sys().(*syscall.Stat_t); ok && st != nil {
-		return uint64(st.Nlink)
-	}
-	return 0
 }

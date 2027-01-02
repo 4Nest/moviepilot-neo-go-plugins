@@ -91,20 +91,30 @@ func (p *BrushFlowPlugin) doCheck(ctx context.Context, task *TaskConfig, report 
 		st.Unmanaged[task.ID] = unmanaged
 	}
 
-	// 1) 按任务标签同步纳管（唯一的任务标签优先；旧版全局“刷流”标签仅延续已有记录）。
+	// 1) 同步标签归属：仅延续本插件主动添加并登记在 records 中的托管种子。
+	// 对非本插件主动添加但命中 taskTag 的存量外部种子，一律隔离至 unmanaged，绝不自动纳入删种/删文件范围。
 	for hash, lt := range live {
 		hasTag := containsTag(lt.Tags, taskTag)
 		hasGlobal := containsTag(lt.Tags, globalBrushTag)
 		rec := records[hash]
 		if hasTag {
 			if rec == nil {
-				rec = lt.toRecord(task, siteName, nowUnix)
-				rec.Hash = hash
-				records[hash] = rec
-				delete(unmanaged, hash)
+				ext := lt.toRecord(task, siteName, nowUnix)
+				ext.Hash = hash
+				unmanaged[hash] = ext
+				report.addReason("外部同标签种子已隔离")
 			} else if rec.Deleted {
-				rec.Deleted = false
-				rec.DeletedTime = 0
+				// 若历史记录曾被删除且 added_on 变化，说明下载器内存在另一代外部重加种子，必须隔离防误删。
+				if rec.AddedOn > 0 && lt.AddedOn > 0 && rec.AddedOn != lt.AddedOn {
+					ext := lt.toRecord(task, siteName, nowUnix)
+					ext.Hash = hash
+					unmanaged[hash] = ext
+					delete(records, hash)
+					report.addReason("外部同标签种子已隔离")
+				} else {
+					rec.Deleted = false
+					rec.DeletedTime = 0
+				}
 			}
 		} else if rec != nil && hasGlobal {
 			// 旧版全局标签：继续纳管已有记录，不主动扩张。
@@ -113,6 +123,7 @@ func (p *BrushFlowPlugin) doCheck(ctx context.Context, task *TaskConfig, report 
 			delete(records, hash)
 		}
 	}
+	trimRecordMap(unmanaged, maxUnmanagedPerTask)
 
 	// 2) 下载器中已不存在的记录标记为已删除。
 	if !task.StrictAdmission {
@@ -127,59 +138,28 @@ func (p *BrushFlowPlugin) doCheck(ctx context.Context, task *TaskConfig, report 
 		}
 	}
 
-	// 3) 刷新在管记录的下载器实时状态。
+	// 3) 刷新在管记录的下载器实时状态（与 global.go 统一刷新口径）。
 	for hash, rec := range records {
 		lt, ok := live[hash]
 		if !ok || rec == nil {
 			continue
 		}
 		if rec.Deleted {
+			if rec.AddedOn > 0 && lt.AddedOn > 0 && rec.AddedOn != lt.AddedOn {
+				continue
+			}
 			rec.Deleted = false
 			rec.DeletedTime = 0
 		}
-		rec.Hash = hash
-		rec.TaskID = task.ID
-		rec.TaskName = task.Name
-		rec.Site = task.SiteID
-		if rec.SiteName == "" {
-			rec.SiteName = siteName
-		}
-		if rec.Title == "" {
-			rec.Title = lt.Name
-		}
-		if rec.Size == 0 {
-			rec.Size = lt.Size
-		}
-		if task.StrictAdmission {
-			sampleUpload(rec, lt.Uploaded, nowUnix)
-		} else {
-			rec.SampleAt = 0
-			rec.UploadSamples = nil
-		}
-		rec.Downloaded = lt.Downloaded
-		rec.Uploaded = lt.Uploaded
-		rec.Ratio = lt.Ratio
-		rec.Progress = lt.Progress
-		rec.ActiveSeedingTime = lt.SeedingTime
-		rec.AddedOn = lt.AddedOn
-		rec.CompletionOn = lt.CompletionOn
-		rec.LastActivity = lt.LastActivity
-		rec.State = lt.State
-		rec.SeedingTime = derivedSeedingTime(lt.CompletionOn, nowUnix)
-		rec.Labels = append([]string(nil), lt.Tags...)
-		if task.SiteHRActive {
-			hit := true
-			rec.HitAndRun = &hit
-			rec.SiteHRActive = true
-		}
+		refreshRecordFromLive(task, siteName, rec, lt, nowUnix)
 	}
 
 	managedCount = len(records)
 	if managedCount == 0 {
 		report.Result = "no_managed_torrents"
 		report.ActiveCount = 0
-		p.saveLocked()
 		p.mu.Unlock()
+		p.persistStateLogged()
 		p.cleanupUnusedTag(ctx, host, task, taskTag, snap.Torrents)
 		return nil
 	}
@@ -192,8 +172,8 @@ func (p *BrushFlowPlugin) doCheck(ctx context.Context, task *TaskConfig, report 
 		}
 		report.ActiveCount = activeCount
 		report.Result = "completed"
-		p.saveLocked()
 		p.mu.Unlock()
+		p.persistStateLogged()
 		return nil
 	}
 
@@ -208,9 +188,8 @@ func (p *BrushFlowPlugin) doCheck(ctx context.Context, task *TaskConfig, report 
 		plans = p.filterProtectedDeletesLocked(task, taskTag, plans, liveTags, siteNames)
 	}
 
-	// 在释放锁前保存同步结果；删除成功后会再次更新。
-	p.saveLocked()
 	p.mu.Unlock()
+	p.persistStateLogged()
 
 	for _, plan := range plans {
 		rec := p.recordSnapshot(task.ID, plan.hash)
@@ -273,8 +252,8 @@ func (p *BrushFlowPlugin) doCheck(ctx context.Context, task *TaskConfig, report 
 	if report.Result == "" {
 		report.Result = "completed"
 	}
-	p.saveLocked()
 	p.mu.Unlock()
+	p.persistStateLogged()
 
 	p.cleanupUnusedTag(ctx, host, task, taskTag, snap.Torrents)
 	return nil
@@ -336,7 +315,8 @@ func evaluateDeleteCondition(task *TaskConfig, rec *TorrentRecord, lt liveTorren
 		if task.HRSeedTime != nil && lt.SeedingTime >= int64(*task.HRSeedTime*3600) {
 			return true, fmt.Sprintf("H&R 做种时间达到 %v 小时", *task.HRSeedTime)
 		}
-		if task.SeedRatio != nil && lt.Downloaded > 0 && lt.Ratio >= *task.SeedRatio {
+		// H&R 种子仅在分享率门槛 >= 1.0 时才允许按分享率豁免删除，避免普通种的低 SeedRatio（如 0.5）误删 H&R 种子导致违约。
+		if task.SeedRatio != nil && *task.SeedRatio >= 1.0 && lt.Downloaded > 0 && lt.Ratio >= *task.SeedRatio {
 			return true, fmt.Sprintf("H&R 分享率达到 %v", *task.SeedRatio)
 		}
 		return false, "H&R 种子尚未满足删除条件"
@@ -365,11 +345,8 @@ func evaluateDeleteCondition(task *TaskConfig, rec *TorrentRecord, lt liveTorren
 		return true, fmt.Sprintf("下载耗时达到 %v 小时", *task.DownloadTime)
 	}
 	if task.SeedAvgSpeed != nil && derivedSeeding >= 30*60 {
-		avg := lt.Uploaded
-		if dltime > 0 {
-			avg = lt.Uploaded / dltime
-		}
-		if float64(avg) <= *task.SeedAvgSpeed*1024 {
+		avg := float64(lt.Uploaded) / float64(derivedSeeding)
+		if avg <= *task.SeedAvgSpeed*1024 {
 			return true, fmt.Sprintf("平均上传速度低于 %v KB/s", *task.SeedAvgSpeed)
 		}
 	}
@@ -580,6 +557,7 @@ func (p *BrushFlowPlugin) archiveTaskLocked(task *TaskConfig, records, archived 
 			delete(records, hash)
 		}
 	}
+	trimRecordMap(archived, maxArchivedPerTask)
 }
 
 func (p *BrushFlowPlugin) cleanupUnusedTag(ctx context.Context, host *pluginsdk.HostClient, task *TaskConfig, taskTag string, rows []map[string]any) {

@@ -13,10 +13,23 @@ import (
 )
 
 const (
-	globalBrushTag  = "刷流"
-	maxRunHistory   = 50
-	defaultSavePath = ""
+	globalBrushTag        = "刷流"
+	maxRunHistory         = 50
+	maxArchivedPerTask    = 2000
+	maxUnmanagedPerTask   = 500
+	maxAliasCacheEntries  = 2000
 )
+
+// isReservedTaskTag 拦截系统必需标签与宽泛全局标签，防止误纳管并误删非刷流种子。
+func isReservedTaskTag(tag string) bool {
+	lower := strings.ToLower(strings.TrimSpace(tag))
+	switch lower {
+	case "", "moviepilot", "mp", "整理", "已整理", strings.ToLower(globalBrushTag):
+		return true
+	default:
+		return false
+	}
+}
 
 // Settings 是插件全局设置，字段名与 v3 保持一致，便于前端复用。
 type Settings struct {
@@ -269,10 +282,6 @@ var (
 
 func trimText(s string) string { return strings.TrimSpace(s) }
 
-func looksLikeRange(raw string) bool {
-	return numberRangeRe.MatchString(strings.TrimSpace(raw))
-}
-
 func validateNumberRange(raw, field string) error {
 	s := strings.TrimSpace(raw)
 	if s == "" {
@@ -480,6 +489,12 @@ func normalizeTaskPayload(body []byte, existing *TaskConfig, siteName string, no
 	if strings.ContainsAny(t.Tag, ",\r\n\x00") {
 		return nil, fmt.Errorf("下载器标签不能包含逗号或控制字符")
 	}
+	if len([]rune(t.Tag)) > 64 {
+		return nil, fmt.Errorf("下载器标签不能超过 64 个字符")
+	}
+	if t.Tag != "" && isReservedTaskTag(t.Tag) {
+		return nil, fmt.Errorf("下载器标签不能使用系统保留或通用标签 %q，请设置独立的刷流任务标签", t.Tag)
+	}
 	if strings.ContainsAny(t.SavePath, "\r\n\x00") {
 		return nil, fmt.Errorf("保存路径包含非法控制字符")
 	}
@@ -557,6 +572,9 @@ func normalizeTaskPayload(body []byte, existing *TaskConfig, siteName string, no
 		} else {
 			t.Tag = "刷流-" + t.ID
 		}
+	}
+	if isReservedTaskTag(t.Tag) {
+		t.Tag = "刷流-" + t.ID
 	}
 	return &t, nil
 }

@@ -4,7 +4,7 @@ id: BrushFlow
 storage_namespace: BrushFlow
 name: 站点刷流
 version: 1.1.0
-min_core_version: 1.0.17
+min_core_version: "1.0.17"
 description: 多站点独立刷流任务：按站点浏览最新种子，按促销/体积/做种/发布时间筛选并自动加种；支持站点分享率控制、H&R 保护、动态体积删种、运行诊断与通知。移植自 MoviePilot 原版「站点刷流（BrushFlow）」，感谢原作者 jxxghp、InfinityPacer、Seed680。
 author: Kev1nT (Neo 移植)
 author_url: https://github.com/Kev1nT/mp-neo-plugins
@@ -36,7 +36,7 @@ action_routes:
 sidebar_nav:
   - nav_key: brushflow
     title: 站点刷流
-    icon: brush
+    icon: workflow
     section: automation
     permission: admin
     order: 21

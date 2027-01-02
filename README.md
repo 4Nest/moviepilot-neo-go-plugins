@@ -15,6 +15,7 @@
 | `plugins/autosignin` | `AutoSignIn` | PT 站点每日自动签到、Cookie/API Key 失效告警与登录态保活 |
 | `plugins/curetmdbanime` | `CureTMDbAnime` | 番剧多季拆分与季集映射修正（内置轻量 TMDB 分季代理 + 6 级级联引擎） |
 | `plugins/doubanrankplus` | `DoubanRankPlus` | 豆瓣榜单 Plus 定时同步与智能自动订阅 |
+| `plugins/doubansync` | `DoubanSync` | 填写豆瓣用户 ID，自动抓取豆瓣「想看」并识别后添加到 Neo 订阅；支持 Cron、同步天数、历史去重、媒体库/订阅查重、运行诊断与通知 |
 | `plugins/embyusermanager` | `EmbyUserManager` | Emby 用户自助管理、延期审批与通知联动 |
 | `plugins/feishuwebhook` | `FeishuWebhook` | 飞书机器人卡片通知、审批回调与事件推送 |
 | `plugins/ranksubscribe` | `RankSubscribe` | 多平台榜单自动订阅与媒体库查重熔断 |

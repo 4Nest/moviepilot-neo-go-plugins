@@ -1,0 +1,65 @@
+api_version: 1
+runtime: binary
+id: DoubanSync
+storage_namespace: DoubanSync
+name: 豆瓣想看
+version: 1.1.1
+min_core_version: 1.0.17
+description: 填写豆瓣用户 ID，自动抓取豆瓣「想看」列表并识别后添加到 MoviePilot-Neo 订阅；支持 Cron 定时、同步天数、历史去重、媒体库与订阅查重、运行诊断与通知。移植自 MoviePilot 原版插件「豆瓣想看（DoubanSync）」，感谢原作者 jxxghp、dwhmofly。
+author: Kev1nT (Neo 移植)
+author_url: https://github.com/Kev1nT/mp-neo-plugins
+icon: icon.svg
+label: 豆瓣,想看,订阅
+order: 22
+auth_level: 2
+binary: doubansync
+permissions:
+  - config:read
+  - config:write
+  - subscribe:read
+  - subscribe:write
+  - mediaserver:read
+  - media:recognize
+  - metadata:read
+  - notify:send
+  - ui:esm
+resources:
+  max_memory_mb: 128
+action_routes:
+  - prefix: /status
+    min_role: admin
+  - prefix: /settings
+    min_role: admin
+  - prefix: /run
+    min_role: admin
+    timeout_seconds: 600
+  - prefix: /history
+    min_role: admin
+  - prefix: /debug
+    min_role: admin
+cron_jobs:
+  - id: DoubanSync
+    name: 豆瓣想看定时同步
+    expr: "*/30 * * * *"
+    action: /run
+sidebar_nav:
+  - nav_key: doubansync
+    title: 豆瓣想看
+    icon: film
+    section: automation
+    permission: admin
+    order: 22
+events:
+  - plugin.action
+commands:
+  - cmd: /douban_sync
+    action: douban_sync
+    title: 同步豆瓣想看
+    desc: 立即抓取已配置豆瓣用户的「想看」列表并添加订阅
+    category: 订阅
+ui:
+  mode: hybrid
+  esm_entry: ui/dist/index.mjs
+  esm_css: ui/dist/style.css
+  iframe_entry: ui/index.html
+  mount_protocol: legacy_react

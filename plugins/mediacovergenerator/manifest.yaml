@@ -1,0 +1,246 @@
+api_version: 1
+runtime: binary
+id: MediaCoverGenerator
+storage_namespace: MediaCoverGenerator
+name: 动态封面工坊
+version: 1.0.0
+min_core_version: "1.0.18"
+description: 为 Emby / Jellyfin 媒体库自动生成 01-16 电影级动态（GIF / Animated WebP）与静态海报封面，内置智能选图、排版工坊与定时风格轮换。
+author: Kioo (Go native port)
+author_url: https://github.com/wio-ki/MoviePilot-Plugins
+icon: icon.png
+label: 封面,媒体库,动态封面,Emby,Jellyfin
+order: 36
+auth_level: 1
+binary: mediacovergenerator
+
+resources:
+  max_memory_mb: 768
+
+permissions:
+  - kv:read
+  - kv:write
+  - config:read
+  - config:write
+  - mediaserver:read
+  - mediaserver:write
+  - storage:read
+  - user:read
+  - notify:send
+  - ui:esm
+
+events:
+  - transfer.complete
+  - media.scraped
+  - plugin.action
+  - message.action
+
+http_proxy:
+  enabled: true
+  max_body_mb: 32
+  max_concurrency: 8
+
+ui:
+  mode: hybrid
+  esm_entry: ui/dist/index.mjs
+  esm_css: ui/dist/style.css
+  mount_protocol: legacy_react
+  dashboard_widget:
+    id: cover_workshop_overview
+    title: 动态封面工坊
+    description: 媒体库封面生成状态、当前风格与缓存概览
+    icon: image
+    mode: json_schema
+    data_action: /dashboard
+    refresh_interval_sec: 30
+    size: normal
+    cols: 6
+    order: 36
+    cards:
+      - id: status
+        type: status
+        label: 运行状态
+        data_path: status_text
+        tone: ok
+      - id: active_style
+        type: badge
+        label: 默认风格
+        data_path: default_style_label
+        tone: accent
+      - id: library_count
+        type: metric
+        label: 托管媒体库
+        data_path: library_count
+        unit: 个
+        format: number
+      - id: cover_count
+        type: metric
+        label: 历史封面
+        data_path: cover_count
+        unit: 张
+        format: number
+      - id: summary
+        type: kv
+        label: 工坊概览
+        col_span: 2
+        items:
+          - label: 任务状态
+            data_path: task_summary
+          - label: 动图编码
+            data_path: encoder_summary
+          - label: 缓存占用
+            data_path: cache_summary
+          - label: 最近生成
+            data_path: last_updated
+
+sidebar_nav:
+  - nav_key: main
+    title: 封面工坊
+    icon: image
+    section: organize
+    permission: manage
+    order: 36
+
+commands:
+  - cmd: /update_covers
+    action: update_covers
+    title: 更新媒体库封面
+    desc: 立即为媒体库重新生成动态/静态封面
+    category: 封面工坊
+  - cmd: /cover_menu
+    action: cover_menu
+    title: 封面工坊菜单
+    desc: 打开动态封面工坊交互式管理菜单
+    category: 封面工坊
+
+mcp_tools:
+  - name: mcg_get_status
+    description: 获取动态封面工坊当前状态、已发现媒体库、风格列表、任务进度与缓存统计
+    read_only: true
+    action: /mcp/mcg_get_status
+    input_schema:
+      type: object
+      properties:
+        include_history:
+          type: boolean
+          description: 是否包含最近生成的历史封面列表
+  - name: mcg_set_style
+    description: 设置全局默认风格或为指定媒体库分配风格（01-16，支持动态/静态）
+    read_only: false
+    action: /mcp/mcg_set_style
+    input_schema:
+      type: object
+      properties:
+        style_id:
+          type: string
+          description: 风格标识，如 animated_1、static_4 或 1..16
+        animated:
+          type: boolean
+          description: 是否启用动态封面
+        library_key:
+          type: string
+          description: 可选，指定媒体库键（server_id::library_id）或名称；为空时更新全局默认风格
+        clear:
+          type: boolean
+          description: 为 true 时清除指定媒体库的自定义风格并恢复继承全局默认
+      required:
+        - style_id
+  - name: mcg_generate_cover
+    description: 立即触发全部或指定媒体库的封面生成任务
+    read_only: false
+    action: /mcp/mcg_generate_cover
+    input_schema:
+      type: object
+      properties:
+        library_keys:
+          type: array
+          items:
+            type: string
+          description: 可选，仅生成指定媒体库（支持 key 或库名称）；为空时生成全部托管库
+        force:
+          type: boolean
+          description: 是否忽略锁定状态强制生成
+        wait:
+          type: boolean
+          description: 是否同步等待本次生成完成并返回结果
+  - name: mcg_manage_history
+    description: 管理历史生成的封面：列出、重新应用到媒体库、删除或清理缓存
+    read_only: false
+    action: /mcp/mcg_manage_history
+    input_schema:
+      type: object
+      properties:
+        operation:
+          type: string
+          enum:
+            - list
+            - apply
+            - delete
+            - clean
+          description: 操作类型
+        file:
+          type: string
+          description: apply/delete 时的历史封面文件名
+        library_key:
+          type: string
+          description: 可选，目标媒体库键或名称
+        scope:
+          type: string
+          enum:
+            - history
+            - materials
+            - all
+          description: clean 时的清理范围
+      required:
+        - operation
+  - name: mcg_update_config
+    description: 更新动态封面工坊配置（定时计划、轮换设置、排版/动图编码参数、监控开关等）
+    read_only: false
+    action: /mcp/mcg_update_config
+    input_schema:
+      type: object
+      properties:
+        patch:
+          type: object
+          description: 要合并更新的配置字段对象
+      required:
+        - patch
+  - name: mcg_maintain
+    description: 执行维护操作：顺序分配 01-16 风格、立即轮换风格、停止运行中任务或导出配置预设
+    read_only: false
+    action: /mcp/mcg_maintain
+    input_schema:
+      type: object
+      properties:
+        operation:
+          type: string
+          enum:
+            - assign_styles
+            - rotate_styles
+            - stop_task
+            - export_preset
+          description: 维护动作名称
+        animated:
+          type: boolean
+          description: assign_styles 时是否使用动态模式
+        generate:
+          type: boolean
+          description: rotate_styles/assign_styles 后是否立即重新生成封面
+      required:
+        - operation
+
+action_routes:
+  - prefix: /dashboard
+    min_role: user
+  - prefix: /generate
+    min_role: admin
+    timeout_seconds: 600
+  - prefix: /rotate
+    min_role: admin
+    timeout_seconds: 600
+  - prefix: /mcp/mcg_generate_cover
+    min_role: admin
+    timeout_seconds: 600
+  - prefix: /mcp/mcg_maintain
+    min_role: admin
+    timeout_seconds: 600

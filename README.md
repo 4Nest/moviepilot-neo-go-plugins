@@ -13,6 +13,7 @@
 | 插件目录 | 插件 ID | 功能简介 |
 | --- | --- | --- |
 | `plugins/autosignin` | `AutoSignIn` | PT 站点每日自动签到、Cookie/API Key 失效告警与登录态保活 |
+| `plugins/brushflow` | `BrushFlow` | 多站点独立刷流任务：按站点浏览最新种子，按促销/体积/做种/发布时间筛选并自动加种；支持站点分享率控制、H&R 保护、动态体积删种、运行诊断与通知 |
 | `plugins/curetmdbanime` | `CureTMDbAnime` | 番剧多季拆分与季集映射修正（内置轻量 TMDB 分季代理 + 6 级级联引擎） |
 | `plugins/doubanrankplus` | `DoubanRankPlus` | 豆瓣榜单 Plus 定时同步与智能自动订阅 |
 | `plugins/doubansync` | `DoubanSync` | 填写豆瓣用户 ID，自动抓取豆瓣「想看」并识别后添加到 Neo 订阅；支持 Cron、同步天数、历史去重、媒体库/订阅查重、运行诊断与通知 |

@@ -759,3 +759,108 @@ exit 0
 		t.Fatalf("expected errEncodedOutputTooLarge for 20 MiB GIF output, got %v", err)
 	}
 }
+
+func TestFFmpegUsesConfiguredTempDirAndProbeSuccessTTL(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fake ffmpeg test is unix-only")
+	}
+	dir := t.TempDir()
+	customTemp := filepath.Join(dir, "plugin-temp")
+	if err := os.MkdirAll(customTemp, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	envDumpPath := filepath.Join(dir, "render_env.txt")
+	outPathDump := filepath.Join(dir, "render_out.txt")
+	probeCountPath := filepath.Join(dir, "probe_count.txt")
+	fakeFFmpeg := filepath.Join(dir, "tempdir-ffmpeg.sh")
+
+	script := fmt.Sprintf(`#!/bin/sh
+for a in "$@"; do
+  if [ "$a" = "-encoders" ]; then
+    echo "x" >> %q
+    echo " V..... gif                  GIF"
+    exit 0
+  fi
+  last="$a"
+done
+env > %q
+printf '%%s' "$last" > %q
+cat >/dev/null
+printf 'GIF89a\001\000\001\000\000\000\000;' > "$last"
+exit 0
+`, probeCountPath, envDumpPath, outPathDump)
+	if err := os.WriteFile(fakeFFmpeg, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	prevSuccessTTL := ffmpegProbeSuccessTTL
+	ffmpegProbeSuccessTTL = 25 * time.Millisecond
+	defer func() { ffmpegProbeSuccessTTL = prevSuccessTTL }()
+
+	eng := NewEngine(fakeFFmpeg)
+	eng.SetTempDir(customTemp)
+	if got := eng.TempDir(); got != customTemp {
+		t.Fatalf("expected TempDir=%q, got %q", customTemp, got)
+	}
+
+	res, err := eng.Render(context.Background(), RenderRequest{
+		StyleID:  "animated_1",
+		Animated: true,
+		Title:    "临时目录测试",
+		Images:   makeSamplePosters(2),
+		Motion: MotionConfig{
+			Format:      "gif",
+			Resolution:  "320x180",
+			DurationSec: 1,
+			FPS:         2,
+		},
+	})
+	if err != nil || !res.Animated {
+		t.Fatalf("expected animated render success, got res=%+v err=%v", res, err)
+	}
+
+	outArgBytes, err := os.ReadFile(outPathDump)
+	if err != nil {
+		t.Fatalf("read outPathDump: %v", err)
+	}
+	outArg := strings.TrimSpace(string(outArgBytes))
+	if filepath.Dir(outArg) != customTemp {
+		t.Fatalf("expected ffmpeg output temp file inside %q, got %q", customTemp, outArg)
+	}
+
+	envBytes, err := os.ReadFile(envDumpPath)
+	if err != nil {
+		t.Fatalf("read envDumpPath: %v", err)
+	}
+	if !strings.Contains(string(envBytes), "TMPDIR="+customTemp) {
+		t.Fatalf("expected TMPDIR=%s in ffmpeg env, got:\n%s", customTemp, string(envBytes))
+	}
+
+	// Verify probe success TTL expires and triggers a fresh probe.
+	time.Sleep(40 * time.Millisecond)
+	_ = eng.Capabilities(context.Background())
+	countRaw, err := os.ReadFile(probeCountPath)
+	if err != nil {
+		t.Fatalf("read probeCountPath: %v", err)
+	}
+	if len(strings.Fields(string(countRaw))) < 2 {
+		t.Fatalf("expected at least 2 probes after success TTL expiry, got %q", string(countRaw))
+	}
+
+	// Verify removing binary invalidates cache on next encode failure (os.ErrNotExist).
+	if err := os.Remove(fakeFFmpeg); err != nil {
+		t.Fatal(err)
+	}
+	_, encErr := eng.streamRawToFFmpeg(context.Background(), fakeFFmpeg, []string{"-version"}, ".gif", 16, 16, 1, func(float64) *image.NRGBA {
+		return image.NewNRGBA(image.Rect(0, 0, 16, 16))
+	})
+	if encErr == nil {
+		t.Fatal("expected streamRawToFFmpeg to fail after binary removal")
+	}
+	eng.capMu.Lock()
+	_, stillCached := eng.capCache[fakeFFmpeg]
+	eng.capMu.Unlock()
+	if stillCached {
+		t.Fatal("expected capability cache to be invalidated on os.ErrNotExist")
+	}
+}

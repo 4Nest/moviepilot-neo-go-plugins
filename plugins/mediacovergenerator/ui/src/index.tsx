@@ -50,7 +50,7 @@ const INITIAL_STATE: WorkshopState = {
   },
   discoveryError: '',
   cache: { total_bytes: 0, total_mb: 0, max_cache_mb: 256, cover_count: 0, material_count: 0, font_count: 0 },
-  task: { running: false, done: 0, total: 0, current: '', library: '', last_error: '' },
+  task: { running: false, done: 0, total: 0, current: '', library: '', message: '', last_error: '', warnings: [] },
   builtinSubtitles: {},
 }
 
@@ -329,8 +329,13 @@ export default function MediaCoverGeneratorPanel({
         wasRunningRef.current = false
         if (state.task.last_error) {
           toast?.warning?.('封面生成任务已结束', state.task.last_error)
+        } else if (state.task.warnings.length > 0) {
+          const warnCount = state.task.warnings.length
+          const firstWarn = state.task.warnings[0]
+          const warnDetail = warnCount > 1 ? `${firstWarn}（共 ${warnCount} 条警告）` : firstWarn
+          toast?.warning?.(state.task.message || '封面生成任务已完成（存在告警）', warnDetail)
         } else {
-          toast?.success?.('封面生成任务已完成')
+          toast?.success?.(state.task.message || '封面生成任务已完成')
         }
         client.clearSignedCache()
         setRefreshNonce(n => n + 1)
@@ -352,7 +357,7 @@ export default function MediaCoverGeneratorPanel({
     }, 1200)
 
     return () => window.clearInterval(timer)
-  }, [state.task.running, state.task.last_error, client, toast, loadState])
+  }, [state.task.running, state.task.last_error, state.task.message, state.task.warnings, client, toast, loadState])
 
   const handleRefreshAll = async () => {
     client.clearSignedCache()
@@ -712,6 +717,14 @@ export default function MediaCoverGeneratorPanel({
       {!loading && !state.capabilities.has_ffmpeg && (
         <InlineNote tone="warn">
           未在宿主环境检测到 FFmpeg，当前仅支持静态 JPEG 封面生成（选择动态风格时会自动降级为静态渲染）。
+        </InlineNote>
+      )}
+
+      {!state.task.running && state.task.warnings.length > 0 && (
+        <InlineNote tone="warn">
+          {state.task.message ? `${state.task.message}：` : '最近一次任务存在告警：'}
+          {state.task.warnings[0]}
+          {state.task.warnings.length > 1 ? `（共 ${state.task.warnings.length} 条）` : ''}
         </InlineNote>
       )}
 

@@ -188,8 +188,12 @@ export function SettingsTab({
       if (!res?.data_base64) {
         throw new Error('后端未返回预览图数据')
       }
-      const mime = res.content_type || 'image/jpeg'
-      setPreviewSrc(`data:${mime};base64,${res.data_base64}`)
+      const rawMime = String(res.content_type || 'image/jpeg').split(';')[0].trim().toLowerCase()
+      const allowedRasterMimes = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif'])
+      if (!allowedRasterMimes.has(rawMime)) {
+        throw new Error(`预览图格式不受支持: ${rawMime || 'unknown'}`)
+      }
+      setPreviewSrc(`data:${rawMime};base64,${res.data_base64}`)
     } catch (err: any) {
       if (seq !== previewSeqRef.current) return
       setPreviewError(err?.message || '预览渲染失败')
@@ -621,7 +625,7 @@ export function SettingsTab({
                 <Slider
                   value={Number(draft.blur_size ?? 50)}
                   min={0}
-                  max={150}
+                  max={200}
                   step={5}
                   aria-label="背景虚化强度"
                   onValueChange={(v: number) => onDraftChange({ blur_size: v }, true)}
@@ -719,8 +723,8 @@ export function SettingsTab({
                   <NumberInput
                     size="sm"
                     value={draft.title_spacing ?? 0}
-                    min={0}
-                    max={160}
+                    min={-60}
+                    max={200}
                     onValueChange={(v: number) => onDraftChange({ title_spacing: v }, true)}
                   />
                 </div>
@@ -729,7 +733,7 @@ export function SettingsTab({
                   <NumberInput
                     size="sm"
                     value={draft.zh_letter_spacing ?? 0}
-                    min={-40}
+                    min={-20}
                     max={80}
                     onValueChange={(v: number) => onDraftChange({ zh_letter_spacing: v }, true)}
                   />
@@ -739,7 +743,7 @@ export function SettingsTab({
                   <NumberInput
                     size="sm"
                     value={draft.en_letter_spacing ?? 0}
-                    min={-40}
+                    min={-20}
                     max={80}
                     onValueChange={(v: number) => onDraftChange({ en_letter_spacing: v }, true)}
                   />
@@ -901,8 +905,8 @@ export function SettingsTab({
             </div>
             <Slider
               value={Number(draft.animation_duration ?? 10)}
-              min={4}
-              max={30}
+              min={1}
+              max={60}
               step={1}
               aria-label="循环时长"
               onValueChange={(v: number) => onDraftChange({ animation_duration: v })}
@@ -918,8 +922,8 @@ export function SettingsTab({
             </div>
             <Slider
               value={Number(draft.animation_fps ?? 12)}
-              min={6}
-              max={24}
+              min={1}
+              max={30}
               step={1}
               aria-label="帧率"
               onValueChange={(v: number) => onDraftChange({ animation_fps: v })}

@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/4Nest/moviepilot-neo-go/pkg/pluginsdk"
 	"github.com/4Nest/moviepilot-neo-go-plugins/plugins/mediacovergenerator/internal/config"
@@ -242,7 +243,7 @@ func (p *Plugin) buildStatePayload(ctx context.Context, includeHistory bool) Sta
 	for k, v := range p.libStatus {
 		statusCopy[k] = v
 	}
-	taskSnap := p.task
+	taskSnap := cloneTaskState(p.task)
 	p.taskMu.Unlock()
 
 	libViews := make([]LibraryView, 0, len(discovered))
@@ -392,6 +393,12 @@ func (p *Plugin) handleProxySetStyle(w http.ResponseWriter, r *http.Request) {
 	}
 	rawStyle := firstNonEmpty(body.StyleID, body.Style)
 	libKey := firstNonEmpty(body.LibraryKey, body.Library)
+	if libKey != "" {
+		if _, _, ok := config.ParseLibraryKey(libKey); !ok {
+			writeProxyError(w, http.StatusBadRequest, "无效的 library_key 格式（应为 server_id::library_id）")
+			return
+		}
+	}
 
 	cfg, err := p.mutateConfig(r.Context(), func(c *config.Config) error {
 		defAnim := c.CoverStyleVariant == "animated"
@@ -520,6 +527,10 @@ func (p *Plugin) handleProxyLibraryOverride(w http.ResponseWriter, r *http.Reque
 	libKey := firstNonEmpty(wrapper.LibraryKey, wrapper.Library)
 	if libKey == "" {
 		writeProxyError(w, http.StatusBadRequest, "library_key 不能为空")
+		return
+	}
+	if _, _, ok := config.ParseLibraryKey(libKey); !ok {
+		writeProxyError(w, http.StatusBadRequest, "无效的 library_key 格式（应为 server_id::library_id）")
 		return
 	}
 
@@ -798,6 +809,21 @@ func (p *Plugin) handleProxyLivePreview(w http.ResponseWriter, r *http.Request) 
 		writeProxyError(w, http.StatusBadRequest, "预览参数无效: "+err.Error())
 		return
 	}
+	if p.previewSem != nil {
+		waitTimer := time.NewTimer(2 * time.Second)
+		select {
+		case p.previewSem <- struct{}{}:
+			waitTimer.Stop()
+			defer func() { <-p.previewSem }()
+		case <-r.Context().Done():
+			waitTimer.Stop()
+			writeProxyError(w, http.StatusRequestTimeout, "实时预览请求已取消")
+			return
+		case <-waitTimer.C:
+			writeProxyError(w, http.StatusTooManyRequests, "实时预览并发请求过多，请稍后再试")
+			return
+		}
+	}
 	res, err := p.RenderLivePreview(r.Context(), req)
 	if err != nil {
 		writeProxyFail(w, err.Error(), nil)
@@ -889,9 +915,13 @@ func (p *Plugin) handleProxyImportPreset(w http.ResponseWriter, r *http.Request)
 
 // extractUploadedFile supports both multipart/form-data and JSON {filename, data_base64, library_key/library}.
 func extractUploadedFile(r *http.Request, maxBytes int64) (libraryKey, filename string, data []byte, err error) {
+	const multipartMemoryLimit = 2 << 20 // 2 MiB in RAM; larger parts spill to temporary files
 	ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
 	if strings.HasPrefix(ct, "multipart/form-data") {
-		if parseErr := r.ParseMultipartForm(maxBytes + (1 << 20)); parseErr != nil {
+		if r.Body != nil {
+			r.Body = http.MaxBytesReader(nil, r.Body, maxBytes+(1<<20))
+		}
+		if parseErr := r.ParseMultipartForm(multipartMemoryLimit); parseErr != nil {
 			return "", "", nil, fmt.Errorf("解析上传表单失败: %w", parseErr)
 		}
 		defer func() {

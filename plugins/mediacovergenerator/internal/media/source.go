@@ -603,8 +603,8 @@ func (s *Service) loadUploadedMaterials(libraryKey string, slots int, budget *Pi
 		if len(out) >= maxRead {
 			break
 		}
-		info, err := os.Stat(p)
-		if err != nil || info.IsDir() || info.Size() > MaxMaterialFileBytes {
+		info, err := lstatRegularFile(s.storage.materialsDir, p)
+		if err != nil || info.Size() > MaxMaterialFileBytes {
 			continue
 		}
 		raw, err := os.ReadFile(p)

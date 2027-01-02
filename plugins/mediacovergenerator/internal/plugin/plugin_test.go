@@ -1419,3 +1419,222 @@ func TestHostCapabilitiesNegotiationAndExampleCache(t *testing.T) {
 		t.Fatalf("cached renderExampleJPEG(1) mismatch: len1=%d len2=%d err=%v", len(b1), len(b2), err)
 	}
 }
+
+func TestStateEndpointConcurrentTaskWarningsRaceSafe(t *testing.T) {
+	fh := newFakeHost()
+	p := NewForTest(fh, pluginRootDir(), t.TempDir(), nil)
+	defer p.Stop(context.Background())
+
+	p.taskMu.Lock()
+	p.taskJobID = "race-job"
+	p.task = TaskState{
+		Running:  true,
+		JobID:    "race-job",
+		Total:    50,
+		Warnings: make([]string, 0, 32), // pre-allocated capacity to maximize slice append aliasing risk
+	}
+	p.taskMu.Unlock()
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 32; i++ {
+			p.incrementTaskProgress("race-job", true, false, false, "", []string{fmt.Sprintf("warn-%d", i)})
+			time.Sleep(time.Millisecond)
+		}
+	}()
+
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 20; i++ {
+				rec := httptest.NewRecorder()
+				p.ServeProxyHTTP(rec, httptest.NewRequest(http.MethodGet, "/state", nil))
+				if rec.Code != http.StatusOK {
+					t.Errorf("GET /state failed during concurrent warnings update: %d", rec.Code)
+				}
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+func TestInitSyncsTempDirAndEmptyFFmpeg(t *testing.T) {
+	fh := newFakeHost()
+	p := NewForTest(fh, pluginRootDir(), t.TempDir(), nil)
+	defer p.Stop(context.Background())
+
+	newTemp := t.TempDir()
+	// Force PATH empty and MP_PLUGIN_BIN_FFMPEG unset so detectFFmpegPath() returns "".
+	t.Setenv("MP_PLUGIN_BIN_FFMPEG", "")
+	t.Setenv("PATH", "")
+
+	p.hostMu.Lock()
+	p.ffmpegPath = "/nonexistent/old-ffmpeg"
+	p.hostMu.Unlock()
+
+	resp, err := p.Init(context.Background(), nil, pluginsdk.InitRequest{
+		PluginID: PluginID,
+		DataDir:  t.TempDir(),
+		TempDir:  newTemp,
+		Config:   map[string]any{"enabled": true},
+	})
+	if err != nil || !resp.OK {
+		t.Fatalf("Init failed: resp=%+v err=%v", resp, err)
+	}
+	if got := p.getEngine().TempDir(); got != newTemp {
+		t.Fatalf("expected engine TempDir=%q after Init, got %q", newTemp, got)
+	}
+	if got := p.getFFmpegPath(); got != "" {
+		t.Fatalf("expected empty ffmpegPath after Init when ffmpeg removed, got %q", got)
+	}
+}
+
+func TestSaveLibraryStatusesSerializedAndBoundToLifecycle(t *testing.T) {
+	fh := newFakeHost()
+	p := NewForTest(fh, pluginRootDir(), t.TempDir(), nil)
+
+	for i := 1; i <= 25; i++ {
+		p.recordLibResult("emby1::lib1", LibraryRunStatus{
+			LastStatus: "ok",
+			LastFile:   fmt.Sprintf("cover_%02d.jpg", i),
+		})
+		p.saveLibraryStatusesAsync()
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		p.kvSaveMu.Lock()
+		running := p.kvSaveRunning
+		pending := p.kvSavePending
+		p.kvSaveMu.Unlock()
+		if !running && !pending {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	var saved map[string]LibraryRunStatus
+	ok, err := fh.KVGet(context.Background(), kvKeyLibraryStatuses, &saved)
+	if err != nil || !ok {
+		t.Fatalf("expected library statuses persisted in KV, ok=%v err=%v", ok, err)
+	}
+	if got := saved["emby1::lib1"].LastFile; got != "cover_25.jpg" {
+		t.Fatalf("expected latest snapshot cover_25.jpg in KV, got %q", got)
+	}
+
+	// Verify Stop cancels lifecycle context so subsequent async saves abort immediately.
+	_ = p.Stop(context.Background())
+	if p.lifecycleContext().Err() == nil {
+		t.Fatal("expected lifecycleContext canceled after Stop")
+	}
+}
+
+func TestPreviewSampleDownsamplingAndConcurrencyLimit(t *testing.T) {
+	fh := newFakeHost()
+	dataDir := t.TempDir()
+	p := NewForTest(fh, pluginRootDir(), dataDir, nil)
+	defer p.Stop(context.Background())
+
+	// Save a large 1600x1200 material image and confirm preview sample downsamples to <= 640px.
+	largeJPG := makeSampleJPEG(1600, 1200)
+	if _, _, err := p.getMediaService().Storage().SaveMaterial("emby1::lib1", "large.jpg", largeJPG); err != nil {
+		t.Fatalf("SaveMaterial failed: %v", err)
+	}
+	imgs := p.loadPreviewSampleImages(context.Background(), "emby1::lib1")
+	if len(imgs) != 1 {
+		t.Fatalf("expected 1 preview sample image, got %d", len(imgs))
+	}
+	b := imgs[0].Bounds()
+	if b.Dx() > previewMaxSampleDim || b.Dy() > previewMaxSampleDim {
+		t.Fatalf("expected preview sample downsampled to <= %dpx, got %dx%d", previewMaxSampleDim, b.Dx(), b.Dy())
+	}
+
+	// Saturate previewSem (2 slots) and verify canceled request fails fast with 408.
+	p.previewSem <- struct{}{}
+	p.previewSem <- struct{}{}
+	defer func() {
+		<-p.previewSem
+		<-p.previewSem
+	}()
+
+	reqCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	req := httptest.NewRequest(http.MethodPost, "/live_preview", strings.NewReader(`{"style_id":"static_1","title":"测试"}`)).WithContext(reqCtx)
+	rec := httptest.NewRecorder()
+	p.ServeProxyHTTP(rec, req)
+	if rec.Code != http.StatusRequestTimeout {
+		t.Fatalf("expected 408 when previewSem saturated and request canceled, got %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestProxyValidationDashboardRedactionAndChatAuthHardening(t *testing.T) {
+	fh := newFakeHost()
+	fh.listServersErr = errors.New("dial tcp 10.20.30.40:8096: connection refused")
+	p := NewForTest(fh, pluginRootDir(), t.TempDir(), nil)
+	defer p.Stop(context.Background())
+
+	// P2-4: /set_style and /library_override reject malformed library_key.
+	for _, tc := range []struct {
+		path string
+		body string
+	}{
+		{"/set_style", `{"style_id":"static_1","library_key":"invalid_no_separator"}`},
+		{"/library_override", `{"library_key":"invalid_no_separator","override":{"title":"test"}}`},
+	} {
+		rec := httptest.NewRecorder()
+		p.ServeProxyHTTP(rec, httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(tc.body)))
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 for malformed library_key on %s, got %d %s", tc.path, rec.Code, rec.Body.String())
+		}
+	}
+
+	// P2-7: /dashboard redacts raw discovery_error so internal IP/port is not leaked to user role.
+	dashResp := p.HandleAction(context.Background(), &pluginsdk.ActionRequest{
+		Action: "/dashboard",
+		Method: http.MethodGet,
+	})
+	if dashResp == nil || dashResp.StatusCode != http.StatusOK {
+		t.Fatalf("/dashboard failed: %+v", dashResp)
+	}
+	bodyStr := string(dashResp.Body)
+	if strings.Contains(bodyStr, "10.20.30.40") || strings.Contains(bodyStr, "8096") {
+		t.Fatalf("/dashboard leaked raw discovery_error details: %s", bodyStr)
+	}
+	if !strings.Contains(bodyStr, "媒体服务器连接或媒体库同步异常") {
+		t.Fatalf("/dashboard expected sanitized discovery_error summary, got: %s", bodyStr)
+	}
+
+	// P2-1: Non-telegram channel whose source name contains "telegram" must NOT enter Telegram approver branch.
+	fh.tgApprovers["admin1"] = true
+	if p.isAuthorizedChatAdmin(context.Background(), "wecom", "custom-telegram-bridge", "admin1", "admin1") {
+		t.Fatal("expected non-telegram channel with 'telegram' in source to fail closed")
+	}
+	if !p.isAuthorizedChatAdmin(context.Background(), "telegram", "tg-bot", "admin1", "") {
+		t.Fatal("expected explicit telegram channel with approved user to succeed")
+	}
+
+	// P2-1: Unauthorized chat callbacks are throttled to avoid reply flooding.
+	fh.mu.Lock()
+	beforeMsgs := len(fh.messages)
+	fh.mu.Unlock()
+	for i := 0; i < 5; i++ {
+		_ = p.OnEvent(context.Background(), pluginsdk.PluginEvent{
+			Type: pluginsdk.EventMessageAction,
+			Payload: map[string]any{
+				"channel":       "telegram",
+				"chat_id":       "chat-flood",
+				"userid":        "intruder-1",
+				"callback_data": "[PLUGIN]MediaCoverGenerator|mcg:update_all",
+			},
+		})
+	}
+	fh.mu.Lock()
+	sentDelta := len(fh.messages) - beforeMsgs
+	fh.mu.Unlock()
+	if sentDelta != 1 {
+		t.Fatalf("expected unauthorized callback replies to be throttled to 1, got %d", sentDelta)
+	}
+}

@@ -786,18 +786,28 @@ func (p *Plugin) RenderLivePreview(ctx context.Context, req LivePreviewRequest) 
 	return engine.RenderLivePreview(ctx, renderReq)
 }
 
+const (
+	previewMaxSampleDim         = 640
+	previewAggregatePixelBudget = 16_000_000 // ~64 MiB transient decode budget for 480p live preview
+)
+
 func (p *Plugin) loadPreviewSampleImages(ctx context.Context, libraryKey string) []image.Image {
 	svc := p.getMediaService()
+	budget := media.NewPixelBudget(previewAggregatePixelBudget)
 	var imgs []image.Image
 
-	// 1. If a specific library has uploaded custom materials, use up to 6 of them.
+	// 1. If a specific library has uploaded custom materials, use up to 6 of them under size & pixel budget limits.
 	if libraryKey != "" && svc != nil && svc.Storage() != nil {
 		for _, path := range svc.Storage().ListMaterialPaths(libraryKey) {
 			if len(imgs) >= 6 {
 				break
 			}
+			info, err := os.Lstat(path)
+			if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > media.MaxMaterialFileBytes {
+				continue
+			}
 			if raw, err := os.ReadFile(path); err == nil {
-				if img, decErr := media.DecodeImage(raw); decErr == nil {
+				if img, decErr := budget.DecodeBounded(raw, media.DefaultMaxImagePixels, media.DefaultMaxImageDim, previewMaxSampleDim); decErr == nil {
 					imgs = append(imgs, img)
 				}
 			}
@@ -818,8 +828,8 @@ func (p *Plugin) loadPreviewSampleImages(ctx context.Context, libraryKey string)
 						break
 					}
 					imgResp, err := svc.FetchItemImage(pctx, serverID, it.ID, "Primary", it.PrimaryTag, 480)
-					if err == nil && imgResp != nil {
-						if img, decErr := media.DecodeImage(imgResp.Data); decErr == nil {
+					if err == nil && imgResp != nil && int64(len(imgResp.Data)) <= media.MaxMaterialFileBytes {
+						if img, decErr := budget.DecodeBounded(imgResp.Data, media.DefaultMaxImagePixels, media.DefaultMaxImageDim, previewMaxSampleDim); decErr == nil {
 							imgs = append(imgs, img)
 						}
 					}

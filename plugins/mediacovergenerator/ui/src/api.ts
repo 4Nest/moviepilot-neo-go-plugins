@@ -52,13 +52,18 @@ function unwrapProxyResponse<T>(res: unknown): { data: T; message: string } {
 
 export function normalizeTask(raw: any): TaskState {
   const t = raw || {}
+  const warnings = Array.isArray(t.warnings)
+    ? t.warnings.map((w: any) => String(w || '').trim()).filter(Boolean)
+    : []
   return {
     running: Boolean(t.running),
     done: Number(t.done ?? t.completed ?? 0),
     total: Number(t.total ?? 0),
     current: String(t.current || t.stage || ''),
     library: String(t.library || t.current_library || ''),
+    message: String(t.message || ''),
     last_error: String(t.last_error || ''),
+    warnings,
   }
 }
 

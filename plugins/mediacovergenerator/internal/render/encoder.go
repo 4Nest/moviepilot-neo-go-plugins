@@ -18,16 +18,18 @@ import (
 )
 
 const (
-	maxAnimationFrames    = 180
-	maxEncodedOutputBytes = 19 * 1024 * 1024 // 19 MiB, safely under SDK 20 MiB upload cap
-	ffmpegProbeTimeout    = 10 * time.Second
-	defaultEncodeTimeout  = 120 * time.Second
-	defaultProbeFailTTL   = 30 * time.Second
+	maxAnimationFrames     = 180
+	maxEncodedOutputBytes  = 19 * 1024 * 1024 // 19 MiB, safely under SDK 20 MiB upload cap
+	ffmpegProbeTimeout     = 10 * time.Second
+	defaultEncodeTimeout   = 120 * time.Second
+	defaultProbeFailTTL    = 30 * time.Second
+	defaultProbeSuccessTTL = 5 * time.Minute
 )
 
 var (
 	ffmpegEncodeTimeout      = defaultEncodeTimeout
 	ffmpegProbeFailTTL       = defaultProbeFailTTL
+	ffmpegProbeSuccessTTL    = defaultProbeSuccessTTL
 	errEncodedOutputTooLarge = errors.New("encoded animation exceeds 19 MiB safety limit")
 )
 
@@ -40,6 +42,9 @@ type capCacheEntry struct {
 // Engine renders static and animated media library covers.
 type Engine struct {
 	ffmpegPath string
+
+	tempDirMu sync.RWMutex
+	tempDir   string
 
 	// ffmpegMu serializes ffmpeg subprocesses so PGID RSS stays well under watchdog limits.
 	ffmpegMu sync.Mutex
@@ -56,17 +61,51 @@ func NewEngine(ffmpegPath string) *Engine {
 	}
 }
 
+// SetTempDir updates the temporary directory used for FFmpeg intermediate files and TMPDIR.
+func (e *Engine) SetTempDir(dir string) {
+	if e == nil {
+		return
+	}
+	e.tempDirMu.Lock()
+	e.tempDir = strings.TrimSpace(dir)
+	e.tempDirMu.Unlock()
+}
+
+// TempDir returns the configured temporary directory for FFmpeg intermediate files.
+func (e *Engine) TempDir() string {
+	if e == nil {
+		return ""
+	}
+	e.tempDirMu.RLock()
+	defer e.tempDirMu.RUnlock()
+	return e.tempDir
+}
+
 // cleanFFmpegEnv returns a minimal environment for FFmpeg subprocesses so host bridge
 // credentials (MP_HOST_TOKEN, MP_HOST_SOCKET, etc.) are never inherited.
-func cleanFFmpegEnv() []string {
+func cleanFFmpegEnv(tempDir string) []string {
+	td := strings.TrimSpace(tempDir)
 	allowed := []string{"PATH", "HOME", "TMPDIR", "TZ"}
 	env := make([]string, 0, len(allowed))
 	for _, key := range allowed {
+		if key == "TMPDIR" && td != "" {
+			env = append(env, "TMPDIR="+td)
+			continue
+		}
 		if v, ok := os.LookupEnv(key); ok {
 			env = append(env, key+"="+v)
 		}
 	}
 	return env
+}
+
+func (e *Engine) invalidateCapCache(path string) {
+	if path == "" {
+		return
+	}
+	e.capMu.Lock()
+	delete(e.capCache, path)
+	e.capMu.Unlock()
 }
 
 func (e *Engine) resolveFFmpeg(override string) string {
@@ -123,7 +162,11 @@ func (e *Engine) probeCapabilities(ctx context.Context, override string) EngineC
 
 	e.capMu.Lock()
 	if cached, ok := e.capCache[path]; ok {
-		if !cached.failed || time.Since(cached.cachedAt) < ffmpegProbeFailTTL {
+		ttl := ffmpegProbeSuccessTTL
+		if cached.failed {
+			ttl = ffmpegProbeFailTTL
+		}
+		if time.Since(cached.cachedAt) < ttl {
 			e.capMu.Unlock()
 			return cached.caps
 		}
@@ -137,7 +180,7 @@ func (e *Engine) probeCapabilities(ctx context.Context, override string) EngineC
 	defer cancel()
 
 	cmd := exec.CommandContext(probeCtx, path, "-hide_banner", "-encoders")
-	cmd.Env = cleanFFmpegEnv()
+	cmd.Env = cleanFFmpegEnv(e.TempDir())
 	out, err := cmd.Output()
 	if err != nil {
 		// Never cache a caller-canceled probe permanently.
@@ -576,7 +619,11 @@ func (e *Engine) streamRawToFFmpeg(
 	runCtx, cancel := context.WithTimeout(ctx, ffmpegEncodeTimeout)
 	defer cancel()
 
-	tmpFile, err := os.CreateTemp("", "mcg-render-*"+ext)
+	tempDir := e.TempDir()
+	if tempDir != "" {
+		_ = os.MkdirAll(tempDir, 0o755)
+	}
+	tmpFile, err := os.CreateTemp(tempDir, "mcg-render-*"+ext)
 	if err != nil {
 		return nil, err
 	}
@@ -586,7 +633,7 @@ func (e *Engine) streamRawToFFmpeg(
 
 	args := append(append([]string{}, baseArgs...), outPath)
 	cmd := exec.CommandContext(runCtx, ffmpegPath, args...)
-	cmd.Env = cleanFFmpegEnv()
+	cmd.Env = cleanFFmpegEnv(tempDir)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, err
@@ -596,6 +643,9 @@ func (e *Engine) streamRawToFFmpeg(
 	cmd.Stderr = &stderr
 
 	if err := cmd.Start(); err != nil {
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, exec.ErrNotFound) {
+			e.invalidateCapCache(ffmpegPath)
+		}
 		return nil, err
 	}
 

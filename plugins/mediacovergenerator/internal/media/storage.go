@@ -180,7 +180,7 @@ func (s *Storage) ListHistory(libraryKey string, limit int) []HistoryEntry {
 		if filter != "" && item.LibraryKey != filter && item.LibraryName != filter {
 			continue
 		}
-		if !fileExists(filepath.Join(s.outputDir, item.File)) {
+		if !isRegularFileWithin(s.outputDir, filepath.Join(s.outputDir, item.File)) {
 			continue
 		}
 		out = append(out, item)
@@ -196,7 +196,7 @@ func (s *Storage) LatestCoverForLibrary(libraryKey string) (HistoryEntry, bool) 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, item := range s.history {
-		if item.LibraryKey == libraryKey && fileExists(filepath.Join(s.outputDir, item.File)) {
+		if item.LibraryKey == libraryKey && isRegularFileWithin(s.outputDir, filepath.Join(s.outputDir, item.File)) {
 			return item, true
 		}
 	}
@@ -226,6 +226,9 @@ func (s *Storage) ReadSavedCover(filename string) ([]byte, string, error) {
 		return nil, "", errors.New("非法文件名")
 	}
 	full := filepath.Join(s.outputDir, base)
+	if _, err := lstatRegularFile(s.outputDir, full); err != nil {
+		return nil, "", err
+	}
 	raw, err := os.ReadFile(full)
 	if err != nil {
 		return nil, "", err
@@ -247,7 +250,7 @@ func (s *Storage) DeleteSavedCover(filename string) error {
 	defer s.mu.Unlock()
 
 	full := filepath.Join(s.outputDir, base)
-	if err := os.Remove(full); err != nil && !os.IsNotExist(err) {
+	if err := safeRemoveRegularFile(s.outputDir, full); err != nil && !os.IsNotExist(err) {
 		return err
 	}
 	kept := make([]HistoryEntry, 0, len(s.history))
@@ -341,10 +344,14 @@ func (s *Storage) ListMaterialPaths(libraryKey string) []string {
 	}
 	var out []string
 	for _, e := range entries {
-		if e.IsDir() || !isAllowedImageExt(e.Name()) {
+		if e.IsDir() || e.Type()&os.ModeSymlink != 0 || !isAllowedImageExt(e.Name()) {
 			continue
 		}
-		out = append(out, filepath.Join(dir, e.Name()))
+		full := filepath.Join(dir, e.Name())
+		if _, err := lstatRegularFile(s.materialsDir, full); err != nil {
+			continue
+		}
+		out = append(out, full)
 	}
 	sort.Strings(out)
 	return out
@@ -385,7 +392,7 @@ func (s *Storage) CleanCache(scope, libraryKey string) (int, error) {
 				if e.IsDir() || e.Name() == "history.json" {
 					continue
 				}
-				if os.Remove(filepath.Join(s.outputDir, e.Name())) == nil {
+				if safeRemoveRegularFile(s.outputDir, filepath.Join(s.outputDir, e.Name())) == nil {
 					removed++
 				}
 			}
@@ -394,8 +401,11 @@ func (s *Storage) CleanCache(scope, libraryKey string) (int, error) {
 			kept := make([]HistoryEntry, 0, len(s.history))
 			for _, item := range s.history {
 				if item.LibraryKey == libFilter || item.LibraryName == libFilter {
-					if os.Remove(filepath.Join(s.outputDir, item.File)) == nil {
-						removed++
+					base := sanitizeFilename(item.File)
+					if base != "" && base == item.File && isAllowedImageExt(base) {
+						if safeRemoveRegularFile(s.outputDir, filepath.Join(s.outputDir, base)) == nil {
+							removed++
+						}
 					}
 				} else {
 					kept = append(kept, item)
@@ -411,7 +421,11 @@ func (s *Storage) CleanCache(scope, libraryKey string) (int, error) {
 			entries, _ := os.ReadDir(s.materialsDir)
 			for _, e := range entries {
 				full := filepath.Join(s.materialsDir, e.Name())
-				if e.IsDir() {
+				info, err := os.Lstat(full)
+				if err != nil || info.Mode()&os.ModeSymlink != 0 || !isPathWithinRoot(s.materialsDir, full) {
+					continue
+				}
+				if info.IsDir() {
 					removed += s.countDirImagesLocked(full)
 					_ = os.RemoveAll(full)
 				} else if os.Remove(full) == nil {
@@ -419,9 +433,30 @@ func (s *Storage) CleanCache(scope, libraryKey string) (int, error) {
 				}
 			}
 		} else {
-			dir := filepath.Join(s.materialsDir, config.SafeFileKey(libFilter))
-			removed += s.countDirImagesLocked(dir)
-			_ = os.RemoveAll(dir)
+			safeKey := config.SafeFileKey(libFilter)
+			if safeKey == "default" && !strings.EqualFold(libFilter, "default") {
+				return 0, fmt.Errorf("无效的媒体库标识: %q", libFilter)
+			}
+			dir := filepath.Join(s.materialsDir, safeKey)
+			if !isPathWithinRoot(s.materialsDir, dir) {
+				return 0, errors.New("素材清理路径越界")
+			}
+			info, err := os.Lstat(dir)
+			if err != nil {
+				if !os.IsNotExist(err) {
+					return 0, err
+				}
+			} else {
+				if info.Mode()&os.ModeSymlink != 0 {
+					return 0, errors.New("拒绝删除符号链接目录")
+				}
+				if info.IsDir() {
+					removed += s.countDirImagesLocked(dir)
+					if rmErr := os.RemoveAll(dir); rmErr != nil {
+						return removed, rmErr
+					}
+				}
+			}
 		}
 	}
 
@@ -440,13 +475,12 @@ func (s *Storage) CleanCache(scope, libraryKey string) (int, error) {
 // Stats returns cache usage statistics.
 func (s *Storage) Stats(maxCacheMB int, fm *FontManager) CacheStats {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 
 	var totalBytes int64
 	coverCount := 0
 	if entries, err := os.ReadDir(s.outputDir); err == nil {
 		for _, e := range entries {
-			if e.IsDir() || !isAllowedImageExt(e.Name()) {
+			if e.IsDir() || e.Type()&os.ModeSymlink != 0 || !isAllowedImageExt(e.Name()) {
 				continue
 			}
 			if info, err := e.Info(); err == nil {
@@ -458,7 +492,7 @@ func (s *Storage) Stats(maxCacheMB int, fm *FontManager) CacheStats {
 
 	materialCount := 0
 	_ = filepath.WalkDir(s.materialsDir, func(path string, d os.DirEntry, err error) error {
-		if err != nil || d.IsDir() || !isAllowedImageExt(d.Name()) {
+		if err != nil || d.IsDir() || d.Type()&os.ModeSymlink != 0 || !isAllowedImageExt(d.Name()) {
 			return nil
 		}
 		if info, infoErr := d.Info(); infoErr == nil {
@@ -467,6 +501,7 @@ func (s *Storage) Stats(maxCacheMB int, fm *FontManager) CacheStats {
 		}
 		return nil
 	})
+	s.mu.Unlock()
 
 	fontCount := 0
 	if fm != nil {
@@ -555,7 +590,10 @@ func (s *Storage) enforcePerLibraryLimitLocked(libraryKey string, limit int) {
 		if item.LibraryKey == libraryKey {
 			count++
 			if count > limit {
-				_ = os.Remove(filepath.Join(s.outputDir, item.File))
+				base := sanitizeFilename(item.File)
+				if base != "" && base == item.File && isAllowedImageExt(base) {
+					_ = safeRemoveRegularFile(s.outputDir, filepath.Join(s.outputDir, base))
+				}
 				continue
 			}
 		}
@@ -584,7 +622,10 @@ func (s *Storage) evictHistoryUntilLocked(maxHistoryBytes int64) {
 	for total > maxHistoryBytes && len(s.history) > 0 {
 		last := s.history[len(s.history)-1]
 		s.history = s.history[:len(s.history)-1]
-		_ = os.Remove(filepath.Join(s.outputDir, last.File))
+		base := sanitizeFilename(last.File)
+		if base != "" && base == last.File && isAllowedImageExt(base) {
+			_ = safeRemoveRegularFile(s.outputDir, filepath.Join(s.outputDir, base))
+		}
 		total -= last.SizeBytes
 	}
 }
@@ -702,8 +743,76 @@ func (s *Storage) loadHistoryLocked() {
 	}
 	var list []HistoryEntry
 	if json.Unmarshal(raw, &list) == nil {
-		s.history = list
+		filtered := make([]HistoryEntry, 0, len(list))
+		for _, item := range list {
+			base := sanitizeFilename(item.File)
+			if base == "" || base != item.File || !isAllowedImageExt(base) {
+				continue
+			}
+			filtered = append(filtered, item)
+		}
+		s.history = filtered
 	}
+}
+
+// isPathWithinRoot verifies that target resolves strictly inside root via filepath.Rel.
+func isPathWithinRoot(root, target string) bool {
+	if strings.TrimSpace(root) == "" || strings.TrimSpace(target) == "" {
+		return false
+	}
+	absRoot, err1 := filepath.Abs(root)
+	absTarget, err2 := filepath.Abs(target)
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	rel, err := filepath.Rel(absRoot, absTarget)
+	if err != nil {
+		return false
+	}
+	if rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) || filepath.IsAbs(rel) {
+		return false
+	}
+	return true
+}
+
+// lstatRegularFile verifies target is within root, is not a symlink, and is a regular file.
+func lstatRegularFile(root, target string) (os.FileInfo, error) {
+	if !isPathWithinRoot(root, target) {
+		return nil, errors.New("文件路径越界")
+	}
+	info, err := os.Lstat(target)
+	if err != nil {
+		return nil, err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return nil, errors.New("拒绝访问符号链接")
+	}
+	if !info.Mode().IsRegular() {
+		return nil, errors.New("目标不是常规文件")
+	}
+	return info, nil
+}
+
+func isRegularFileWithin(root, target string) bool {
+	info, err := lstatRegularFile(root, target)
+	return err == nil && info.Size() > 0
+}
+
+func safeRemoveRegularFile(root, target string) error {
+	if !isPathWithinRoot(root, target) {
+		return errors.New("删除路径越界")
+	}
+	info, err := os.Lstat(target)
+	if err != nil {
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return errors.New("拒绝删除符号链接")
+	}
+	if info.IsDir() {
+		return errors.New("拒绝删除目录")
+	}
+	return os.Remove(target)
 }
 
 func (s *Storage) saveHistoryLocked() {

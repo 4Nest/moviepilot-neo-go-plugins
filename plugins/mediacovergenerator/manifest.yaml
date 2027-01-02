@@ -4,7 +4,7 @@ id: MediaCoverGenerator
 storage_namespace: MediaCoverGenerator
 name: 动态封面工坊
 version: 1.0.0
-min_core_version: "1.0.18-0"
+min_core_version: "1.0.18"
 description: 为 Emby / Jellyfin 媒体库自动生成 01-16 电影级动态（GIF / Animated WebP）与静态海报封面，内置智能选图、排版工坊与定时风格轮换。
 author: Kioo (Go native port)
 author_url: https://github.com/wio-ki/MoviePilot-Plugins

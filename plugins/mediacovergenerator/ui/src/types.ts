@@ -177,7 +177,9 @@ export interface TaskState {
   total: number
   current: string
   library: string
+  message: string
   last_error: string
+  warnings: string[]
 }
 
 export interface WorkshopState {

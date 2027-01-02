@@ -134,6 +134,11 @@ func (p *Plugin) handleActionDashboard(ctx context.Context) *pluginsdk.ActionRes
 		lastUpdated = state.Task.FinishedAt
 	}
 
+	discoveryErrorSummary := ""
+	if strings.TrimSpace(state.DiscoveryError) != "" {
+		discoveryErrorSummary = "媒体服务器连接或媒体库同步异常，请在管理面板查看详情"
+	}
+
 	return pluginsdk.OK(map[string]any{
 		"enabled":             cfg.Enabled,
 		"status_text":         statusText,
@@ -144,7 +149,7 @@ func (p *Plugin) handleActionDashboard(ctx context.Context) *pluginsdk.ActionRes
 		"encoder_summary":     encoderSummary,
 		"cache_summary":       cacheSummary,
 		"last_updated":        lastUpdated,
-		"discovery_error":     state.DiscoveryError,
+		"discovery_error":     discoveryErrorSummary,
 	})
 }
 

@@ -396,7 +396,14 @@ export function LibraryCustomizeModal({
                     <Label>排序策略覆盖</Label>
                     <Select
                       value={sortBy}
-                      onValueChange={setSortBy}
+                      onValueChange={(nextSort: string) => {
+                        setSortBy(nextSort)
+                        itemsReqSeqRef.current += 1
+                        setItemsAttempted(false)
+                        setItems([])
+                        setItemsTotal(0)
+                        setItemsError('')
+                      }}
                       options={LIB_SORT_BY_OPTIONS}
                     />
                   </div>

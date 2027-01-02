@@ -383,7 +383,7 @@ func (p *Plugin) isAuthorizedChatAdmin(ctx context.Context, channel, source, use
 	src := strings.ToLower(strings.TrimSpace(source))
 
 	switch {
-	case ch == "telegram" || strings.Contains(ch, "telegram") || strings.Contains(src, "telegram"):
+	case ch == "telegram" || (ch == "" && src == "telegram"):
 		checker, ok := host.(tgApproverBridge)
 		if !ok {
 			return false
@@ -449,7 +449,9 @@ func (p *Plugin) handlePluginAction(ctx context.Context, payload map[string]any)
 			"userid":   data.UserID,
 			"username": data.Username,
 		})
-		p.replyChat(ctx, data.Channel, data.ChatID, data.UserID, "", "动态封面工坊", chatPermissionDenied, nil)
+		if p.allowUnauthReply(data.Channel, data.ChatID, data.UserID) {
+			p.replyChat(ctx, data.Channel, data.ChatID, data.UserID, "", "动态封面工坊", chatPermissionDenied, nil)
+		}
 		return nil
 	}
 
@@ -522,7 +524,9 @@ func (p *Plugin) handleMessageAction(ctx context.Context, payload map[string]any
 			"userid":   userID,
 			"username": username,
 		})
-		p.replyChat(ctx, firstNonEmpty(channel, source), chatID, userID, "", "动态封面工坊", chatPermissionDenied, nil)
+		if p.allowUnauthReply(firstNonEmpty(channel, source), chatID, userID) {
+			p.replyChat(ctx, firstNonEmpty(channel, source), chatID, userID, "", "动态封面工坊", chatPermissionDenied, nil)
+		}
 		return nil
 	}
 
@@ -650,6 +654,37 @@ func (p *Plugin) sendInteractiveMenuPage(ctx context.Context, channel, chatID, u
 	buttons = append(buttons, navRow)
 
 	p.replyChat(ctx, channel, chatID, userID, messageID, "动态封面工坊", text, buttons)
+}
+
+const (
+	unauthReplyCooldown   = 60 * time.Second
+	maxUnauthReplyEntries = 256
+)
+
+func (p *Plugin) allowUnauthReply(channel, chatID, userID string) bool {
+	key := strings.ToLower(strings.TrimSpace(channel)) + "|" + firstNonEmpty(chatID, userID)
+	now := time.Now()
+
+	p.unauthReplyMu.Lock()
+	defer p.unauthReplyMu.Unlock()
+	if p.unauthReplyLast == nil {
+		p.unauthReplyLast = map[string]time.Time{}
+	}
+	if last, ok := p.unauthReplyLast[key]; ok && now.Sub(last) < unauthReplyCooldown {
+		return false
+	}
+	if len(p.unauthReplyLast) >= maxUnauthReplyEntries {
+		for k, ts := range p.unauthReplyLast {
+			if now.Sub(ts) >= unauthReplyCooldown {
+				delete(p.unauthReplyLast, k)
+			}
+		}
+		if len(p.unauthReplyLast) >= maxUnauthReplyEntries {
+			p.unauthReplyLast = map[string]time.Time{}
+		}
+	}
+	p.unauthReplyLast[key] = now
+	return true
 }
 
 func (p *Plugin) replyChat(ctx context.Context, channel, chatID, userID, messageID, title, text string, buttons [][]pluginsdk.NotifyButton) {

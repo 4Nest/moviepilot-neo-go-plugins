@@ -91,7 +91,7 @@ func (fm *FontManager) ListFonts() FontInventory {
 	}
 	for _, bf := range builtinFonts {
 		full := filepath.Join(fm.bundledDir, bf.file)
-		if info, err := os.Stat(full); err == nil && !info.IsDir() && info.Size() > 0 {
+		if info, err := lstatRegularFile(fm.bundledDir, full); err == nil && info.Size() > 0 {
 			opt := FontOption{
 				ID:      bf.id,
 				Name:    bf.name,
@@ -111,11 +111,14 @@ func (fm *FontManager) ListFonts() FontInventory {
 	entries, err := os.ReadDir(fm.uploadDir)
 	if err == nil {
 		for _, e := range entries {
-			if e.IsDir() {
+			if e.IsDir() || e.Type()&os.ModeSymlink != 0 {
 				continue
 			}
 			name := e.Name()
 			if !isAllowedFontExt(name) {
+				continue
+			}
+			if !isRegularFileWithin(fm.uploadDir, filepath.Join(fm.uploadDir, name)) {
 				continue
 			}
 			opt := FontOption{
@@ -273,20 +276,20 @@ func (fm *FontManager) resolveSingle(custom, preset, fallback string) string {
 		for _, bf := range builtinFonts {
 			if strings.EqualFold(c, bf.id) || strings.EqualFold(c, bf.file) {
 				p := filepath.Join(fm.bundledDir, bf.file)
-				if fileExists(p) {
+				if isRegularFileWithin(fm.bundledDir, p) {
 					return p
 				}
 			}
 		}
-		// Match uploaded font filename safely.
+		// Match uploaded font filename safely (rejecting symlinks and root escapes).
 		base := sanitizeFilename(c)
 		if base != "" && isAllowedFontExt(base) {
 			p := filepath.Join(fm.uploadDir, base)
-			if fileExists(p) {
+			if isRegularFileWithin(fm.uploadDir, p) {
 				return p
 			}
 			pBundled := filepath.Join(fm.bundledDir, base)
-			if fileExists(pBundled) {
+			if isRegularFileWithin(fm.bundledDir, pBundled) {
 				return pBundled
 			}
 		}
@@ -296,16 +299,11 @@ func (fm *FontManager) resolveSingle(custom, preset, fallback string) string {
 
 func (fm *FontManager) findFirstExisting(paths ...string) string {
 	for _, p := range paths {
-		if p != "" && fileExists(p) {
+		if p != "" && isRegularFileWithin(fm.bundledDir, p) {
 			return p
 		}
 	}
 	return ""
-}
-
-func fileExists(p string) bool {
-	info, err := os.Stat(p)
-	return err == nil && !info.IsDir() && info.Size() > 0
 }
 
 func isAllowedFontExt(name string) bool {

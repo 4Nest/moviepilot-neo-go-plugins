@@ -99,6 +99,15 @@ type Plugin struct {
 	taskSeq    uint64
 	libStatus  map[string]LibraryRunStatus
 
+	kvSaveMu      sync.Mutex
+	kvSavePending bool
+	kvSaveRunning bool
+
+	previewSem chan struct{}
+
+	unauthReplyMu   sync.Mutex
+	unauthReplyLast map[string]time.Time
+
 	debounceMu         sync.Mutex
 	debounceTimer      *time.Timer
 	pendingMedia       map[string]pendingMediaEntry
@@ -130,6 +139,8 @@ func New() *Plugin {
 		tempDir = os.TempDir()
 	}
 	ffmpegPath := detectFFmpegPath()
+	engine := render.NewEngine(ffmpegPath)
+	engine.SetTempDir(tempDir)
 
 	p := &Plugin{
 		cfg: config.DefaultConfig(),
@@ -145,9 +156,11 @@ func New() *Plugin {
 		tempDir:            tempDir,
 		ffmpegPath:         ffmpegPath,
 		manifest:           loadManifestOrFallback(pluginDir),
-		engine:             render.NewEngine(ffmpegPath),
+		engine:             engine,
 		exampleCache:       map[int][]byte{},
 		libStatus:          map[string]LibraryRunStatus{},
+		previewSem:         make(chan struct{}, 2),
+		unauthReplyLast:    map[string]time.Time{},
 		pendingMedia:       map[string]pendingMediaEntry{},
 		pendingLibs:        map[string]time.Time{},
 		debounceRetryDelay: defaultDebounceRetryDelay,
@@ -168,6 +181,9 @@ func NewForTest(host media.HostBridge, pluginDir, dataDir string, engine *render
 	fm := media.NewFontManager(pluginDir, dataDir)
 	if engine == nil {
 		engine = render.NewEngine(detectFFmpegPath())
+	}
+	if engine.TempDir() == "" {
+		engine.SetTempDir(dataDir)
 	}
 	cfg := config.DefaultConfig()
 	svc := media.NewService(host, st, fm)
@@ -191,6 +207,8 @@ func NewForTest(host media.HostBridge, pluginDir, dataDir string, engine *render
 		engine:             engine,
 		exampleCache:       map[int][]byte{},
 		libStatus:          map[string]LibraryRunStatus{},
+		previewSem:         make(chan struct{}, 2),
+		unauthReplyLast:    map[string]time.Time{},
 		pendingMedia:       map[string]pendingMediaEntry{},
 		pendingLibs:        map[string]time.Time{},
 		debounceRetryDelay: defaultDebounceRetryDelay,
@@ -267,9 +285,12 @@ func (p *Plugin) Init(ctx context.Context, host *pluginsdk.HostClient, req plugi
 	if td := strings.TrimSpace(req.TempDir); td != "" {
 		p.tempDir = td
 	}
-	if ff := detectFFmpegPath(); ff != "" && ff != p.ffmpegPath {
+	if ff := detectFFmpegPath(); ff != p.ffmpegPath {
 		p.ffmpegPath = ff
 		p.engine = render.NewEngine(ff)
+	}
+	if p.engine != nil {
+		p.engine.SetTempDir(p.tempDir)
 	}
 	nav := p.manifest.SidebarNav
 	p.hostMu.Unlock()
@@ -517,7 +538,11 @@ func (p *Plugin) buildDynamicCrons(cfg config.Config) []pluginsdk.CronJobSpec {
 }
 
 func (p *Plugin) loadLibraryStatuses(host media.HostBridge) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	lifeCtx := p.lifecycleContext()
+	if lifeCtx.Err() != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(lifeCtx, 5*time.Second)
 	defer cancel()
 	var loaded map[string]LibraryRunStatus
 	ok, err := host.KVGet(ctx, kvKeyLibraryStatuses, &loaded)
@@ -533,22 +558,55 @@ func (p *Plugin) loadLibraryStatuses(host media.HostBridge) {
 	p.taskMu.Unlock()
 }
 
+// saveLibraryStatusesAsync serializes KV persistence through a single-flight coalescing worker
+// bound to p.lifecycleContext(), preventing out-of-order stale snapshots from overwriting newer state.
 func (p *Plugin) saveLibraryStatusesAsync() {
-	host := p.getHost()
-	if host == nil {
+	if p.getHost() == nil {
 		return
 	}
-	p.taskMu.Lock()
-	snap := make(map[string]LibraryRunStatus, len(p.libStatus))
-	for k, v := range p.libStatus {
-		snap[k] = v
+	p.kvSaveMu.Lock()
+	p.kvSavePending = true
+	if p.kvSaveRunning {
+		p.kvSaveMu.Unlock()
+		return
 	}
-	p.taskMu.Unlock()
+	p.kvSaveRunning = true
+	p.kvSaveMu.Unlock()
 
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = host.KVSet(ctx, kvKeyLibraryStatuses, snap)
+		for {
+			p.kvSaveMu.Lock()
+			if !p.kvSavePending {
+				p.kvSaveRunning = false
+				p.kvSaveMu.Unlock()
+				return
+			}
+			p.kvSavePending = false
+			p.kvSaveMu.Unlock()
+
+			lifeCtx := p.lifecycleContext()
+			if lifeCtx.Err() != nil {
+				p.kvSaveMu.Lock()
+				p.kvSaveRunning = false
+				p.kvSaveMu.Unlock()
+				return
+			}
+			host := p.getHost()
+			if host == nil {
+				continue
+			}
+
+			p.taskMu.Lock()
+			snap := make(map[string]LibraryRunStatus, len(p.libStatus))
+			for k, v := range p.libStatus {
+				snap[k] = v
+			}
+			p.taskMu.Unlock()
+
+			ctx, cancel := context.WithTimeout(lifeCtx, 5*time.Second)
+			_ = host.KVSet(ctx, kvKeyLibraryStatuses, snap)
+			cancel()
+		}
 	}()
 }
 

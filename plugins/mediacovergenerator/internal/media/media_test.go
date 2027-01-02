@@ -632,3 +632,118 @@ func TestServiceSetHostRaceSafe(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestStoragePathHardeningHistorySymlinkAndCleanCache(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink test is unix-only")
+	}
+	_, file, _, _ := runtime.Caller(0)
+	pluginDir := filepath.Clean(filepath.Join(filepath.Dir(file), "..", ".."))
+	root := t.TempDir()
+	dataDir := filepath.Join(root, "data")
+	outsideFile := filepath.Join(root, "outside.jpg")
+	outsideFont := filepath.Join(root, "outside.ttf")
+	validJPG := makeTestJPEG(160, 240, true)
+
+	if err := os.WriteFile(outsideFile, validJPG, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fontRaw, err := os.ReadFile(filepath.Join(pluginDir, "assets", "fonts", "anton.ttf"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(outsideFont, fontRaw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Seed malicious history.json with path traversal and non-image entries before constructing Storage.
+	outputDir := filepath.Join(dataDir, "output")
+	if err := os.MkdirAll(outputDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(outputDir, "good.jpg"), validJPG, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	maliciousHistory := `[
+		{"file": "../../outside.jpg", "library_key": "emby1::lib1"},
+		{"file": "sub/escape.jpg", "library_key": "emby1::lib1"},
+		{"file": "evil.txt", "library_key": "emby1::lib1"},
+		{"file": "good.jpg", "library_key": "emby1::lib1"}
+	]`
+	if err := os.WriteFile(filepath.Join(outputDir, "history.json"), []byte(maliciousHistory), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	st := NewStorage(dataDir)
+	hist := st.ListHistory("", 10)
+	if len(hist) != 1 || hist[0].File != "good.jpg" {
+		t.Fatalf("expected only sanitized good.jpg in history, got %+v", hist)
+	}
+	// Cleaning library history must never remove outsideFile.
+	if _, err := st.CleanCache("history", "emby1::lib1"); err != nil {
+		t.Fatalf("CleanCache history failed: %v", err)
+	}
+	if _, err := os.Stat(outsideFile); err != nil {
+		t.Fatalf("outsideFile should remain untouched after CleanCache: %v", err)
+	}
+
+	// 2. Symlink in output/ must be rejected by ReadSavedCover and DeleteSavedCover.
+	symCover := filepath.Join(outputDir, "link.jpg")
+	if err := os.Symlink(outsideFile, symCover); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := st.ReadSavedCover("link.jpg"); err == nil {
+		t.Fatal("expected ReadSavedCover to reject symlink")
+	}
+	if err := st.DeleteSavedCover("link.jpg"); err == nil {
+		t.Fatal("expected DeleteSavedCover to reject symlink")
+	}
+	if _, err := os.Stat(outsideFile); err != nil {
+		t.Fatalf("outsideFile must not be removed via symlink delete: %v", err)
+	}
+
+	// 3. Symlink in materials/ must be skipped by ListMaterialPaths and loadUploadedMaterials.
+	matDir := filepath.Join(dataDir, "materials", config.SafeFileKey("emby1::lib1"))
+	if err := os.MkdirAll(matDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideFile, filepath.Join(matDir, "sym.jpg")); err != nil {
+		t.Fatal(err)
+	}
+	if paths := st.ListMaterialPaths("emby1::lib1"); len(paths) != 0 {
+		t.Fatalf("expected symlink material to be excluded, got %v", paths)
+	}
+	svc := NewService(nil, st, nil)
+	if imgs := svc.loadUploadedMaterials("emby1::lib1", 4, NewPixelBudget(0)); len(imgs) != 0 {
+		t.Fatalf("expected loadUploadedMaterials to skip symlinks, got %d", len(imgs))
+	}
+
+	// 4. Symlink in fonts/ must be rejected by FontManager.resolveSingle.
+	fm := NewFontManager(pluginDir, dataDir)
+	if err := os.MkdirAll(filepath.Join(dataDir, "fonts"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideFont, filepath.Join(dataDir, "fonts", "escape.ttf")); err != nil {
+		t.Fatal(err)
+	}
+	resolved := fm.resolveSingle("escape.ttf", "", "fallback.ttf")
+	if resolved != "fallback.ttf" {
+		t.Fatalf("expected symlink font to be rejected and fall back, got %q", resolved)
+	}
+
+	// 5. CleanCache("materials", "...") must reject invalid filter instead of deleting materials/default.
+	defaultMatDir := filepath.Join(dataDir, "materials", "default")
+	if err := os.MkdirAll(defaultMatDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	defaultImg := filepath.Join(defaultMatDir, "keep.jpg")
+	if err := os.WriteFile(defaultImg, validJPG, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CleanCache("materials", "..."); err == nil {
+		t.Fatal("expected CleanCache(materials, '...') to fail instead of wiping default")
+	}
+	if _, err := os.Stat(defaultImg); err != nil {
+		t.Fatalf("materials/default/keep.jpg was unexpectedly deleted: %v", err)
+	}
+}

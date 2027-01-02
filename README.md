@@ -20,6 +20,7 @@
 | `plugins/ranksubscribe` | `RankSubscribe` | 多平台榜单自动订阅与媒体库查重熔断 |
 | `plugins/seedcleaner` | `SeedCleaner` | 基于云盘/整理状态的安全自动辅种与做种清理 |
 | `plugins/smartrename` | `SmartRename` | 规则驱动的智能重命名与模板沙盒推演 |
+| `plugins/subscribeassistant` | `SubscribeAssistantEnhanced` | 订阅全生命周期守护：完结守卫、待定/暂停、下载监控、洗版/纠错、识别增强与 ESM 工作台 |
 | `plugins/wechatforward` | `WeChatForward` | 企业微信消息转发与交互指令路由 |
 
 ## 本地开发与校验

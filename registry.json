@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "name": "MoviePilot 官方插件源",
-  "updated_at": "2027-01-02T11:58:44Z",
+  "updated_at": "2027-01-02T12:02:26Z",
   "verified_publishers": [
     {
       "id": "infinitypacer",
@@ -200,6 +200,53 @@
           "url": "https://github.com/4Nest/moviepilot-neo-go-plugins/releases/download/plugins-dist/DoubanRankPlus-2.0.0-linux-arm64.tar.gz",
           "sha256": "ca2d3fc5d60565f8dad6eea8435f131b47fadf6eee4e1d1f26d9aaa11c68d2fb",
           "size": 3598449
+        }
+      }
+    },
+    {
+      "id": "DoubanSync",
+      "name": "豆瓣想看",
+      "version": "1.1.1",
+      "api_version": 1,
+      "runtime": "binary",
+      "description": "填写豆瓣用户 ID，自动抓取豆瓣「想看」列表并识别后添加到 MoviePilot-Neo 订阅；支持 Cron 定时、同步天数、历史去重、媒体库与订阅查重、运行诊断与通知。移植自 MoviePilot 原版插件「豆瓣想看（DoubanSync）」，感谢原作者 jxxghp、dwhmofly。",
+      "author": "Kev1nT (Neo 移植)",
+      "author_url": "https://github.com/Kev1nT/mp-neo-plugins",
+      "icon": "icon.svg",
+      "label": "豆瓣,想看,订阅",
+      "min_core_version": "1.0.17",
+      "permissions": [
+        "config:read",
+        "config:write",
+        "subscribe:read",
+        "subscribe:write",
+        "mediaserver:read",
+        "media:recognize",
+        "metadata:read",
+        "notify:send",
+        "ui:esm"
+      ],
+      "requires": {},
+      "artifacts": {
+        "darwin/arm64": {
+          "url": "https://github.com/4Nest/moviepilot-neo-go-plugins/releases/download/plugins-dist/DoubanSync-1.1.1-darwin-arm64.tar.gz",
+          "sha256": "e1f5b95dd3bb6a8dc2276a2b845984fb8ed9ade94aa5ba392964cf29845598ce",
+          "size": 3455299
+        },
+        "linux/amd64": {
+          "url": "https://github.com/4Nest/moviepilot-neo-go-plugins/releases/download/plugins-dist/DoubanSync-1.1.1-linux-amd64.tar.gz",
+          "sha256": "4b7bea99ae66ded385be9da674884913d6bd54f45ef35785cabd30f0235b8198",
+          "size": 3691920
+        },
+        "linux/arm/v7": {
+          "url": "https://github.com/4Nest/moviepilot-neo-go-plugins/releases/download/plugins-dist/DoubanSync-1.1.1-linux-armv7.tar.gz",
+          "sha256": "cab13f8e95c62173ead763bc0ac5b7c99edbebaf9ed4dc639079da845ad30396",
+          "size": 3559637
+        },
+        "linux/arm64": {
+          "url": "https://github.com/4Nest/moviepilot-neo-go-plugins/releases/download/plugins-dist/DoubanSync-1.1.1-linux-arm64.tar.gz",
+          "sha256": "25747083bb4c571178465b1b053e7691ce9de7c98851279b1d7f7d7023e98761",
+          "size": 3331006
         }
       }
     },

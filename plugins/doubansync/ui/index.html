@@ -8,7 +8,7 @@
   <style>
 
     /* ------------------------------------------------------------------
-       BrushFlow 工作台 —— 对齐 MoviePilot-Neo Quiet Workbench
+       DoubanSync 豆瓣想看工作台 —— 对齐 MoviePilot-Neo Quiet Workbench
        · 颜色全部来自宿主推送的 CSS 变量，未连接时回退到 Neo 默认主题
        · 哑光表面 / 发丝描边 / 6-8-12 圆角 / 13px 正文 / 无渐变发光
        ------------------------------------------------------------------ */
@@ -881,7 +881,7 @@
         </button>
         <button type="button" class="btn primary" id="btn-save">
           <svg class="icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6L9 17l-5-5"/></svg>
-          保存配置
+          <span class="btn-label">保存配置</span>
         </button>
       </div>
     </header>
@@ -1004,6 +1004,15 @@
           .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
           .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
       }
+      function safeHttpUrl(value) {
+        const s = String(value == null ? '' : value).trim();
+        if (!s) return '';
+        try {
+          const u = new URL(s);
+          if (u.protocol === 'http:' || u.protocol === 'https:') return u.href;
+        } catch (e) {}
+        return '';
+      }
       function toast(kind, title, desc) {
         try {
           if (bridge && bridge.toast && typeof bridge.toast[kind] === 'function') {
@@ -1119,7 +1128,8 @@
           return;
         }
         body.innerHTML = list.map((h) => {
-          const poster = h.poster ? '<img class="history-poster" loading="lazy" referrerpolicy="no-referrer" src="' + esc(h.poster) + '" alt="" />' : '<div class="history-poster ph">暂无封面</div>';
+          const posterUrl = safeHttpUrl(h.poster);
+          const poster = posterUrl ? '<img class="history-poster" loading="lazy" referrerpolicy="no-referrer" src="' + esc(posterUrl) + '" alt="" />' : '<div class="history-poster ph">暂无封面</div>';
           const link = 'https://movie.douban.com/subject/' + encodeURIComponent(h.media_id || '') + '/';
           const title = '<a href="' + esc(link) + '" target="_blank" rel="noopener noreferrer">' + esc(h.title || h.media_id) + '</a>';
           const metaBits = [];
@@ -1179,24 +1189,27 @@
 
       function startPolling() {
         if (state.pollTimer) return;
-        state.pollTimer = setInterval(async () => {
+        const tick = async () => {
+          state.pollTimer = null;
           try {
             const d = await api('/status', { method: 'GET' });
             state.status = d;
             state.running = !!d.running;
             renderAll();
             if (!state.running) {
-              stopPolling();
               const last = d.last_run;
               if (last) toast('success', '同步完成', last.message || '');
+              return;
             }
           } catch (e) {
-            stopPolling();
+            return;
           }
-        }, 1500);
+          state.pollTimer = setTimeout(tick, 1500);
+        };
+        state.pollTimer = setTimeout(tick, 1500);
       }
       function stopPolling() {
-        if (state.pollTimer) { clearInterval(state.pollTimer); state.pollTimer = null; }
+        if (state.pollTimer) { clearTimeout(state.pollTimer); state.pollTimer = null; }
       }
 
       async function saveSettings() {
@@ -1209,8 +1222,10 @@
         }
         state.saving = true;
         const btn = $('btn-save');
-        const old = btn.textContent;
+        const labelEl = btn.querySelector('.btn-label');
+        const oldLabel = labelEl ? labelEl.textContent : '保存配置';
         btn.disabled = true;
+        if (labelEl) labelEl.textContent = '保存中…';
         try {
           const data = await api('/settings', { method: 'POST', body: formPayload() });
           state.formDirty = false;
@@ -1226,7 +1241,7 @@
         } finally {
           state.saving = false;
           btn.disabled = false;
-          btn.textContent = old;
+          if (labelEl) labelEl.textContent = oldLabel;
         }
       }
 

@@ -10,6 +10,8 @@ import (
 	"time"
 )
 
+const maxFeedItems = 500
+
 var (
 	reDoubanSubjectID = regexp.MustCompile(`/subject/(\d+)`)
 	reFeedPoster      = regexp.MustCompile(`(?is)<img[^>]+src=["']([^"']+)["']`)
@@ -43,7 +45,47 @@ type doubanFeedItem struct {
 	PubDate     string `xml:"pubDate"`
 }
 
-// parseDoubanFeed 解析豆瓣「我的收藏」RSS，只保留「想看」条目并提取豆瓣条目 ID。
+// sanitizeHTTPURL 仅放行显式 http:// 或 https:// 绝对 URL，拦截 javascript:/data:/相对路径等非法地址。
+func sanitizeHTTPURL(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	u, err := url.Parse(s)
+	if err != nil || u == nil {
+		return ""
+	}
+	if !strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https") {
+		return ""
+	}
+	if strings.TrimSpace(u.Host) == "" {
+		return ""
+	}
+	return s
+}
+
+// isAllowedDoubanMovieURL 仅放行豆瓣影视白名单域名与路径，拒绝读书/音乐及任意外部域名。
+func isAllowedDoubanMovieURL(raw string) bool {
+	s := strings.TrimSpace(raw)
+	u, err := url.Parse(s)
+	if err != nil || u == nil {
+		return false
+	}
+	if !strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https") {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	switch host {
+	case "movie.douban.com":
+		return strings.Contains(u.Path, "/subject/")
+	case "m.douban.com", "www.douban.com", "douban.com":
+		return strings.Contains(u.Path, "/movie/subject/")
+	default:
+		return false
+	}
+}
+
+// parseDoubanFeed 解析豆瓣「我的收藏」RSS，只保留「想看」影视条目并提取豆瓣条目 ID（上限 maxFeedItems 条）。
 func parseDoubanFeed(raw []byte) ([]FeedItem, error) {
 	cleaned := bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF})
 	var doc doubanFeedDoc
@@ -53,8 +95,15 @@ func parseDoubanFeed(raw []byte) ([]FeedItem, error) {
 	if err := dec.Decode(&doc); err != nil {
 		return nil, err
 	}
-	out := make([]FeedItem, 0, len(doc.Channel.Items))
+	capHint := len(doc.Channel.Items)
+	if capHint > maxFeedItems {
+		capHint = maxFeedItems
+	}
+	out := make([]FeedItem, 0, capHint)
 	for _, it := range doc.Channel.Items {
+		if len(out) >= maxFeedItems {
+			break
+		}
 		rawTitle := strings.TrimSpace(html.UnescapeString(it.Title))
 		runes := []rune(rawTitle)
 		if len(runes) < 3 || string(runes[:2]) != "想看" {
@@ -65,20 +114,17 @@ func parseDoubanFeed(raw []byte) ([]FeedItem, error) {
 			continue
 		}
 		link := strings.TrimSpace(it.Link)
+		if !isAllowedDoubanMovieURL(link) {
+			continue
+		}
 		doubanID := extractDoubanSubjectID(link)
 		if doubanID == "" {
 			continue
 		}
-		if u, err := url.Parse(link); err == nil && u != nil {
-			host := strings.ToLower(u.Hostname())
-			if strings.HasPrefix(host, "book.") || strings.HasPrefix(host, "music.") {
-				continue
-			}
-		}
 		nickname := strings.TrimSpace(firstNonEmpty(it.CreatorNS, it.Creator, it.Author))
 		poster := ""
 		if m := reFeedPoster.FindStringSubmatch(it.Description); len(m) >= 2 {
-			poster = strings.TrimSpace(html.UnescapeString(m[1]))
+			poster = sanitizeHTTPURL(html.UnescapeString(m[1]))
 		}
 		item := FeedItem{
 			RawTitle: rawTitle,

@@ -29,13 +29,13 @@ func TestNormalizeConfigDays(t *testing.T) {
 }
 
 func TestValidateCronExpr(t *testing.T) {
-	valid := []string{"", "*/30 * * * *", "0 8 * * *", "15,45 9-18 1-31 1,6,12 0-7", "*/15 * * * 1-5"}
+	valid := []string{"", "*/30 * * * *", "0 8 * * *", "15,45 9-18 1-31 1,6,12 0-7", "*/15 * * * 1-5", "0 9 * * MON-FRI"}
 	for _, expr := range valid {
 		if err := ValidateCronExpr(expr); err != nil {
 			t.Errorf("合法 Cron %q 被拒: %v", expr, err)
 		}
 	}
-	invalid := []string{"*/30 * * *", "60 * * * *", "* 24 * * *", "* * 0 * *", "*/0 * * * *"}
+	invalid := []string{"*/30 * * *", "60 * * * *", "* 24 * * *", "* * 0 * *", "*/0 * * * *", "*/60 * * * *"}
 	for _, expr := range invalid {
 		if err := ValidateCronExpr(expr); err == nil {
 			t.Errorf("非法 Cron %q 应被拒", expr)

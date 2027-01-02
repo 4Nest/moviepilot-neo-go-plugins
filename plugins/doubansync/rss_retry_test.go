@@ -88,3 +88,30 @@ func TestFetchDoubanFeedWithRetry_DoesNotRetry404(t *testing.T) {
 		t.Fatalf("404 不应重试，实际请求 %d 次", got)
 	}
 }
+
+func TestFetchDoubanFeedWithRetry_DoesNotRetryHost4xxErrors(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+	}{
+		{"host-400", errors.New("宿主返回错误 (400): bad request")},
+		{"host-403", errors.New("宿主返回错误 (403): forbidden")},
+		{"err-forbidden", pluginsdk.ErrForbidden},
+		{"err-policy", pluginsdk.ErrPolicyBlocked},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			host := &retryRSSHost{
+				fakeHost: &fakeHost{},
+				errs:     []error{tc.err},
+			}
+			_, err := fetchDoubanFeedWithRetry(context.Background(), host, "https://example.test/feed", false, time.Millisecond)
+			if err == nil {
+				t.Fatalf("预期返回错误")
+			}
+			if got := host.callCount(); got != 1 {
+				t.Fatalf("%s 不应重试，实际请求 %d 次", tc.name, got)
+			}
+		})
+	}
+}

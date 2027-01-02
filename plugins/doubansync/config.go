@@ -2,8 +2,11 @@ package main
 
 import (
 	"fmt"
+	"regexp"
 	"strconv"
 	"strings"
+
+	"github.com/4Nest/moviepilot-neo-go/pkg/pluginsdk"
 )
 
 const (
@@ -13,7 +16,10 @@ const (
 	defaultCronExpr   = "*/30 * * * *"
 	defaultDays       = 7
 	maxHistoryRecords = 2000
+	maxDoubanUsers    = 20
 )
+
+var reDoubanUserID = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
 
 // Config 是插件配置，字段名与 v3 版 DoubanSync 保持兼容。
 type Config struct {
@@ -143,55 +149,52 @@ func parseIntAny(v any, fallback int) int {
 	return fallback
 }
 
-// ValidateCronExpr 校验标准 5 段 Cron 表达式（允许留空以使用默认值）。
+func configToMap(c Config) map[string]any {
+	n := normalizeConfig(c)
+	return map[string]any{
+		"enabled":   n.Enabled,
+		"notify":    n.Notify,
+		"cron":      n.Cron,
+		"days":      n.Days,
+		"users":     n.Users,
+		"use_proxy": n.UseProxy,
+	}
+}
+
+// ValidateDoubanUserID 严格校验单个豆瓣用户 ID，防路径遍历与非法字符注入。
+func ValidateDoubanUserID(uid string) error {
+	s := strings.TrimSpace(uid)
+	if s == "" {
+		return fmt.Errorf("豆瓣用户 ID 不能为空")
+	}
+	if s == "." || s == ".." || strings.Contains(s, "..") {
+		return fmt.Errorf("豆瓣用户 ID 非法: %q", s)
+	}
+	if !reDoubanUserID.MatchString(s) {
+		return fmt.Errorf("豆瓣用户 ID 仅允许 1-64 位字母、数字、点、下划线或连字符: %q", s)
+	}
+	return nil
+}
+
+// ValidateDoubanUsers 解析并校验全部豆瓣用户 ID 及数量上限。
+func ValidateDoubanUsers(raw string) ([]string, error) {
+	ids := (Config{Users: raw}).UserIDs()
+	if len(ids) > maxDoubanUsers {
+		return nil, fmt.Errorf("豆瓣用户数量过多（最多支持 %d 个，当前 %d 个）", maxDoubanUsers, len(ids))
+	}
+	for _, id := range ids {
+		if err := ValidateDoubanUserID(id); err != nil {
+			return nil, err
+		}
+	}
+	return ids, nil
+}
+
+// ValidateCronExpr 校验标准 5 段 Cron 表达式（允许留空以使用默认值），直接复用宿主 pluginsdk 规则。
 func ValidateCronExpr(expr string) error {
 	trimmed := strings.TrimSpace(expr)
 	if trimmed == "" {
 		return nil
 	}
-	fields := strings.Fields(trimmed)
-	if len(fields) != 5 {
-		return fmt.Errorf("需要 5 段字段（分 时 日 月 周），当前为 %d 段", len(fields))
-	}
-	bounds := [5][2]int{{0, 59}, {0, 23}, {1, 31}, {1, 12}, {0, 7}}
-	for i, field := range fields {
-		minV, maxV := bounds[i][0], bounds[i][1]
-		for _, part := range strings.Split(field, ",") {
-			if part == "" {
-				return fmt.Errorf("第 %d 段存在空项", i+1)
-			}
-			rangePart := part
-			if strings.Contains(part, "/") {
-				segs := strings.Split(part, "/")
-				if len(segs) != 2 || segs[1] == "" {
-					return fmt.Errorf("第 %d 段步长格式无效: %s", i+1, part)
-				}
-				step, err := strconv.Atoi(segs[1])
-				if err != nil || step <= 0 {
-					return fmt.Errorf("第 %d 段步长必须为正整数: %s", i+1, part)
-				}
-				rangePart = segs[0]
-			}
-			if rangePart == "*" {
-				continue
-			}
-			if strings.Contains(rangePart, "-") {
-				segs := strings.Split(rangePart, "-")
-				if len(segs) != 2 {
-					return fmt.Errorf("第 %d 段范围格式无效: %s", i+1, part)
-				}
-				start, err1 := strconv.Atoi(segs[0])
-				end, err2 := strconv.Atoi(segs[1])
-				if err1 != nil || err2 != nil || start < minV || end > maxV || start > end {
-					return fmt.Errorf("第 %d 段范围越界(%d-%d): %s", i+1, minV, maxV, part)
-				}
-				continue
-			}
-			v, err := strconv.Atoi(rangePart)
-			if err != nil || v < minV || v > maxV {
-				return fmt.Errorf("第 %d 段数值越界(%d-%d): %s", i+1, minV, maxV, part)
-			}
-		}
-	}
-	return nil
+	return pluginsdk.ValidateCronExpr(trimmed)
 }

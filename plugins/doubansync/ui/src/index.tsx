@@ -86,7 +86,7 @@ export default function DoubanSyncPanel({ pluginId = 'DoubanSync', sdk }: Plugin
     DangerConfirmDialog,
     UnsavedChangesBar,
   } = ui
-  const { Play, RefreshCw, Trash2, Clock, Users, CheckCircle2, Film, Save } = lucide
+  const { Play, RefreshCw, Trash2, Clock, Users, CheckCircle2, Film } = lucide
 
   const base = `plugin/${encodeURIComponent(pluginId)}/action`
   const Confirm = DangerConfirmDialog || ConfirmDialog
@@ -135,21 +135,39 @@ export default function DoubanSyncPanel({ pluginId = 'DoubanSync', sdk }: Plugin
   const running = Boolean(status?.running)
   useEffect(() => {
     if (!running) return
-    const timer = setInterval(async () => {
+    let cancelled = false
+    let timer: ReturnType<typeof setTimeout> | null = null
+
+    const poll = async () => {
       try {
         const res = await api.get(`${base}/status`)
+        if (cancelled) return
         const d = res?.data
-        if (!d) return
-        setStatus(d)
-        if (!d.running) {
-          toast.success('同步完成', d.last_run?.message || '')
-          await loadStatus({ silent: true, resetForm: true })
+        if (d) {
+          setStatus(d)
+          if (!d.running) {
+            toast.success('同步完成', d.last_run?.message || '')
+            await loadStatus({ silent: true, resetForm: false })
+            return
+          }
         }
       } catch {
         // 轮询失败时静默等待下一次
       }
+      if (!cancelled) {
+        timer = setTimeout(() => {
+          void poll()
+        }, 2000)
+      }
+    }
+
+    timer = setTimeout(() => {
+      void poll()
     }, 2000)
-    return () => clearInterval(timer)
+    return () => {
+      cancelled = true
+      if (timer) clearTimeout(timer)
+    }
   }, [running])
 
   const history: any[] = Array.isArray(status?.history) ? status.history : []
@@ -270,7 +288,7 @@ export default function DoubanSyncPanel({ pluginId = 'DoubanSync', sdk }: Plugin
             <Play className="h-3.5 w-3.5" />
             立即同步
           </Button>
-          <Button size="sm" variant="ghost" loading={busy === 'load'} onClick={() => void loadStatus({ resetForm: true })}>
+          <Button size="sm" variant="ghost" loading={busy === 'load'} onClick={() => void loadStatus({ resetForm: !dirty })}>
             <RefreshCw className="h-3.5 w-3.5" />
             刷新
           </Button>
@@ -387,7 +405,7 @@ export default function DoubanSyncPanel({ pluginId = 'DoubanSync', sdk }: Plugin
                     placeholder="填写豆瓣ID"
                     spellCheck={false}
                     rows={3}
-                    className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--input-bg)] px-3 py-2 text-xs text-[var(--fg-primary)] outline-none focus:border-[var(--accent-primary)]"
+                    className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--field-bg)] px-3 py-2 text-xs text-[var(--fg-primary)] outline-none focus:border-[var(--accent-primary)]"
                   />
                   <div className="mt-1 text-xs text-[var(--fg-muted)]">支持英文/中文逗号、分号、空格或换行分隔多个用户 ID</div>
                 </div>
@@ -546,7 +564,6 @@ export default function DoubanSyncPanel({ pluginId = 'DoubanSync', sdk }: Plugin
                 : `确定删除豆瓣条目「${confirm?.title || confirm?.mediaId || ''}」的同步历史？删除后下次同步会重新检查该条目。`
             }
             confirmText={confirm?.kind === 'clear' ? '确认清空' : '确认删除'}
-            tone="danger"
             loading={busy === 'clear' || busy === 'delete'}
             onConfirm={() => void doConfirm()}
           />

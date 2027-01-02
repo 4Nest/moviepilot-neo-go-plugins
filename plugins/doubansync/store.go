@@ -63,10 +63,11 @@ type RunReport struct {
 }
 
 type State struct {
-	Version  int             `json:"version"`
-	Settings Config          `json:"settings"`
-	History  []HistoryRecord `json:"history"`
-	LastRun  *RunReport      `json:"last_run,omitempty"`
+	Version          int             `json:"version"`
+	HostConfigSynced bool            `json:"host_config_synced,omitempty"`
+	Settings         Config          `json:"settings"`
+	History          []HistoryRecord `json:"history"`
+	LastRun          *RunReport      `json:"last_run,omitempty"`
 }
 
 func newState() *State {
@@ -81,18 +82,18 @@ func statePath(dataDir string) string {
 	return filepath.Join(dataDir, stateFileName)
 }
 
-func loadState(dataDir string) (*State, error) {
+func loadState(dataDir string) (*State, bool, error) {
 	path := statePath(dataDir)
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return newState(), nil
+			return newState(), false, nil
 		}
-		return nil, fmt.Errorf("读取插件状态失败: %w", err)
+		return nil, false, fmt.Errorf("读取插件状态失败: %w", err)
 	}
 	st := newState()
 	if err := json.Unmarshal(raw, st); err != nil {
-		return nil, fmt.Errorf("解析插件状态失败: %w", err)
+		return nil, false, fmt.Errorf("解析插件状态失败: %w", err)
 	}
 	if st.Version == 0 {
 		st.Version = 1
@@ -101,7 +102,7 @@ func loadState(dataDir string) (*State, error) {
 	if st.History == nil {
 		st.History = []HistoryRecord{}
 	}
-	return st, nil
+	return st, true, nil
 }
 
 func saveState(dataDir string, st *State) error {
@@ -115,12 +116,35 @@ func saveState(dataDir string, st *State) error {
 	if err != nil {
 		return fmt.Errorf("编码插件状态失败: %w", err)
 	}
-	tmp := statePath(dataDir) + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+	tmpFile, err := os.CreateTemp(dataDir, stateFileName+".*.tmp")
+	if err != nil {
+		return fmt.Errorf("创建插件状态临时文件失败: %w", err)
+	}
+	tmpPath := tmpFile.Name()
+	cleanup := func() {
+		_ = os.Remove(tmpPath)
+	}
+	if err := tmpFile.Chmod(0o600); err != nil {
+		_ = tmpFile.Close()
+		cleanup()
+		return fmt.Errorf("设置插件状态临时文件权限失败: %w", err)
+	}
+	if _, err := tmpFile.Write(raw); err != nil {
+		_ = tmpFile.Close()
+		cleanup()
 		return fmt.Errorf("写入插件状态失败: %w", err)
 	}
-	if err := os.Rename(tmp, statePath(dataDir)); err != nil {
-		_ = os.Remove(tmp)
+	if err := tmpFile.Sync(); err != nil {
+		_ = tmpFile.Close()
+		cleanup()
+		return fmt.Errorf("同步插件状态到磁盘失败: %w", err)
+	}
+	if err := tmpFile.Close(); err != nil {
+		cleanup()
+		return fmt.Errorf("关闭插件状态临时文件失败: %w", err)
+	}
+	if err := os.Rename(tmpPath, statePath(dataDir)); err != nil {
+		cleanup()
 		return fmt.Errorf("替换插件状态失败: %w", err)
 	}
 	return nil

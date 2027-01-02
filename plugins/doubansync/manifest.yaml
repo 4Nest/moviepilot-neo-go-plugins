@@ -14,6 +14,8 @@ order: 22
 auth_level: 2
 binary: doubansync
 permissions:
+  - config:read
+  - config:write
   - subscribe:read
   - subscribe:write
   - mediaserver:read

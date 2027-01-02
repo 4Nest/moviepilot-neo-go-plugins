@@ -2,8 +2,10 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -18,8 +20,15 @@ const (
 	doubanRSSRetryDelay      = 2 * time.Second
 )
 
+var (
+	reChineseSeason   = regexp.MustCompile(`^(?P<base>.+?)\s*第\s*(?P<num>[0-9]{1,2}|[一二两三四五六七八九十]{1,3})\s*[季部](?:\s*$|\s+.*$)`)
+	reEnglishSeason   = regexp.MustCompile(`(?i)^(?P<base>.+?)\s+(?:season\s*|s)(?P<num>0?[1-9]|[1-9][0-9])\s*$`)
+	reHostStatusInErr = regexp.MustCompile(`\((\d{3})\)`)
+)
+
 // HostAPI 抽象插件依赖的宿主能力桥，便于单元测试注入假实现。
 type HostAPI interface {
+	ConfigSave(ctx context.Context, cfg map[string]any) error
 	FetchRSSFeed(ctx context.Context, req pluginsdk.RSSFetchRequest) (*pluginsdk.RSSFetchResponse, error)
 	GetDoubanMetadata(ctx context.Context, doubanID string, mediaType string) (*pluginsdk.DoubanMetadataResponse, error)
 	ConvertMediaIdentity(ctx context.Context, req pluginsdk.MediaIdentityConvertRequest) (*pluginsdk.MediaCandidate, error)
@@ -96,13 +105,95 @@ func normalizePosterURL(raw string) string {
 	if strings.HasPrefix(low, "/assets/") || strings.Contains(low, "/assets/no-image") {
 		return ""
 	}
-	if strings.HasPrefix(s, "http://") || strings.HasPrefix(s, "https://") {
-		return s
+	// 含显式协议（含 javascript:/data:/http:/https:）或协议相对路径（//evil）时严格走 http(s) 白名单。
+	if strings.Contains(s, ":") || strings.HasPrefix(s, "//") {
+		return sanitizeHTTPURL(s)
+	}
+	if strings.ContainsAny(s, " \t\r\n") || strings.Contains(s, "..") {
+		return ""
 	}
 	if strings.HasPrefix(s, "/") {
-		return "https://image.tmdb.org/t/p/w500" + s
+		return sanitizeHTTPURL("https://image.tmdb.org/t/p/w500" + s)
 	}
-	return "https://image.tmdb.org/t/p/w500/" + s
+	return sanitizeHTTPURL("https://image.tmdb.org/t/p/w500/" + s)
+}
+
+func parseSeasonNumber(raw string) (int, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0, false
+	}
+	if n, err := strconv.Atoi(s); err == nil {
+		if n >= 1 && n <= 99 {
+			return n, true
+		}
+		return 0, false
+	}
+	digits := map[rune]int{
+		'一': 1, '二': 2, '两': 2, '三': 3, '四': 4,
+		'五': 5, '六': 6, '七': 7, '八': 8, '九': 9,
+	}
+	runes := []rune(s)
+	if len(runes) == 1 {
+		if runes[0] == '十' {
+			return 10, true
+		}
+		if v, ok := digits[runes[0]]; ok {
+			return v, true
+		}
+		return 0, false
+	}
+	if len(runes) == 2 {
+		if runes[0] == '十' {
+			if v, ok := digits[runes[1]]; ok {
+				return 10 + v, true
+			}
+		} else if runes[1] == '十' {
+			if v, ok := digits[runes[0]]; ok {
+				return v * 10, true
+			}
+		}
+		return 0, false
+	}
+	if len(runes) == 3 && runes[1] == '十' {
+		v1, ok1 := digits[runes[0]]
+		v2, ok2 := digits[runes[2]]
+		if ok1 && ok2 {
+			return v1*10 + v2, true
+		}
+	}
+	return 0, false
+}
+
+// extractSeasonFromTitle 从豆瓣标题中解析显式季号（支持「第X季/部」、Season X / SX 及尾部续集数字）。
+func extractSeasonFromTitle(title string) (string, int, bool) {
+	trimmed := strings.TrimSpace(title)
+	if trimmed == "" {
+		return "", 0, false
+	}
+	if m := reChineseSeason.FindStringSubmatch(trimmed); len(m) >= 3 {
+		base := strings.TrimRight(strings.TrimSpace(m[1]), " ：:·-")
+		if n, ok := parseSeasonNumber(m[2]); ok && base != "" {
+			return base, n, true
+		}
+	}
+	if m := reEnglishSeason.FindStringSubmatch(trimmed); len(m) >= 3 {
+		base := strings.TrimRight(strings.TrimSpace(m[1]), " ：:·-")
+		if n, ok := parseSeasonNumber(m[2]); ok && base != "" {
+			return base, n, true
+		}
+	}
+	return parseSequelTitle(trimmed)
+}
+
+func firstValidSeason(candidates ...*int) *int {
+	for _, s := range candidates {
+		if s != nil && *s > 0 {
+			v := *s
+			return &v
+		}
+	}
+	return nil
 }
 
 func compactTitle(s string) string {
@@ -209,8 +300,17 @@ func (p *DoubanSyncPlugin) resolveMedia(ctx context.Context, host HostAPI, item 
 	if host == nil {
 		return nil, "宿主未连接"
 	}
+	if ctx.Err() != nil {
+		return nil, "同步已取消"
+	}
+
 	var dbInfo *pluginsdk.DoubanMetadataResponse
+	var dbErr error
 	if info, err := host.GetDoubanMetadata(ctx, item.DoubanID, ""); err != nil {
+		dbErr = err
+		if ctx.Err() != nil {
+			return nil, "同步已取消"
+		}
 		pluginsdk.LogWarn("豆瓣条目详情查询失败，尝试识别回退", map[string]any{"douban_id": item.DoubanID, "error": err.Error()})
 	} else if info != nil {
 		if info.RateLimited {
@@ -227,37 +327,69 @@ func (p *DoubanSyncPlugin) resolveMedia(ctx context.Context, host HostAPI, item 
 			title = t
 		}
 		year = strings.TrimSpace(dbInfo.Year)
-		switch strings.ToLower(strings.TrimSpace(dbInfo.MediaType)) {
-		case "movie":
-			typeCN = "电影"
-		case "tv":
-			typeCN = "电视剧"
-		}
+		typeCN = normalizeTypeCN(dbInfo.MediaType)
 	}
 	if title == "" {
 		return nil, "缺少标题"
 	}
 
+	var explicitSeason *int
+	if _, s, ok := extractSeasonFromTitle(title); ok {
+		v := s
+		explicitSeason = &v
+	} else if _, s, ok := extractSeasonFromTitle(item.Title); ok {
+		v := s
+		explicitSeason = &v
+	}
+
+	if ctx.Err() != nil {
+		return nil, "同步已取消"
+	}
+
 	// 1) 豆瓣身份 → TMDB（与原版 RECOGNIZE_SOURCE=themoviedb 优先路径一致）
 	var cand *pluginsdk.MediaCandidate
+	var seasonHint *int
+	var convertErr error
 	if c, err := host.ConvertMediaIdentity(ctx, pluginsdk.MediaIdentityConvertRequest{
 		Source:       "douban",
 		MediaID:      item.DoubanID,
 		TargetSource: "tmdb",
 		Type:         typeCN,
 		Year:         year,
-	}); err == nil && c != nil && c.TMDBID > 0 {
+	}); err != nil {
+		convertErr = err
+		if ctx.Err() != nil {
+			return nil, "同步已取消"
+		}
+		pluginsdk.LogWarn("豆瓣身份转换 TMDB 失败", map[string]any{"douban_id": item.DoubanID, "error": err.Error()})
+	} else if c != nil && c.TMDBID > 0 {
 		cand = c
+		candType := firstNonEmpty(normalizeTypeCN(c.Type), typeCN)
+		if candType == "电视剧" && explicitSeason != nil {
+			// TMDB 原剧所有季共享同一 TV ID，MediaCandidate 不含季号；
+			// 若豆瓣标题携带显式续集季号，先与 TMDB 季列表核验并保留解析季号，绝不静默覆写为 S01。
+			seasonHint = p.resolveCandidateSeason(ctx, host, c, *explicitSeason)
+		}
 	}
 
-	// 2) 续集条目回退：仅电视剧，且必须唯一精确同名原剧 + 目标季存在且首播年份一致
-	if cand == nil && typeCN == "电视剧" {
+	if ctx.Err() != nil {
+		return nil, "同步已取消"
+	}
+
+	// 2) 续集条目回退：仅电视剧，唯一精确同名原剧 + 目标季在 TMDB 季列表核验通过
+	if cand == nil && (typeCN == "电视剧" || (explicitSeason != nil && *explicitSeason >= 2)) {
 		if seq, ok := p.resolveSequelIdentity(ctx, host, title, year); ok {
 			return p.buildSequelMedia(ctx, host, item, dbInfo, seq), ""
 		}
 	}
 
+	if ctx.Err() != nil {
+		return nil, "同步已取消"
+	}
+
 	// 3) 宿主 NeoLex 识别
+	var recErr error
+	recDegraded := false
 	if cand == nil {
 		rec, err := host.RecognizeMedia(ctx, pluginsdk.MediaRecognizeRequest{
 			Title:     title,
@@ -265,13 +397,23 @@ func (p *DoubanSyncPlugin) resolveMedia(ctx context.Context, host HostAPI, item 
 			MediaType: typeCN,
 			DoubanID:  item.DoubanID,
 		})
-		if err == nil && rec != nil {
+		if err != nil {
+			recErr = err
+			if ctx.Err() != nil {
+				return nil, "同步已取消"
+			}
+			pluginsdk.LogWarn("宿主媒体识别失败", map[string]any{"douban_id": item.DoubanID, "title": title, "error": err.Error()})
+		} else if rec != nil {
+			if rec.Degraded {
+				recDegraded = true
+			}
 			if typeCN == "" {
 				typeCN = normalizeTypeCN(rec.Type)
 			}
 			if year == "" {
 				year = strings.TrimSpace(rec.Year)
 			}
+			recSeason := firstValidSeason(rec.Season, explicitSeason)
 			if rec.TMDBID > 0 {
 				cand = &pluginsdk.MediaCandidate{
 					Title:         firstNonEmpty(rec.Title, title),
@@ -286,25 +428,61 @@ func (p *DoubanSyncPlugin) resolveMedia(ctx context.Context, host HostAPI, item 
 					Overview:      rec.Overview,
 					Vote:          rec.VoteAverage,
 				}
+				seasonHint = recSeason
 			} else if rec.Recognized && strings.TrimSpace(rec.MediaSource) != "" && strings.TrimSpace(rec.MediaID) != "" {
-				m := p.mediaFromRecognize(item, dbInfo, rec, title, year, typeCN)
+				m := p.mediaFromRecognize(item, dbInfo, rec, title, year, typeCN, recSeason)
 				return m, ""
 			}
 		}
 	}
 
 	if cand != nil {
-		return p.mediaFromCandidate(ctx, host, item, dbInfo, cand, title, year, typeCN), ""
+		return p.mediaFromCandidate(ctx, host, item, dbInfo, cand, title, year, typeCN, firstValidSeason(seasonHint, explicitSeason)), ""
 	}
 
-	// 4) 豆瓣数据回退
-	if dbInfo != nil || item.Title != "" {
-		return p.mediaFromDouban(item, dbInfo, title, year, typeCN), ""
+	if ctx.Err() != nil {
+		return nil, "同步已取消"
 	}
-	return nil, "未能识别媒体信息"
+
+	// 4) 严格区分“RPC/网络临时错误或降级”与“正常返回未命中”：
+	// 发生任何 RPC 错误/降级，或缺乏豆瓣详情/无法确定媒体类型时，绝不盲猜为「电视剧 S01」并写入永久去重历史。
+	if dbErr != nil || convertErr != nil || recErr != nil || recDegraded {
+		return nil, "元数据识别服务暂不可用，留待下次重试"
+	}
+	if dbInfo == nil || typeCN == "" {
+		return nil, "未能确定媒体类型，留待下次重试"
+	}
+	return p.mediaFromDouban(item, dbInfo, title, year, typeCN, explicitSeason), ""
 }
 
-func (p *DoubanSyncPlugin) mediaFromCandidate(ctx context.Context, host HostAPI, item FeedItem, dbInfo *pluginsdk.DoubanMetadataResponse, cand *pluginsdk.MediaCandidate, title, year, typeCN string) *resolvedMedia {
+func (p *DoubanSyncPlugin) resolveCandidateSeason(ctx context.Context, host HostAPI, cand *pluginsdk.MediaCandidate, parsedSeason int) *int {
+	s := parsedSeason
+	if cand == nil || parsedSeason <= 0 {
+		return nil
+	}
+	if parsedSeason == 1 {
+		return &s
+	}
+	if _, ok := cand.Seasons[parsedSeason]; ok {
+		return &s
+	}
+	if host != nil && cand.TMDBID > 0 {
+		if epResp, err := host.GetTMDBTVEpisodesWithOptions(ctx, cand.TMDBID, pluginsdk.TMDBTVEpisodesOptions{Season: &s}); err == nil && epResp != nil {
+			for _, se := range epResp.Seasons {
+				if se.SeasonNumber == parsedSeason {
+					return &s
+				}
+			}
+			if epResp.Season != nil && *epResp.Season == parsedSeason {
+				return &s
+			}
+		}
+	}
+	// 即便 TMDB 尚未录入未开播续集的季信息，也保留豆瓣标题解析出的显式季号，绝不静默覆写为 S01。
+	return &s
+}
+
+func (p *DoubanSyncPlugin) mediaFromCandidate(ctx context.Context, host HostAPI, item FeedItem, dbInfo *pluginsdk.DoubanMetadataResponse, cand *pluginsdk.MediaCandidate, title, year, typeCN string, seasonHint *int) *resolvedMedia {
 	var dbPoster, dbOverview, dbIMDB string
 	var dbVote float64
 	if dbInfo != nil {
@@ -322,7 +500,7 @@ func (p *DoubanSyncPlugin) mediaFromCandidate(ctx context.Context, host HostAPI,
 		DoubanID:    item.DoubanID,
 		MediaSource: "tmdb",
 		MediaID:     strconv.Itoa(cand.TMDBID),
-		Poster:      firstNonEmpty(normalizePosterURL(cand.Poster), dbPoster, item.Poster),
+		Poster:      firstNonEmpty(normalizePosterURL(cand.Poster), dbPoster, normalizePosterURL(item.Poster)),
 		Backdrop:    normalizePosterURL(cand.Backdrop),
 		Overview:    firstNonEmpty(cand.Overview, dbOverview),
 		Vote:        firstNonZeroFloat(cand.Vote, dbVote),
@@ -332,6 +510,9 @@ func (p *DoubanSyncPlugin) mediaFromCandidate(ctx context.Context, host HostAPI,
 	}
 	if m.Type == "电视剧" {
 		season := 1
+		if seasonHint != nil && *seasonHint > 0 {
+			season = *seasonHint
+		}
 		m.Season = &season
 		if eps, ok := cand.Seasons[season]; ok && len(eps) > 0 {
 			n := len(eps)
@@ -343,7 +524,7 @@ func (p *DoubanSyncPlugin) mediaFromCandidate(ctx context.Context, host HostAPI,
 	return m
 }
 
-func (p *DoubanSyncPlugin) mediaFromRecognize(item FeedItem, dbInfo *pluginsdk.DoubanMetadataResponse, rec *pluginsdk.MediaRecognizeResponse, title, year, typeCN string) *resolvedMedia {
+func (p *DoubanSyncPlugin) mediaFromRecognize(item FeedItem, dbInfo *pluginsdk.DoubanMetadataResponse, rec *pluginsdk.MediaRecognizeResponse, title, year, typeCN string, seasonHint *int) *resolvedMedia {
 	var dbPoster, dbOverview, dbIMDB string
 	var dbVote float64
 	if dbInfo != nil {
@@ -361,7 +542,7 @@ func (p *DoubanSyncPlugin) mediaFromRecognize(item FeedItem, dbInfo *pluginsdk.D
 		DoubanID:    item.DoubanID,
 		MediaSource: strings.TrimSpace(rec.MediaSource),
 		MediaID:     strings.TrimSpace(rec.MediaID),
-		Poster:      firstNonEmpty(normalizePosterURL(rec.Poster), dbPoster, item.Poster),
+		Poster:      firstNonEmpty(normalizePosterURL(rec.Poster), dbPoster, normalizePosterURL(item.Poster)),
 		Backdrop:    normalizePosterURL(rec.Backdrop),
 		Overview:    firstNonEmpty(rec.Overview, dbOverview),
 		Vote:        firstNonZeroFloat(rec.VoteAverage, dbVote),
@@ -371,15 +552,19 @@ func (p *DoubanSyncPlugin) mediaFromRecognize(item FeedItem, dbInfo *pluginsdk.D
 	}
 	if m.Type == "电视剧" {
 		season := 1
-		if rec.Season != nil && *rec.Season >= 0 {
+		if rec.Season != nil && *rec.Season > 0 {
 			season = *rec.Season
+		} else if seasonHint != nil && *seasonHint > 0 {
+			season = *seasonHint
+		} else if rec.Season != nil && *rec.Season == 0 {
+			season = 0
 		}
 		m.Season = &season
 	}
 	return m
 }
 
-func (p *DoubanSyncPlugin) mediaFromDouban(item FeedItem, dbInfo *pluginsdk.DoubanMetadataResponse, title, year, typeCN string) *resolvedMedia {
+func (p *DoubanSyncPlugin) mediaFromDouban(item FeedItem, dbInfo *pluginsdk.DoubanMetadataResponse, title, year, typeCN string, seasonHint *int) *resolvedMedia {
 	m := &resolvedMedia{
 		Title:       title,
 		Year:        year,
@@ -387,7 +572,7 @@ func (p *DoubanSyncPlugin) mediaFromDouban(item FeedItem, dbInfo *pluginsdk.Doub
 		DoubanID:    item.DoubanID,
 		MediaSource: "douban",
 		MediaID:     item.DoubanID,
-		Poster:      item.Poster,
+		Poster:      normalizePosterURL(item.Poster),
 	}
 	if dbInfo != nil {
 		m.IMDBID = strings.TrimSpace(dbInfo.IMDBID)
@@ -395,22 +580,28 @@ func (p *DoubanSyncPlugin) mediaFromDouban(item FeedItem, dbInfo *pluginsdk.Doub
 		m.Overview = strings.TrimSpace(dbInfo.Overview)
 		m.Vote = dbInfo.VoteAverage
 	}
-	if m.Type == "" {
-		m.Type = "电视剧"
-	}
 	if m.Type == "电视剧" {
 		season := 1
+		if seasonHint != nil && *seasonHint > 0 {
+			season = *seasonHint
+		}
 		m.Season = &season
 	}
 	return m
 }
 
 func (p *DoubanSyncPlugin) resolveSequelIdentity(ctx context.Context, host HostAPI, title, year string) (*sequelMatch, bool) {
-	y := strings.TrimSpace(year)
-	if len(y) != 4 || !isDigits(y) {
+	if ctx.Err() != nil {
 		return nil, false
 	}
-	base, season, ok := parseSequelTitle(title)
+	y := strings.TrimSpace(year)
+	if y != "" && (len(y) != 4 || !isDigits(y)) {
+		y = ""
+	}
+	base, season, ok := extractSeasonFromTitle(title)
+	if ok && season < 2 {
+		ok = false
+	}
 	if !ok {
 		if rec, err := host.RecognizeMedia(ctx, pluginsdk.MediaRecognizeRequest{Title: title, Year: y, MediaType: "电视剧"}); err == nil && rec != nil && rec.Season != nil {
 			if *rec.Season >= 2 && *rec.Season <= 20 {
@@ -441,6 +632,10 @@ func (p *DoubanSyncPlugin) resolveSequelIdentity(ctx context.Context, host HostA
 	}
 	count := 0
 	verified := false
+	var wantYear int
+	if len(y) == 4 && isDigits(y) {
+		wantYear, _ = strconv.Atoi(y)
+	}
 	for _, se := range epResp.Seasons {
 		if se.SeasonNumber != season {
 			continue
@@ -449,12 +644,17 @@ func (p *DoubanSyncPlugin) resolveSequelIdentity(ctx context.Context, host HostA
 		if c <= 0 && len(se.Episodes) > 0 {
 			c = len(se.Episodes)
 		}
-		if c <= 0 {
-			return nil, false
-		}
 		air := strings.TrimSpace(se.AirDate)
-		if len(air) < 4 || air[:4] != y {
-			return nil, false
+		if wantYear > 0 && len(air) >= 4 && isDigits(air[:4]) {
+			airYear, _ := strconv.Atoi(air[:4])
+			diff := airYear - wantYear
+			if diff < 0 {
+				diff = -diff
+			}
+			// 允许豆瓣与 TMDB 跨年档期相差 1 年，超过 1 年视为不同剧集拒绝匹配。
+			if diff > 1 {
+				return nil, false
+			}
 		}
 		count = c
 		verified = true
@@ -475,7 +675,7 @@ func (p *DoubanSyncPlugin) buildSequelMedia(ctx context.Context, host HostAPI, i
 		DoubanID:    item.DoubanID,
 		MediaSource: "tmdb",
 		MediaID:     strconv.Itoa(seq.TMDBID),
-		Poster:      item.Poster,
+		Poster:      normalizePosterURL(item.Poster),
 	}
 	season := seq.Season
 	m.Season = &season
@@ -536,7 +736,7 @@ func (p *DoubanSyncPlugin) fillSeasonEpisodes(ctx context.Context, host HostAPI,
 	}
 }
 
-func (p *DoubanSyncPlugin) buildAddSubscribeRequest(media *resolvedMedia, item FeedItem, uid, username string) pluginsdk.AddSubscribeRequest {
+func (p *DoubanSyncPlugin) buildAddSubscribeRequest(media *resolvedMedia, item FeedItem, uid, username string, existOK bool) pluginsdk.AddSubscribeRequest {
 	req := pluginsdk.AddSubscribeRequest{
 		Title:         media.Title,
 		Year:          media.Year,
@@ -546,13 +746,13 @@ func (p *DoubanSyncPlugin) buildAddSubscribeRequest(media *resolvedMedia, item F
 		MediaSource:   media.MediaSource,
 		MediaID:       media.MediaID,
 		Season:        media.Season,
-		Poster:        media.Poster,
-		Backdrop:      media.Backdrop,
+		Poster:        sanitizeHTTPURL(media.Poster),
+		Backdrop:      sanitizeHTTPURL(media.Backdrop),
 		Description:   media.Overview,
 		TotalEpisode:  media.TotalEpisode,
 		Username:      username,
 		UserNote:      "来源：豆瓣想看（用户 " + uid + "）",
-		ExistOK:       true,
+		ExistOK:       existOK,
 		SkipIntercept: true,
 	}
 	if media.TMDBID > 0 {
@@ -577,7 +777,7 @@ func makeHistoryRecord(item FeedItem, media *resolvedMedia, uid, action, usernam
 		Title:       media.Title,
 		Type:        media.Type,
 		Year:        media.Year,
-		Poster:      media.Poster,
+		Poster:      sanitizeHTTPURL(media.Poster),
 		Overview:    media.Overview,
 		MediaSource: "douban",
 		MediaID:     item.DoubanID,
@@ -599,7 +799,7 @@ func (p *DoubanSyncPlugin) runSync(ctx context.Context) *RunReport {
 		report.FinishedAt = time.Now().Format("2006-01-02 15:04:05")
 		report.DurationMs = time.Since(start).Milliseconds()
 	}
-	cfg, history := p.snapshotState()
+	cfg, initialHistory := p.snapshotState()
 	users := cfg.UserIDs()
 	report.Users = len(users)
 	if len(users) == 0 {
@@ -615,8 +815,8 @@ func (p *DoubanSyncPlugin) runSync(ctx context.Context) *RunReport {
 		return report
 	}
 
-	historySet := make(map[string]bool, len(history))
-	for _, h := range history {
+	historySet := make(map[string]bool, len(initialHistory))
+	for _, h := range initialHistory {
 		if strings.EqualFold(strings.TrimSpace(h.MediaSource), "douban") && strings.TrimSpace(h.MediaID) != "" {
 			historySet[strings.TrimSpace(h.MediaID)] = true
 		}
@@ -628,9 +828,23 @@ func (p *DoubanSyncPlugin) runSync(ctx context.Context) *RunReport {
 	}
 
 	for _, uid := range users {
+		if ctx.Err() != nil {
+			break
+		}
 		ur := UserRunReport{UserID: uid}
+		if err := ValidateDoubanUserID(uid); err != nil {
+			ur.Errors++
+			ur.Message = "跳过非法豆瓣用户 ID: " + err.Error()
+			report.Errors++
+			pluginsdk.LogWarn("跳过非法豆瓣用户 ID", map[string]any{"user": uid, "error": err.Error()})
+			report.UserReports = append(report.UserReports, ur)
+			continue
+		}
 		feedURL := fmt.Sprintf("https://www.douban.com/feed/people/%s/interests", url.PathEscape(uid))
 		resp, err := fetchDoubanFeedWithRetry(ctx, host, feedURL, cfg.UseProxy, doubanRSSRetryDelay)
+		if ctx.Err() != nil {
+			break
+		}
 		if err != nil {
 			ur.Errors++
 			ur.Message = "抓取豆瓣 RSS 失败: " + err.Error()
@@ -664,6 +878,9 @@ func (p *DoubanSyncPlugin) runSync(ctx context.Context) *RunReport {
 		pluginsdk.LogInfo("开始同步豆瓣想看", map[string]any{"user": uid, "items": len(items)})
 
 		for _, item := range items {
+			if ctx.Err() != nil {
+				break
+			}
 			ur.Scanned++
 			report.Scanned++
 			if item.PubDate != nil && now.Sub(*item.PubDate) > time.Duration(days)*24*time.Hour {
@@ -677,6 +894,9 @@ func (p *DoubanSyncPlugin) runSync(ctx context.Context) *RunReport {
 				continue
 			}
 			media, reason := p.resolveMedia(ctx, host, item)
+			if ctx.Err() != nil {
+				break
+			}
 			if media == nil {
 				ur.Unrecognized++
 				report.Unrecognized++
@@ -684,7 +904,9 @@ func (p *DoubanSyncPlugin) runSync(ctx context.Context) *RunReport {
 				continue
 			}
 
-			// 媒体库完整存在则记为已存在
+			// 媒体库完整存在则记为已存在；仅在可信核验确认未完整入库时才向宿主传 ExistOK=true，
+			// 若核验失败或不可用则保持 ExistOK=false 交由宿主二次查重兜底。
+			existOK := false
 			libRes, lerr := host.CheckMediaLibraryExists(ctx, pluginsdk.MediaLibraryExistsRequest{
 				Type:         media.Type,
 				Title:        media.Title,
@@ -695,16 +917,21 @@ func (p *DoubanSyncPlugin) runSync(ctx context.Context) *RunReport {
 				Season:       media.Season,
 				TotalEpisode: intPtrValue(media.TotalEpisode),
 			})
+			if ctx.Err() != nil {
+				break
+			}
 			if lerr != nil {
-				pluginsdk.LogWarn("媒体库存在性核验失败，继续添加订阅", map[string]any{"title": media.Title, "error": lerr.Error()})
+				pluginsdk.LogWarn("媒体库存在性核验失败，交由宿主二次查重兜底", map[string]any{"title": media.Title, "error": lerr.Error()})
 			} else if libRes != nil {
 				if (media.Type == "电影" && libRes.Exists) || libRes.Complete {
 					ur.Exists++
 					report.Exists++
-					history = append(history, makeHistoryRecord(item, media, uid, "exist", "", 0, "媒体库已存在"))
 					historySet[item.DoubanID] = true
-					p.persistHistory(history)
+					p.appendHistory(makeHistoryRecord(item, media, uid, "exist", "", 0, "媒体库已存在"))
 					continue
+				}
+				if libRes.Verified {
+					existOK = true
 				}
 			}
 
@@ -721,16 +948,21 @@ func (p *DoubanSyncPlugin) runSync(ctx context.Context) *RunReport {
 			if subExists, serr := host.UserHasSubscribe(ctx, existsReq); serr == nil && subExists {
 				ur.SubExists++
 				report.SubExists++
-				history = append(history, makeHistoryRecord(item, media, uid, "sub_exists", "", 0, "订阅已存在"))
 				historySet[item.DoubanID] = true
-				p.persistHistory(history)
+				p.appendHistory(makeHistoryRecord(item, media, uid, "sub_exists", "", 0, "订阅已存在"))
 				continue
+			}
+			if ctx.Err() != nil {
+				break
 			}
 
 			username := subscriptionUsername(item.Nickname)
-			req := p.buildAddSubscribeRequest(media, item, uid, username)
+			req := p.buildAddSubscribeRequest(media, item, uid, username, existOK)
 			addResp, aerr := host.AddSubscribe(ctx, req)
 			if aerr != nil {
+				if ctx.Err() != nil {
+					break
+				}
 				ur.Errors++
 				report.Errors++
 				pluginsdk.LogError("添加订阅失败", map[string]any{"title": media.Title, "douban_id": item.DoubanID, "error": aerr.Error()})
@@ -740,9 +972,8 @@ func (p *DoubanSyncPlugin) runSync(ctx context.Context) *RunReport {
 				if strings.Contains(addResp.Message, "已存在") {
 					ur.SubExists++
 					report.SubExists++
-					history = append(history, makeHistoryRecord(item, media, uid, "sub_exists", username, 0, addResp.Message))
 					historySet[item.DoubanID] = true
-					p.persistHistory(history)
+					p.appendHistory(makeHistoryRecord(item, media, uid, "sub_exists", username, 0, addResp.Message))
 					continue
 				}
 				ur.Errors++
@@ -757,17 +988,18 @@ func (p *DoubanSyncPlugin) runSync(ctx context.Context) *RunReport {
 			ur.Subscribed++
 			report.Subscribed++
 			report.AddedTitles = append(report.AddedTitles, mediaDisplayName(media))
-			history = append(history, makeHistoryRecord(item, media, uid, "subscribe", username, subID, "已添加订阅"))
 			historySet[item.DoubanID] = true
-			p.persistHistory(history)
+			p.appendHistory(makeHistoryRecord(item, media, uid, "subscribe", username, subID, "已添加订阅"))
 			pluginsdk.LogInfo("已添加豆瓣想看订阅", map[string]any{"title": media.Title, "year": media.Year, "type": media.Type, "tmdbid": media.TMDBID, "season": intPtrValue(media.Season), "user": uid})
 		}
 		report.UserReports = append(report.UserReports, ur)
-		p.persistHistory(history)
 	}
 
-	history = trimHistory(history)
-	p.persistHistory(history)
+	if ctx.Err() != nil {
+		report.Message = "同步已取消"
+		finish()
+		return report
+	}
 	if report.Subscribed > 0 {
 		report.Message = fmt.Sprintf("同步完成：新增订阅 %d，媒体库已有 %d，订阅已存在 %d，未识别 %d，跳过过期 %d", report.Subscribed, report.Exists, report.SubExists, report.Unrecognized, report.SkippedOld)
 	} else {
@@ -780,10 +1012,35 @@ func (p *DoubanSyncPlugin) runSync(ctx context.Context) *RunReport {
 	return report
 }
 
-// shouldRetryDoubanRSS 仅对网络/超时错误与 429/5xx 做重试；4xx 参数或权限错误直接返回。
+func isNonRetryableHost4xxError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) ||
+		errors.Is(err, pluginsdk.ErrForbidden) ||
+		errors.Is(err, pluginsdk.ErrPolicyBlocked) ||
+		errors.Is(err, pluginsdk.ErrUnsupportedCapability) ||
+		errors.Is(err, pluginsdk.ErrResponseTooLarge) {
+		return true
+	}
+	if pluginsdk.IsRateLimited(err) || pluginsdk.IsHostStatus(err, 429) {
+		return false
+	}
+	if pluginsdk.IsHostStatus(err, 400, 401, 403, 404, 405, 422) {
+		return true
+	}
+	if m := reHostStatusInErr.FindStringSubmatch(err.Error()); len(m) >= 2 {
+		if code, convErr := strconv.Atoi(m[1]); convErr == nil && code >= 400 && code < 500 && code != 429 {
+			return true
+		}
+	}
+	return false
+}
+
+// shouldRetryDoubanRSS 仅对网络/超时错误与 429/5xx 做重试；4xx（非 429）宿主参数/权限错误与取消错误直接返回。
 func shouldRetryDoubanRSS(err error, resp *pluginsdk.RSSFetchResponse) bool {
 	if err != nil {
-		return true
+		return !isNonRetryableHost4xxError(err)
 	}
 	if resp == nil {
 		return true

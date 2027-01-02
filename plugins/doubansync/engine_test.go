@@ -10,40 +10,103 @@ import (
 )
 
 type fakeHost struct {
-	mu           sync.Mutex
-	feedBody     string
-	doubanByID   map[string]*pluginsdk.DoubanMetadataResponse
-	candByID     map[string]*pluginsdk.MediaCandidate
-	libResult    *pluginsdk.MediaLibraryExistsResponse
-	subExists    bool
-	addResp      *pluginsdk.AddSubscribeResponse
-	addReqs      []pluginsdk.AddSubscribeRequest
-	episodes     map[int]*pluginsdk.TMDBTVEpisodesResponse
-	messages     []pluginsdk.NotifyMessageRequest
-	searchItems  []pluginsdk.MediaCandidate
-	recognizeMap map[string]*pluginsdk.MediaRecognizeResponse
+	mu              sync.Mutex
+	feedBody        string
+	lastFetchReq    pluginsdk.RSSFetchRequest
+	savedConfigs    []map[string]any
+	configSaveErr   error
+	doubanByID      map[string]*pluginsdk.DoubanMetadataResponse
+	doubanErr       error
+	candByID        map[string]*pluginsdk.MediaCandidate
+	convertErr      error
+	libResult       *pluginsdk.MediaLibraryExistsResponse
+	libErr          error
+	subExists       bool
+	addResp         *pluginsdk.AddSubscribeResponse
+	addReqs         []pluginsdk.AddSubscribeRequest
+	episodes        map[int]*pluginsdk.TMDBTVEpisodesResponse
+	messages        []pluginsdk.NotifyMessageRequest
+	searchItems     []pluginsdk.MediaCandidate
+	recognizeMap    map[string]*pluginsdk.MediaRecognizeResponse
+	recognizeErr    error
+	onFetchRSS      func(ctx context.Context, req pluginsdk.RSSFetchRequest) (*pluginsdk.RSSFetchResponse, error)
+	onAddSubscribe  func(ctx context.Context, req pluginsdk.AddSubscribeRequest)
+	onGetDoubanMeta func(ctx context.Context, id string)
 }
 
-func (f *fakeHost) FetchRSSFeed(context.Context, pluginsdk.RSSFetchRequest) (*pluginsdk.RSSFetchResponse, error) {
-	return &pluginsdk.RSSFetchResponse{StatusCode: 200, Body: f.feedBody}, nil
+func (f *fakeHost) ConfigSave(_ context.Context, cfg map[string]any) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.configSaveErr != nil {
+		return f.configSaveErr
+	}
+	cp := make(map[string]any, len(cfg))
+	for k, v := range cfg {
+		cp[k] = v
+	}
+	f.savedConfigs = append(f.savedConfigs, cp)
+	return nil
 }
-func (f *fakeHost) GetDoubanMetadata(_ context.Context, id string, _ string) (*pluginsdk.DoubanMetadataResponse, error) {
-	if v := f.doubanByID[id]; v != nil {
+
+func (f *fakeHost) FetchRSSFeed(ctx context.Context, req pluginsdk.RSSFetchRequest) (*pluginsdk.RSSFetchResponse, error) {
+	f.mu.Lock()
+	f.lastFetchReq = req
+	hook := f.onFetchRSS
+	body := f.feedBody
+	f.mu.Unlock()
+	if hook != nil {
+		return hook(ctx, req)
+	}
+	return &pluginsdk.RSSFetchResponse{StatusCode: 200, Body: body}, nil
+}
+func (f *fakeHost) GetDoubanMetadata(ctx context.Context, id string, _ string) (*pluginsdk.DoubanMetadataResponse, error) {
+	f.mu.Lock()
+	hook := f.onGetDoubanMeta
+	err := f.doubanErr
+	v := f.doubanByID[id]
+	f.mu.Unlock()
+	if hook != nil {
+		hook(ctx, id)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if v != nil {
 		return v, nil
 	}
 	return nil, nil
 }
 func (f *fakeHost) ConvertMediaIdentity(_ context.Context, req pluginsdk.MediaIdentityConvertRequest) (*pluginsdk.MediaCandidate, error) {
-	if v := f.candByID[req.MediaID]; v != nil {
+	f.mu.Lock()
+	err := f.convertErr
+	v := f.candByID[req.MediaID]
+	f.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	if v != nil {
 		return v, nil
 	}
 	return nil, nil
 }
 func (f *fakeHost) SearchMedia(context.Context, pluginsdk.MediaSearchRequest) (*pluginsdk.MediaSearchResponse, error) {
-	return &pluginsdk.MediaSearchResponse{Items: f.searchItems}, nil
+	f.mu.Lock()
+	items := append([]pluginsdk.MediaCandidate(nil), f.searchItems...)
+	f.mu.Unlock()
+	return &pluginsdk.MediaSearchResponse{Items: items}, nil
 }
 func (f *fakeHost) RecognizeMedia(_ context.Context, req pluginsdk.MediaRecognizeRequest) (*pluginsdk.MediaRecognizeResponse, error) {
-	if v := f.recognizeMap[req.DoubanID]; v != nil {
+	f.mu.Lock()
+	err := f.recognizeErr
+	v := f.recognizeMap[req.DoubanID]
+	if v == nil {
+		v = f.recognizeMap[req.Title]
+	}
+	f.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	if v != nil {
 		return v, nil
 	}
 	return &pluginsdk.MediaRecognizeResponse{}, nil
@@ -52,28 +115,47 @@ func (f *fakeHost) GetTMDBMetadata(context.Context, string, int, string) (*plugi
 	return nil, nil
 }
 func (f *fakeHost) GetTMDBTVEpisodesWithOptions(_ context.Context, id int, opts pluginsdk.TMDBTVEpisodesOptions) (*pluginsdk.TMDBTVEpisodesResponse, error) {
-	if v := f.episodes[id]; v != nil {
+	f.mu.Lock()
+	v := f.episodes[id]
+	f.mu.Unlock()
+	if v != nil {
 		return v, nil
 	}
 	return &pluginsdk.TMDBTVEpisodesResponse{TMDBID: id}, nil
 }
 func (f *fakeHost) CheckMediaLibraryExists(context.Context, pluginsdk.MediaLibraryExistsRequest) (*pluginsdk.MediaLibraryExistsResponse, error) {
-	if f.libResult != nil {
-		return f.libResult, nil
+	f.mu.Lock()
+	err := f.libErr
+	res := f.libResult
+	f.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	if res != nil {
+		return res, nil
 	}
 	return &pluginsdk.MediaLibraryExistsResponse{}, nil
 }
 func (f *fakeHost) UserHasSubscribe(context.Context, pluginsdk.SubscribeExistsRequest) (bool, error) {
-	return f.subExists, nil
-}
-func (f *fakeHost) AddSubscribe(_ context.Context, req pluginsdk.AddSubscribeRequest) (*pluginsdk.AddSubscribeResponse, error) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
+	v := f.subExists
+	f.mu.Unlock()
+	return v, nil
+}
+func (f *fakeHost) AddSubscribe(ctx context.Context, req pluginsdk.AddSubscribeRequest) (*pluginsdk.AddSubscribeResponse, error) {
+	f.mu.Lock()
 	f.addReqs = append(f.addReqs, req)
-	if f.addResp != nil {
-		return f.addResp, nil
+	resp := f.addResp
+	n := len(f.addReqs)
+	hook := f.onAddSubscribe
+	f.mu.Unlock()
+	if hook != nil {
+		hook(ctx, req)
 	}
-	return &pluginsdk.AddSubscribeResponse{Success: true, SubscribeID: int64(len(f.addReqs))}, nil
+	if resp != nil {
+		return resp, nil
+	}
+	return &pluginsdk.AddSubscribeResponse{Success: true, SubscribeID: int64(n)}, nil
 }
 func (f *fakeHost) SendMessage(_ context.Context, req pluginsdk.NotifyMessageRequest) (*pluginsdk.NotifySendResponse, error) {
 	f.mu.Lock()

@@ -33,7 +33,7 @@ func (p *DoubanSyncPlugin) handleAction(ctx context.Context, req *pluginsdk.Acti
 			return pluginsdk.OK(cfg)
 		}
 		if method == http.MethodPost || method == http.MethodPut {
-			return p.handleUpdateSettings(req)
+			return p.handleUpdateSettings(ctx, req)
 		}
 		return pluginsdk.JSON(http.StatusMethodNotAllowed, pluginsdk.APIResponse{Success: false, Message: "method not allowed"})
 	case path == "/run":
@@ -129,7 +129,7 @@ func (p *DoubanSyncPlugin) handleHistory() *pluginsdk.ActionResponse {
 	return pluginsdk.OK(map[string]any{"items": history, "stats": computeStats(history)})
 }
 
-func (p *DoubanSyncPlugin) handleUpdateSettings(req *pluginsdk.ActionRequest) *pluginsdk.ActionResponse {
+func (p *DoubanSyncPlugin) handleUpdateSettings(ctx context.Context, req *pluginsdk.ActionRequest) *pluginsdk.ActionResponse {
 	var raw map[string]any
 	if len(req.Body) > 0 {
 		if err := req.DecodeJSON(&raw); err != nil {
@@ -141,16 +141,33 @@ func (p *DoubanSyncPlugin) handleUpdateSettings(req *pluginsdk.ActionRequest) *p
 	if err := ValidateCronExpr(next.Cron); err != nil {
 		return pluginsdk.Fail("Cron 表达式无效: " + err.Error())
 	}
+	if _, err := ValidateDoubanUsers(next.Users); err != nil {
+		return pluginsdk.Fail("豆瓣用户 ID 无效: " + err.Error())
+	}
 	clearHistory := next.Clear
 	onlyOnce := next.OnlyOnce
 	next.Clear = false
 	next.OnlyOnce = false
+
+	hostSynced := false
+	if host := p.getHost(); host != nil {
+		saveCtx := ctx
+		if saveCtx == nil {
+			saveCtx = context.Background()
+		}
+		if err := host.ConfigSave(saveCtx, configToMap(next)); err != nil {
+			pluginsdk.LogWarn("同步豆瓣想看配置到宿主失败，仅保存本地状态", map[string]any{"error": err.Error()})
+		} else {
+			hostSynced = true
+		}
+	}
 
 	p.mu.Lock()
 	if p.state == nil {
 		p.state = newState()
 	}
 	p.state.Settings = next
+	p.state.HostConfigSynced = hostSynced
 	if clearHistory {
 		p.state.History = []HistoryRecord{}
 	}
@@ -263,14 +280,22 @@ func (p *DoubanSyncPlugin) handleDebugFeed(ctx context.Context, req *pluginsdk.A
 	if uid == "" {
 		return pluginsdk.Fail("缺少 user_id")
 	}
+	if err := ValidateDoubanUserID(uid); err != nil {
+		return pluginsdk.Fail("豆瓣用户 ID 无效: " + err.Error())
+	}
 	host := p.getHost()
 	if host == nil {
 		return pluginsdk.Fail("宿主未连接")
 	}
 	cfg, _ := p.snapshotState()
 	useProxy := cfg.UseProxy
-	if v := strings.TrimSpace(req.Query["proxy"]); v == "1" || strings.EqualFold(v, "true") {
-		useProxy = true
+	if v := strings.TrimSpace(req.Query["proxy"]); v != "" {
+		switch strings.ToLower(v) {
+		case "1", "true", "yes", "on":
+			useProxy = true
+		case "0", "false", "no", "off":
+			useProxy = false
+		}
 	}
 	feedURL := fmt.Sprintf("https://www.douban.com/feed/people/%s/interests", url.PathEscape(uid))
 	resp, err := host.FetchRSSFeed(ctx, pluginsdk.RSSFetchRequest{URL: feedURL, UseProxy: useProxy, TimeoutSec: 30})

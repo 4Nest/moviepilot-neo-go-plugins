@@ -61,6 +61,8 @@ func (p *DoubanSyncPlugin) Manifest() pluginsdk.Manifest {
 		AuthLevel:        2,
 		Binary:           "doubansync",
 		Permissions: []string{
+			pluginsdk.PermConfigRead,
+			pluginsdk.PermConfigWrite,
 			pluginsdk.PermSubscribeRead,
 			pluginsdk.PermSubscribeWrite,
 			pluginsdk.PermMediaServerRead,
@@ -70,14 +72,42 @@ func (p *DoubanSyncPlugin) Manifest() pluginsdk.Manifest {
 			pluginsdk.PermUIESM,
 		},
 		Resources: pluginsdk.ResourcesSpec{MaxMemoryMB: 128},
+		ActionRoutes: []pluginsdk.ActionRouteSpec{
+			{Prefix: "/status", MinRole: "admin"},
+			{Prefix: "/settings", MinRole: "admin"},
+			{Prefix: "/run", MinRole: "admin", TimeoutSeconds: 600},
+			{Prefix: "/history", MinRole: "admin"},
+			{Prefix: "/debug", MinRole: "admin"},
+		},
+		CronJobs: []pluginsdk.CronJobSpec{
+			{ID: pluginID, Name: "豆瓣想看定时同步", Expr: defaultCronExpr, Action: "/run"},
+		},
 		SidebarNav: []pluginsdk.SidebarNavItem{
 			{NavKey: "doubansync", Title: pluginName, Icon: "film", Section: "automation", Permission: "admin", Order: 22},
 		},
-		UI: pluginsdk.UISpec{Mode: pluginsdk.RenderModeHybrid, IframeEntry: "ui/index.html", MountProtocol: pluginsdk.MountProtocolIframe},
+		Events: []string{pluginsdk.EventPluginAction},
+		Commands: []pluginsdk.PluginCommandSpec{
+			{Cmd: "/douban_sync", Action: "douban_sync", Title: "同步豆瓣想看", Desc: "立即抓取已配置豆瓣用户的「想看」列表并添加订阅", Category: "订阅"},
+		},
+		UI: pluginsdk.UISpec{
+			Mode:          pluginsdk.RenderModeHybrid,
+			ESMEntry:      "ui/dist/index.mjs",
+			ESMCSS:        "ui/dist/style.css",
+			IframeEntry:   "ui/index.html",
+			MountProtocol: pluginsdk.MountProtocolLegacyReact,
+		},
 	}
 }
 
 func (p *DoubanSyncPlugin) Init(ctx context.Context, host *pluginsdk.HostClient, req pluginsdk.InitRequest) (*pluginsdk.InitResponse, error) {
+	var h HostAPI
+	if host != nil {
+		h = host
+	}
+	return p.initWithHost(ctx, h, req)
+}
+
+func (p *DoubanSyncPlugin) initWithHost(_ context.Context, host HostAPI, req pluginsdk.InitRequest) (*pluginsdk.InitResponse, error) {
 	dataDir := strings.TrimSpace(req.DataDir)
 	if dataDir == "" {
 		dataDir = strings.TrimSpace(os.Getenv("MP_PLUGIN_DATA_DIR"))
@@ -85,12 +115,15 @@ func (p *DoubanSyncPlugin) Init(ctx context.Context, host *pluginsdk.HostClient,
 	if dataDir == "" {
 		dataDir = filepath.Join(".", "doubansync-data")
 	}
-	st, err := loadState(dataDir)
+	st, existed, err := loadState(dataDir)
 	if err != nil {
 		return nil, err
 	}
-	if len(req.Config) > 0 {
+	// 仅在本地尚无状态文件，或上次设置已成功同步回宿主时才用 req.Config 合并，
+	// 防止宿主保存的旧配置在插件重启后静默覆盖用户最新的本地设置。
+	if len(req.Config) > 0 && (!existed || st.HostConfigSynced) {
 		st.Settings = mergeConfigFromMap(st.Settings, req.Config)
+		st.HostConfigSynced = true
 		_ = saveState(dataDir, st)
 	}
 	runCtx, cancel := context.WithCancel(context.Background())
@@ -124,8 +157,6 @@ func (p *DoubanSyncPlugin) Stop(ctx context.Context) error {
 	p.mu.Lock()
 	cancel := p.cancel
 	p.cancel = nil
-	state := p.state
-	dataDir := p.dataDir
 	p.mu.Unlock()
 	if cancel != nil {
 		cancel()
@@ -146,12 +177,15 @@ func (p *DoubanSyncPlugin) Stop(ctx context.Context) error {
 	}
 	select {
 	case <-done:
-	case <-waitCtx.Done():
-	}
-	if state != nil && dataDir != "" {
-		if err := saveState(dataDir, state); err != nil {
-			pluginsdk.LogWarn("停止时保存豆瓣想看状态失败", map[string]any{"error": err.Error()})
+		p.mu.Lock()
+		if p.state != nil && p.dataDir != "" {
+			if err := saveState(p.dataDir, p.state); err != nil {
+				pluginsdk.LogWarn("停止时保存豆瓣想看状态失败", map[string]any{"error": err.Error()})
+			}
 		}
+		p.mu.Unlock()
+	case <-waitCtx.Done():
+		pluginsdk.LogWarn("停止等待豆瓣想看后台任务超时，跳过关停落盘以避免并发写状态")
 	}
 	return nil
 }
@@ -194,7 +228,7 @@ func (p *DoubanSyncPlugin) cronJobs() []pluginsdk.CronJobSpec {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.state == nil || !p.state.Settings.Enabled {
-		return nil
+		return []pluginsdk.CronJobSpec{}
 	}
 	return []pluginsdk.CronJobSpec{
 		{
@@ -228,16 +262,31 @@ func (p *DoubanSyncPlugin) snapshotState() (Config, []HistoryRecord) {
 	return p.state.Settings, out
 }
 
-func (p *DoubanSyncPlugin) persistHistory(history []HistoryRecord) {
+// appendHistory 在持锁状态下向最新历史切片增量去重追加单条记录并落盘，避免覆写并发删除或清空操作。
+func (p *DoubanSyncPlugin) appendHistory(rec HistoryRecord) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.state == nil {
 		return
 	}
-	if history == nil {
-		history = []HistoryRecord{}
+	if p.state.History == nil {
+		p.state.History = []HistoryRecord{}
 	}
-	p.state.History = append([]HistoryRecord(nil), history...)
+	src := strings.ToLower(strings.TrimSpace(rec.MediaSource))
+	id := strings.TrimSpace(rec.MediaID)
+	replaced := false
+	for i := range p.state.History {
+		if strings.ToLower(strings.TrimSpace(p.state.History[i].MediaSource)) == src &&
+			strings.TrimSpace(p.state.History[i].MediaID) == id {
+			p.state.History[i] = rec
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		p.state.History = append(p.state.History, rec)
+	}
+	p.state.History = trimHistory(p.state.History)
 	if err := saveState(p.dataDir, p.state); err != nil {
 		pluginsdk.LogWarn("保存豆瓣想看历史失败", map[string]any{"error": err.Error()})
 	}
@@ -289,6 +338,9 @@ func (p *DoubanSyncPlugin) OnEvent(_ context.Context, ev pluginsdk.PluginEvent) 
 	if err := json.Unmarshal(raw, &data); err != nil {
 		return nil
 	}
+	if pid := strings.TrimSpace(data.PluginID); pid != "" && !strings.EqualFold(pid, pluginID) {
+		return nil
+	}
 	action := strings.ToLower(strings.TrimSpace(data.Action))
 	command := strings.ToLower(strings.TrimSpace(data.Command))
 	if action != "douban_sync" && command != "/douban_sync" && command != "douban_sync" {
@@ -302,7 +354,9 @@ func (p *DoubanSyncPlugin) OnEvent(_ context.Context, ev pluginsdk.PluginEvent) 
 		if strings.TrimSpace(data.Channel) == "" {
 			return
 		}
-		if _, err := host.SendMessage(context.Background(), pluginsdk.NotifyMessageRequest{
+		sendCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		if _, err := host.SendMessage(sendCtx, pluginsdk.NotifyMessageRequest{
 			Channel: data.Channel,
 			ChatID:  data.ChatID,
 			UserID:  data.UserID,
@@ -326,7 +380,9 @@ func (p *DoubanSyncPlugin) OnEvent(_ context.Context, ev pluginsdk.PluginEvent) 
 	}
 	reply("开始同步豆瓣想看 ...", "正在抓取豆瓣「想看」列表")
 	if done != nil {
+		p.wg.Add(1)
 		go func() {
+			defer p.wg.Done()
 			report := <-done
 			msg := "同步完成"
 			if report != nil && strings.TrimSpace(report.Message) != "" {

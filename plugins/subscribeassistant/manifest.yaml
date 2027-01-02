@@ -1,0 +1,114 @@
+api_version: 1
+runtime: binary
+id: SubscribeAssistantEnhanced
+storage_namespace: SubscribeAssistantEnhanced
+name: 订阅助手（增强版）
+version: 0.8.3
+min_core_version: "1.0.19"
+description: 多场景管理订阅，实现订阅全生命周期管理。Go 原生重写移植自 MoviePilot v3 插件「订阅助手（增强版）」0.8.2，感谢原作者 InfinityPacer。
+author: InfinityPacer (Neo Go 移植)
+author_url: https://github.com/InfinityPacer/MoviePilot-Plugins
+icon: icon.png
+label: 订阅,守护,洗版,下载,清理
+order: 5
+auth_level: 1
+binary: subscribeassistant
+permissions:
+  - config:read
+  - config:write
+  - subscribe:read
+  - subscribe:write
+  - metadata:read
+  - media:recognize
+  - downloader:read
+  - downloader:write
+  - transfer:read
+  - transfer:write
+  - storage:delete
+  - notify:send
+  - ui:esm
+hooks:
+  - subscribe.completion_check
+  - subscribe.episodes_refresh
+  - resource.selection
+  - resource.submit
+  - resource.download
+  - transfer.intercept
+  - plugin.data.reset
+events:
+  - subscribe.added
+  - subscribe.modified
+  - subscribe.complete
+  - subscribe.deleted
+  - download.added
+  - transfer.complete
+  - plugin.action
+commands:
+  - cmd: /subscribe_toggle
+    action: subscribe_toggle
+    title: 切换订阅开关
+    desc: 切换订阅启用/禁用状态，参数为订阅 ID 或完整订阅名
+    category: 订阅
+notice_types:
+  - type: pending
+    name: 订阅待定
+    description: 订阅进入或退出待定状态
+  - type: pause
+    name: 订阅暂停
+    description: 订阅暂停与恢复
+  - type: no_download
+    name: 无下载处理
+    description: 长期无下载的订阅处理结果
+  - type: best_version
+    name: 洗版
+    description: 自动创建、转换或结束洗版订阅
+  - type: download
+    name: 下载管理
+    description: 删种、超时与人工复核
+  - type: cleanup
+    name: 订阅清理
+    description: 下载前旧整理记录清理
+  - type: postcheck
+    name: 自动纠错
+    description: 完成快照发现增集并重建订阅
+  - type: recognition
+    name: 识别增强
+    description: 订阅候选准入风险
+  - type: maintenance
+    name: 维护
+    description: 数据重置与回填等维护操作
+action_routes:
+  - prefix: /schema
+    min_role: admin
+  - prefix: /config
+    min_role: admin
+  - prefix: /save
+    min_role: admin
+    timeout_seconds: 600
+  - prefix: /run
+    min_role: admin
+    timeout_seconds: 600
+  - prefix: /reset
+    min_role: admin
+    timeout_seconds: 600
+  - prefix: /backfill
+    min_role: admin
+    timeout_seconds: 600
+  - prefix: /summary
+    min_role: admin
+  - prefix: /status
+    min_role: admin
+cron_jobs: []
+resources:
+  max_memory_mb: 512
+sidebar_nav:
+  - nav_key: main
+    title: 订阅助手
+    icon: shield
+    section: automation
+    permission: manage
+    order: 5
+ui:
+  mode: hybrid
+  esm_entry: ui/dist/index.mjs
+  mount_protocol: legacy_react

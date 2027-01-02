@@ -1,0 +1,218 @@
+name: Resign Official Registry
+
+on:
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: "可选：要原子合并 verified_publishers 并重签的外部 PR 编号（如 20）；留空则仅纯重签当前 main 的 registry.json"
+        required: false
+        default: ""
+        type: string
+      dry_run:
+        description: "仅演练校验与本地验签自检，不提交也不推送到 main"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publish-official-plugins
+  cancel-in-progress: false
+
+jobs:
+  resign:
+    runs-on: ubuntu-latest
+    name: Atomic Merge & Resign Official Registry
+    timeout-minutes: 10
+    steps:
+      - name: Checkout main branch
+        uses: actions/checkout@v7
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: '1.27.5'
+          cache-dependency-path: go.sum
+
+      - name: Inspect and extract external PR registry.json
+        id: pr
+        env:
+          INPUT_PR_NUMBER: ${{ inputs.pr_number }}
+        run: |
+          set -euo pipefail
+          PR_NUMBER="$(printf '%s' "${INPUT_PR_NUMBER:-}" | tr -d '[:space:]')"
+          if [ -z "$PR_NUMBER" ]; then
+            echo "mode=resign-only" >> "$GITHUB_OUTPUT"
+            echo "No pr_number provided; running pure resign mode on main."
+            exit 0
+          fi
+
+          if ! [[ "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]]; then
+            echo "ERROR: pr_number 必须为纯正整数，收到: ${PR_NUMBER}" >&2
+            exit 1
+          fi
+
+          git fetch origin "pull/${PR_NUMBER}/head:pr-${PR_NUMBER}"
+          PR_HEAD_SHA="$(git rev-parse "pr-${PR_NUMBER}")"
+          MERGE_BASE="$(git merge-base HEAD "pr-${PR_NUMBER}")"
+
+          # 防止重复合并已合入 main 的 PR
+          if git merge-base --is-ancestor "$PR_HEAD_SHA" HEAD; then
+            echo "ERROR: PR #${PR_NUMBER} (${PR_HEAD_SHA}) 已合入 main，拒绝重复合并。" >&2
+            exit 1
+          fi
+
+          # 安全红线：严格校验该 PR 相对其分叉基线仅修改了普通文件 registry.json（零 workflow/go/js/其他文件改动）
+          CHANGED_FILES="$(git diff --name-only "$MERGE_BASE" "pr-${PR_NUMBER}")"
+          if [ "$CHANGED_FILES" != "registry.json" ]; then
+            echo "ERROR: 安全红线拦截！PR #${PR_NUMBER} 修改了 registry.json 以外的文件或无变更：" >&2
+            printf '%s\n' "$CHANGED_FILES" >&2
+            exit 1
+          fi
+          MODIFIED_ONLY="$(git diff --diff-filter=M --name-only "$MERGE_BASE" "pr-${PR_NUMBER}")"
+          if [ "$MODIFIED_ONLY" != "registry.json" ]; then
+            echo "ERROR: 安全红线拦截！PR #${PR_NUMBER} 对 registry.json 的变更类型非法（仅允许普通修改）。" >&2
+            exit 1
+          fi
+          TREE_MODE="$(git ls-tree "pr-${PR_NUMBER}" -- registry.json | awk '{print $1}')"
+          if [ "$TREE_MODE" != "100644" ]; then
+            echo "ERROR: 安全红线拦截！PR #${PR_NUMBER} 中 registry.json 文件模式非法: ${TREE_MODE}" >&2
+            exit 1
+          fi
+
+          PR_REG_FILE="${RUNNER_TEMP}/pr-${PR_NUMBER}-registry.json"
+          PR_BASE_FILE="${RUNNER_TEMP}/pr-${PR_NUMBER}-base-registry.json"
+          git show "pr-${PR_NUMBER}:registry.json" > "$PR_REG_FILE"
+          git show "${MERGE_BASE}:registry.json" > "$PR_BASE_FILE"
+
+          echo "mode=merge-pr" >> "$GITHUB_OUTPUT"
+          echo "pr_number=${PR_NUMBER}" >> "$GITHUB_OUTPUT"
+          echo "pr_head_sha=${PR_HEAD_SHA}" >> "$GITHUB_OUTPUT"
+          echo "pr_registry_file=${PR_REG_FILE}" >> "$GITHUB_OUTPUT"
+          echo "pr_base_registry_file=${PR_BASE_FILE}" >> "$GITHUB_OUTPUT"
+          echo "PR #${PR_NUMBER} security preflight passed (head=${PR_HEAD_SHA}, base=${MERGE_BASE})."
+
+      - name: Merge verified publishers (optional) and resign registry.json
+        env:
+          MP_SIGNING_KEY: ${{ secrets.PLUGIN_REGISTRY_SIGNING_KEY }}
+          PR_MODE: ${{ steps.pr.outputs.mode }}
+          PR_REG_FILE: ${{ steps.pr.outputs.pr_registry_file }}
+          PR_BASE_FILE: ${{ steps.pr.outputs.pr_base_registry_file }}
+        run: |
+          set -euo pipefail
+          if [ -z "${MP_SIGNING_KEY:-}" ]; then
+            echo "ERROR: 缺少仓库 Secret: PLUGIN_REGISTRY_SIGNING_KEY" >&2
+            exit 1
+          fi
+
+          KEY_FILE="$(mktemp)"
+          trap 'rm -f "$KEY_FILE"' EXIT
+          chmod 600 "$KEY_FILE"
+          printf '%s' "$MP_SIGNING_KEY" > "$KEY_FILE"
+
+          CMD=(go run ./scripts/cmd/resign-registry --registry registry.json --sig registry.json.sig --sign-key "$KEY_FILE")
+          if [ "$PR_MODE" = "merge-pr" ]; then
+            CMD+=(--merge-publishers-from "$PR_REG_FILE" --pr-base-registry "$PR_BASE_FILE")
+          fi
+          "${CMD[@]}"
+
+      - name: Verify working tree diff boundary
+        env:
+          PR_MODE: ${{ steps.pr.outputs.mode }}
+        run: |
+          set -euo pipefail
+          UNTRACKED="$(git ls-files --others --exclude-standard)"
+          if [ -n "$UNTRACKED" ]; then
+            echo "ERROR: 检测到未跟踪文件，中止提交：" >&2
+            printf '%s\n' "$UNTRACKED" >&2
+            exit 1
+          fi
+
+          CHANGED="$(git diff --name-only | LC_ALL=C sort)"
+          if [ -n "$CHANGED" ]; then
+            while IFS= read -r f; do
+              case "$f" in
+                registry.json|registry.json.sig) ;;
+                *)
+                  echo "ERROR: 变更文件超出安全边界（仅允许 registry.json / registry.json.sig），发现: ${f}" >&2
+                  exit 1
+                  ;;
+              esac
+            done <<< "$CHANGED"
+          fi
+
+          if [ "$PR_MODE" = "merge-pr" ]; then
+            EXPECTED="$(printf 'registry.json\nregistry.json.sig')"
+            if [ "$CHANGED" != "$EXPECTED" ]; then
+              echo "ERROR: merge-pr 模式要求 registry.json 与 registry.json.sig 同时原子变更，实际：" >&2
+              printf '%s\n' "${CHANGED:-<empty>}" >&2
+              exit 1
+            fi
+          fi
+
+          git diff --stat -- registry.json registry.json.sig
+
+      - name: Dry-run summary
+        if: inputs.dry_run
+        run: |
+          echo "Dry-run enabled: all validations, merge checks, and Ed25519 signature verification passed; skipping commit & push."
+
+      - name: Commit and push atomically to main
+        if: ${{ !inputs.dry_run }}
+        env:
+          PR_MODE: ${{ steps.pr.outputs.mode }}
+          PR_NUMBER: ${{ steps.pr.outputs.pr_number }}
+          PR_HEAD_SHA: ${{ steps.pr.outputs.pr_head_sha }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add -- registry.json registry.json.sig
+          STAGED="$(git diff --cached --name-only | LC_ALL=C sort)"
+          if [ -z "$STAGED" ]; then
+            if [ "$PR_MODE" = "merge-pr" ]; then
+              echo "ERROR: merge-pr 模式未产生任何待提交变更。" >&2
+              exit 1
+            fi
+            echo "registry.json and registry.json.sig are already up to date; nothing to commit."
+            exit 0
+          fi
+
+          while IFS= read -r f; do
+            case "$f" in
+              registry.json|registry.json.sig) ;;
+              *)
+                echo "ERROR: 暂存区包含非法文件: ${f}" >&2
+                exit 1
+                ;;
+            esac
+          done <<< "$STAGED"
+
+          if [ "$PR_MODE" = "merge-pr" ]; then
+            EXPECTED="$(printf 'registry.json\nregistry.json.sig')"
+            if [ "$STAGED" != "$EXPECTED" ]; then
+              echo "ERROR: merge-pr 模式暂存区必须精确包含 registry.json 与 registry.json.sig，实际：" >&2
+              printf '%s\n' "$STAGED" >&2
+              exit 1
+            fi
+            MAIN_HEAD_SHA="$(git rev-parse HEAD)"
+            TREE_SHA="$(git write-tree)"
+            NEW_COMMIT="$(git commit-tree "$TREE_SHA" \
+              -p "$MAIN_HEAD_SHA" \
+              -p "$PR_HEAD_SHA" \
+              -m "chore(registry): merge verified publishers from PR #${PR_NUMBER} and resign [skip-publish]")"
+            git update-ref refs/heads/main "$NEW_COMMIT"
+            git symbolic-ref HEAD refs/heads/main
+            git push origin main
+            echo "Atomically merged PR #${PR_NUMBER} and pushed resigned registry to main (${NEW_COMMIT})."
+          else
+            git commit -m "chore(registry): resign official registry index [skip-publish]"
+            git push origin HEAD:refs/heads/main
+            echo "Pushed resigned registry to main ($(git rev-parse HEAD))."
+          fi
